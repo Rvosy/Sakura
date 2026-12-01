@@ -18,7 +18,7 @@ async function fixture(action, initial = {}) {
   const browser = browserFixture();
   browser.window.crypto = { randomUUID: () => "current-request" };
   const values = { profiles: [{ profileId: "first-account", label: "OpenAI Official", createdAt: 1, account: { loggedIn: false }, models: [], ...initial }] };
-  const calls = [], errors = [], copied = [];
+  const calls = [], errors = [], copied = [], notices = [];
   browser.window.navigator = { clipboard: { writeText: async text => copied.push(text) } };
   const lifetime = new AbortController();
   let editor;
@@ -31,10 +31,10 @@ async function fixture(action, initial = {}) {
       return { values: structuredClone(values) };
     }, signal: lifetime.signal,
     createIcon: () => browser.document.createElement("span"), enhanceSelect() {}, refreshSelect() {}, closeSelects() {},
-    isCurrent: () => true, onError: error => errors.push(error), notify() {}, onCatalogChanged: () => editor?.updateContributions() });
+    isCurrent: () => true, onError: error => errors.push(error), notify: (...args) => notices.push(args), onCatalogChanged: () => editor?.updateContributions() });
   const panel = component.contributions().modelServices[0].element;
   browser.document.body.append(component.element, panel);
-  return { ...browser, values, calls, errors, copied, component, panel, lifetime,
+  return { ...browser, values, calls, errors, copied, notices, component, panel, lifetime,
     button: text => button(panel, text),
     workbench() {
       const connections = [{ id: "existing", alias: "Existing", base_url: "https://example.test/v1", models: ["saved"] }];
@@ -303,7 +303,7 @@ test("同步成功后仍可刷新目录，测试指定模型并显示回复和�
   await f.button("刷新模型").fire("click");
   assert.deepEqual(f.component.contributions().modelCatalog[0].profiles[0].models, refreshed);
   await f.button("测试 new-model").fire("click");
-  assert.equal(f.panel.querySelector(".provider-head-actions .provider-test-status").textContent, "测试成功");
+  assert.deepEqual(f.notices, [["测试成功", "success"]]);
   assert.equal(f.calls.at(-1).args.operationRequest.modelId, "new-model");
   assert.match(f.panel.textContent, /new-model.*2\.50 秒/);
   assert.equal(f.panel.querySelector(".codex-test-reply").textContent, "OK");
@@ -313,6 +313,18 @@ test("同步成功后仍可刷新目录，测试指定模型并显示回复和�
   assert.equal(f.calls.at(-1).args.operationRequest.modelId, "first");
   assert.deepEqual(f.component.contributions().modelCatalog[0].profiles[0].models, refreshed);
   assert.deepEqual(f.errors, []);
+  f.component.dispose();
+});
+
+test("账号模型测试失败只发轻提示，点击行内告警可查看原始错误", async () => {
+  const result = { requestId: "current-request", operation: "test_connection", state: "failed",
+    message: "Access denied for first", diagnostics: { http_status: 403 } };
+  const f = await fixture(async () => ({ values: { operationResult: result } }), { account, models });
+  await f.button("测试 first").fire("click");
+  assert.deepEqual(f.notices, [["测试失败 403", "warning"]]);
+  assert.deepEqual(f.errors, []);
+  await f.button("first 测试失败，点击查看详情").fire("click");
+  assert.deepEqual(f.errors[0].cause, result);
   f.component.dispose();
 });
 
@@ -329,11 +341,11 @@ test("测试等待中切换模型会取消请求，迟到结果不覆盖新模�
       operation: "test_connection", state: "completed", modelId: "second", reply: "新模型回复" } } };
   }, { account, models });
   const click = f.button("测试 first").fire("click"); await settle();
-  const summary = f.panel.querySelector(".provider-head-actions .provider-test-status");
-  assert.equal(summary.textContent, "测试中…");
+  assert.deepEqual(f.notices, []);
+  assert.doesNotMatch(f.panel.textContent, /正在测试|测试中/);
   assert.equal(f.button("取消测试 first").disabled, false);
   const changed = f.button("取消测试 first").fire("click"); await settle();
-  assert.equal(summary.hidden, true);
+  assert.deepEqual(f.notices, []);
   assert.ok(f.calls.some(call => call.name === "cancel"));
   await f.button("测试 second").fire("click");
   resolve({ values: { operationResult: { requestId: "current-request", operation: "test_connection", state: "completed", modelId: "first", reply: "旧模型回复" } } });
@@ -341,6 +353,7 @@ test("测试等待中切换模型会取消请求，迟到结果不覆盖新模�
   finishCancel({}); await changed;
   assert.equal(f.calls.filter(call => call.name === "start").at(-1).args.operationRequest.modelId, "second");
   assert.equal(f.panel.querySelector(".codex-test-reply").textContent, "新模型回复");
+  assert.deepEqual(f.notices, [["测试成功", "success"]]);
   assert.deepEqual(f.errors, []);
   f.component.dispose();
 });
@@ -357,7 +370,6 @@ for (const leave of ["switch", "close"]) for (const operation of ["login", "usag
     const click = f.button({ login: "登录 ChatGPT", usage: "刷新额度", test_connection: "测试 first" }[operation]).fire("click"); await settle();
     if (leave === "switch") {
       await editor.element.querySelectorAll(".provider-card").find(card => card.textContent.includes("Existing")).fire("click");
-      assert.equal(editor.element.querySelector(".provider-head-actions .provider-test-status").hidden, true);
     } else {
       f.lifetime.abort(); f.component.dispose(); editor.dispose();
     }
@@ -367,6 +379,7 @@ for (const leave of ["switch", "close"]) for (const operation of ["login", "usag
     await click;
     assert.deepEqual(f.component.contributions().modelCatalog[0].profiles[0].models, operation === "login" ? [] : models);
     assert.equal(f.panel.querySelector(".codex-test-reply").textContent, "");
+    assert.deepEqual(f.notices, []);
     if (operation !== "login") assert.equal(f.panel.querySelector('.codex-usage-updated').textContent, previousReading);
     assert.deepEqual(f.errors, []);
     editor.dispose(); f.component.dispose();

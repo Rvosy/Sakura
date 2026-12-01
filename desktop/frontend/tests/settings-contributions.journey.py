@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -87,7 +88,8 @@ def check_provider_window(page, origin, output, invoke):
     page.goto(origin + '/desktop/frontend/settings/')
     page.locator('[data-page="providers"]').click()
     add = page.get_by_role('button', name='添加模型服务', exact=True)
-    summary = page.locator('.provider-detail-head .provider-test-status')
+    toasts = page.locator('#toastStack')
+    header = page.locator('.provider-detail-head')
     key = page.get_by_label('API Key', exact=True)
     expect(key).to_have_value('')
     expect(page.locator('.provider-model-note')).to_have_text('对话模型')
@@ -127,13 +129,16 @@ def check_provider_window(page, origin, output, invoke):
     page.get_by_role('searchbox', name='筛选当前服务的模型').fill('slow')
     expect(page.locator('.provider-model-row:visible')).to_have_count(1)
     page.get_by_role('button', name='测试 slow-test', exact=True).click()
-    expect(summary).to_have_text('测试中…')
+    expect(toasts).to_be_empty()
+    expect(page.get_by_text(re.compile('正在测试|测试中'))).to_have_count(0)
     expect(page.locator('.provider-wavy-active[d]:not([d=""])').first).to_be_visible()
     page.get_by_role('button', name='取消测试 slow-test').click()
     page.get_by_role('button', name='筛选模型', exact=True).click()
-    expect(summary).to_be_hidden()
+    expect(toasts).to_be_empty()
     page.get_by_role('button', name='测试连接', exact=True).click()
-    expect(summary).to_have_text('测试成功')
+    success = toasts.get_by_text('测试成功', exact=True)
+    expect(success).to_be_visible()
+    expect(header).not_to_contain_text('测试成功')
     expect(page.get_by_role('button', name='fixture-model 测试通过，点击重测')).to_be_visible()
     expect(page.locator('.provider-probe-track')).to_have_count(0)
     expect(page.get_by_role('button', name='测试 slow-test', exact=True)).to_be_enabled()
@@ -166,17 +171,20 @@ def check_provider_window(page, origin, output, invoke):
 
     page.get_by_role('button', name='筛选模型', exact=True).click()
     expect(page.get_by_role('searchbox', name='筛选当前服务的模型')).to_have_css('background-color', 'rgb(24, 33, 44)')
+    expect(success).to_be_hidden()
     page.get_by_role('button', name='测试 alpha', exact=True).click()
-    failure = summary.get_by_role('button', name='测试失败 429，查看 alpha 的错误详情')
+    failure = toasts.get_by_text('测试失败 429', exact=True)
+    expect(header).not_to_contain_text('测试失败')
     expect(failure).to_be_in_viewport(ratio=1)
-    page.screenshot(path=str(output/'provider-test-failed-dark.png'))
-    failure.click()
+    page.screenshot(path=str(output/'provider-test-failed-dark.png'), animations='disabled')
     details = page.locator('.sakura-error-dialog')
+    expect(details).to_be_hidden()
+    page.get_by_role('button', name='alpha 测试失败，点击查看详情').click()
     details.locator('summary').click()
     expect(details.locator('pre')).to_contain_text('fixture rate limit')
     details.get_by_role('button', name='关闭', exact=True).click()
     key.fill('another-key')
-    expect(summary).to_be_hidden()
+    expect(page.get_by_role('button', name='测试 alpha', exact=True)).to_be_visible()
     key.fill('temporary-key')
     page.locator('[data-page="model"]').click()
     page.locator('[data-page="providers"]').click()

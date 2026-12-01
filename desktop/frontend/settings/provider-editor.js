@@ -1,5 +1,5 @@
 import { createIcon } from "../core/icons.js";
-import { createProviderModelList } from "./provider-model-list.js";
+import { createProviderModelList, notifyModelTestResult } from "./provider-model-list.js";
 
 function createEyeSvg(document, open) {
   const svgNS = "http://www.w3.org/2000/svg";
@@ -339,6 +339,7 @@ export function createConnectionEditor({
     const testTopBtn = el("button", "secondary-button", "测试连接");
     testTopBtn.type = "button";
     testTopBtn.addEventListener("click", () => request ? cancelRequest() : runProbe("test_connection", profile.models[0]));
+    headActions.append(testTopBtn);
     head.append(identity, headActions);
 
     const form = el("div", "provider-form");
@@ -439,7 +440,6 @@ export function createConnectionEditor({
         modelsChanged();
       },
     });
-    headActions.append(view.testStatus, testTopBtn);
     modelsView = view;
     const fetchBtn = el("button", "secondary-button", "获取模型列表");
     fetchBtn.type = "button";
@@ -536,7 +536,11 @@ export function createConnectionEditor({
         if (operation === "test_connection") outcome = { id: modelId, error };
         else onError(error, "获取模型列表失败");
       } finally {
-        if (request === ticket) { request = null; updateModels(); }
+        if (request === ticket) {
+          request = null;
+          updateModels();
+          if (operation === "test_connection") notifyModelTestResult(notify, outcome.error);
+        }
       }
     }
 

@@ -497,26 +497,6 @@
   font-size: 13px;
 }
 
-.provider-test-status {
-  color: var(--sakura-secondary-text);
-  font-size: 13px;
-  white-space: nowrap;
-}
-
-.provider-test-status[data-state="passed"] { color: color-mix(in srgb, #278655 68%, var(--sakura-text)); }
-.provider-test-status button {
-  min-width: 0;
-  min-height: 0;
-  padding: 3px 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  color: var(--sakura-accent);
-  font: inherit;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
 /* 表单区 */
 
 .connection-editor .provider-form {

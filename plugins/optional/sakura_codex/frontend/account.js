@@ -1,5 +1,5 @@
 export async function mount(context) {
-  const { createProviderModelList } = await context.importModule("settings/provider-model-list.js");
+  const modelListModule = await context.importModule("settings/provider-model-list.js");
   const { document, read, action, signal, isCurrent, onCatalogChanged } = context;
   const root = document.createElement("div"); root.hidden = true;
   const panels = new Map();
@@ -19,7 +19,7 @@ export async function mount(context) {
     }
     for (const profile of profiles) {
       if (panels.has(profile.profileId)) panels.get(profile.profileId).update(profile);
-      else panels.set(profile.profileId, createAccountPanel(context, profile, apply, createProviderModelList));
+      else panels.set(profile.profileId, createAccountPanel(context, profile, apply, modelListModule));
     }
     if (catalogChanged) onCatalogChanged();
   }
@@ -65,8 +65,8 @@ export async function mount(context) {
   };
 }
 
-function createAccountPanel(context, initial, apply, createProviderModelList) {
-  const { document, window, action, signal, isCurrent, onError, createIcon,
+function createAccountPanel(context, initial, apply, { createProviderModelList, notifyModelTestResult }) {
+  const { document, window, action, signal, isCurrent, onError, notify, createIcon,
     getModelSlots = () => [], confirmAction } = context;
   const node = (tag, className = "", text = "") => {
     const element = document.createElement(tag);
@@ -110,7 +110,7 @@ function createAccountPanel(context, initial, apply, createProviderModelList) {
   let disposed = false;
   let outcome = null;
   let usageSnapshot = "";
-  const messages = { login: "正在申请登录代码…", sync_models: "正在获取全部可用模型…", usage: "正在获取账号额度…", test_connection: "正在测试模型…" };
+  const messages = { login: "正在申请登录代码…", sync_models: "正在获取全部可用模型…", usage: "正在获取账号额度…" };
   const current = () => !disposed && !signal.aborted && isCurrent();
   const report = error => { if (current()) onError(error); };
   const invoke = (id, values = {}) => action(id, { operationRequest: { profileId: state.profileId, ...values } });
@@ -153,7 +153,7 @@ function createAccountPanel(context, initial, apply, createProviderModelList) {
   });
   codeRow.append(loginCode, copy);
   codeSection.append(node("p", "detail-desc", "复制代码，在浏览器中完成登录。"), codeRow, open);
-  actions.append(modelList.testStatus, login, refreshModels, logout);
+  actions.append(login, refreshModels, logout);
   foot.append(remove);
   accountRow.append(node("span", "setting-title", "账号"), accountLabel);
   form.append(nameRow, accountRow);
@@ -222,7 +222,7 @@ function createAccountPanel(context, initial, apply, createProviderModelList) {
     const target = operation === "usage" ? usageCard : operation === "test_connection" ? testFeedback : generalFeedback;
     if (feedback.parentElement !== target) target.insertBefore(feedback, target === usageCard ? usageWindows : null);
     feedback.hidden = status.hidden && reply.hidden && copyDetails.hidden;
-    testFeedback.hidden = target !== testFeedback || feedback.hidden;
+    testFeedback.hidden = target !== testFeedback || feedback.hidden || !["completed", "failed"].includes(result.state);
     generalFeedback.hidden = target !== generalFeedback || feedback.hidden;
     login.hidden = Boolean(loggedIn) && pending?.operation !== "login";
     login.disabled = busy;
@@ -310,7 +310,10 @@ function createAccountPanel(context, initial, apply, createProviderModelList) {
     } finally {
       if (pending === request) {
         pending = null;
-        if (current()) render();
+        if (current()) {
+          render();
+          if (operation === "test_connection" && outcome) notifyModelTestResult(notify, outcome.error);
+        }
         if (!terminal) await invoke("cancel", request).catch(report);
         if (loggedIn && current() && ticket === revision) await start("usage");
       }

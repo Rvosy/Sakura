@@ -116,7 +116,7 @@ test("changing probe settings cancels discovery and preserves the saved-key acti
   editor.dispose();
 });
 
-test("model test header summarizes the provider failure and opens its original diagnostic", async () => {
+test("model test sends one warning toast and opens the original diagnostic from the model row", async () => {
   const { document, window } = browserFixture();
   const cases = [
     [new Error("denied", { cause: { diagnostics: { http_status: 401 } } }), "测试失败 401"],
@@ -126,10 +126,10 @@ test("model test header summarizes the provider failure and opens its original d
     [new Error("DNS lookup for timeout.example failed"), "测试失败"],
   ];
   let failure;
-  const reports = [];
+  const reports = [], notices = [];
   const editor = createConnectionEditor({ document, window,
     read: () => [{ id: "local", alias: "Local", base_url: "https://example.test/v1", models: ["one"] }],
-    write() {}, cancel() {}, notify() {}, probe: async () => { throw failure; },
+    write() {}, cancel() {}, notify: (...args) => notices.push(args), probe: async () => { throw failure; },
     onError: error => reports.push(error),
   });
   document.body.append(editor.element);
@@ -138,14 +138,11 @@ test("model test header summarizes the provider failure and opens its original d
   for (const [error, label] of cases) {
     failure = error;
     await run.fire("click");
-    const details = header.querySelector(".provider-test-status button");
-    assert.equal(details.textContent, label);
+    assert.deepEqual(notices.splice(0), [[label, "warning"]]);
+    assert.deepEqual(reports, []);
+    const details = editor.element.querySelectorAll("button").find(button => button.getAttribute("aria-label") === "one 测试失败，点击查看详情");
     await details.fire("click");
-    assert.equal(reports.at(-1), error);
+    assert.equal(reports.pop(), error);
   }
-  const url = editor.element.querySelector('[data-provider-field="base_url"]');
-  url.value = "https://new.test/v1";
-  await url.fire("input");
-  assert.equal(header.querySelector(".provider-test-status").hidden, true);
   editor.dispose();
 });
