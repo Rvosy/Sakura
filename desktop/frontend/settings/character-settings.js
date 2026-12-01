@@ -493,9 +493,6 @@ export function createCharacterSettingsFeature({
     syncCharacterArchiveState();
     refreshDirty();
     renderPluginCollections();
-    if (pendingRuntimeCharacterId()) {
-      notify("已选好角色，点击“应用”或“保存并关闭”即可切换。", "info");
-    }
     try {
       await previewRuntimeCharacterVisual(characterId);
     } catch (error) {

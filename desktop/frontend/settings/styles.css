@@ -4019,7 +4019,7 @@ input.is-invalid:hover,
 /* ---------- Toast 轻提示（Cluster A） ---------- */
 .toast-stack {
   position: fixed;
-  top: 18px;
+  top: 12px;
   right: 18px;
   z-index: 3000;
   display: grid;
@@ -4028,7 +4028,14 @@ input.is-invalid:hover,
   pointer-events: none;
 }
 
+.has-custom-titlebar .toast-stack {
+  top: 48px;
+}
+
 .toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   max-width: 360px;
   border: 1px solid var(--sakura-border);
   border-radius: var(--radius-md);
@@ -4036,11 +4043,41 @@ input.is-invalid:hover,
   color: var(--sakura-text);
   font-size: 13px;
   line-height: 1.45;
-  padding: 11px 14px;
+  padding: 10px 14px;
   box-shadow: var(--shadow-card);
   pointer-events: auto;
   cursor: pointer;
   animation: toast-in var(--motion-base) var(--ease) both;
+}
+
+.toast-icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--sakura-primary);
+}
+
+.toast-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toast.is-success {
+  background: color-mix(in srgb, #278655 12%, var(--surface-raised));
+  border-color: color-mix(in srgb, #278655 36%, var(--sakura-border));
+}
+
+.toast.is-success .toast-icon {
+  color: color-mix(in srgb, #278655 82%, var(--sakura-text));
+}
+
+.toast.is-warning {
+  background: color-mix(in srgb, #c85a32 13%, var(--surface-raised));
+  border-color: color-mix(in srgb, #c85a32 40%, var(--sakura-border));
+}
+
+.toast.is-warning .toast-icon {
+  color: color-mix(in srgb, #c85a32 82%, var(--sakura-text));
 }
 
 .toast.is-leaving {

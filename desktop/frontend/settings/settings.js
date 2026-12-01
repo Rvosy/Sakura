@@ -1,4 +1,5 @@
 import { createErrorDialog } from "../core/error-dialog.js";
+import { createToastNotifier } from "../core/toast.js";
 import { installClickIconMotion } from "../core/icons.js";
 import { enhanceSelect, refreshSelect, closeSelects, focusSelect } from "./select-control.js";
 import {
@@ -261,34 +262,14 @@ function setError(error, message = "操作失败") {
   showError({ title: message, error });
 }
 
-// 错误详情进入弹窗，底栏保留重新查看入口；成功和信息使用短暂通知。
+// 错误详情进入弹窗，底栏保留重新查看入口；成功、告警和信息使用短暂通知。
 const toastStack = document.getElementById("toastStack");
-
-function notify(message, type = "info") {
-  if (type === "error") {
-    setError(message);
-    return;
-  }
-  const text = String(message ?? "").trim();
-  if (!text) {
-    return;
-  }
-  setError("");
-  if (!toastStack) {
-    return;
-  }
-  const toast = document.createElement("div");
-  toast.className = `toast is-${type}`;
-  toast.setAttribute("role", "status");
-  toast.textContent = text;
-  toastStack.append(toast);
-  const remove = () => {
-    toast.classList.add("is-leaving");
-    window.setTimeout(() => toast.remove(), 220);
-  };
-  window.setTimeout(remove, 2600);
-  toast.addEventListener("click", remove);
-}
+const notify = createToastNotifier({
+  document,
+  window,
+  getStack: () => toastStack,
+  onError: (message) => setError(message),
+});
 
 // ---------- 未保存改动追踪 ----------
 function computeDirty() {
@@ -854,7 +835,6 @@ async function setTelemetryEnabled() {
   fields.telemetryEnabled.disabled = true;
   try {
     applyTelemetrySnapshot(await rootSettingsClient.telemetrySetEnabled(requested));
-    notify(requested ? "已开启匿名统计。" : "已关闭匿名统计。", "success");
   } catch (error) {
     try {
       applyTelemetrySnapshot(await rootSettingsClient.telemetryGet());
@@ -910,7 +890,6 @@ async function saveUpdatePreferences() {
   try {
     const snapshot = await rootSettingsClient.updatePreferencesSet(fields.updateAutoCheck.checked);
     fields.updateAutoCheck.checked = snapshot.autoCheckEnabled;
-    notify(snapshot.autoCheckEnabled ? "已开启自动检测更新。" : "已关闭自动检测更新。", "success");
   } catch (error) {
     fields.updateAutoCheck.checked = !fields.updateAutoCheck.checked;
     setError(error);
