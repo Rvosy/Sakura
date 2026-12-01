@@ -1,6 +1,18 @@
 import { createIcon } from "../core/icons.js";
 import { createLinearWavyProgress } from "./wavy-progress.js";
 
+function testFailureLabel(error) {
+  const result = error.cause || error;
+  const diagnostics = result.diagnostics || {};
+  const message = [result.message, diagnostics.diagnostic, error.message || String(error)].join(" ");
+  const httpStatus = diagnostics.http_status ?? diagnostics.httpStatus ?? message.match(/\bHTTP\s+([45]\d{2})\b/i)?.[1];
+  if (httpStatus) return `测试失败 ${httpStatus}`;
+  const timeoutCode = [result.code, result.name, diagnostics.cause_code, diagnostics.cause_type]
+    .some(code => /(?:timeout(?:error|exception)?|etimedout)$/i.test(code || ""));
+  return timeoutCode || /\btimed out\b|\b(?:request|connection|read) timeout\b|超时/i.test(message)
+    ? "测试超时" : "测试失败";
+}
+
 // The account plugin and API editor own their requests. This view follows the
 // reported model ID so filtering, status polling and cancellation keep the same row.
 export function createProviderModelList({ document, test, cancel, remove, onError, getUsages }) {
@@ -44,6 +56,28 @@ export function createProviderModelList({ document, test, cancel, remove, onErro
   const empty = node("p", "provider-model-empty");
   list.append(empty);
   element.append(head, list);
+
+  const testStatus = node("span", "provider-test-status");
+  testStatus.setAttribute("role", "status");
+  const statusText = node("span", "");
+  const errorDetails = node("button", "");
+  errorDetails.type = "button";
+  let failure = null;
+  errorDetails.addEventListener("click", () => onError(failure.error, `${failure.id} 连接失败`));
+  testStatus.append(statusText, errorDetails);
+
+  function updateStatus(testing, outcome) {
+    failure = !testing && outcome?.error ? outcome : null;
+    const label = testing ? "测试中…" : outcome && !failure ? "测试成功" : "";
+    testStatus.hidden = !testing && !outcome;
+    testStatus.dataset.state = testing ? "working" : failure ? "failed" : "passed";
+    if (statusText.textContent !== label) statusText.textContent = label;
+    errorDetails.hidden = !failure;
+    if (failure) {
+      errorDetails.textContent = testFailureLabel(failure.error);
+      errorDetails.setAttribute("aria-label", `${errorDetails.textContent}，查看 ${failure.id} 的错误详情`);
+    }
+  }
 
   const rows = new Map();
   let active = "";
@@ -132,10 +166,11 @@ export function createProviderModelList({ document, test, cancel, remove, onErro
     }
   }
   return {
-    element, tools, refreshUsages,
+    element, tools, testStatus, refreshUsages,
     update(models, { testing = "", outcome, blocked = false } = {}) {
       const previous = active;
       active = testing;
+      updateStatus(testing, outcome);
       const ids = new Set(models);
       for (const [id, view] of rows) {
         if (!ids.has(id)) { view.reset(); view.row.remove(); rows.delete(id); }
@@ -154,7 +189,7 @@ export function createProviderModelList({ document, test, cancel, remove, onErro
       refreshUsages();
       filterRows();
     },
-    reset() { active = ""; for (const view of rows.values()) view.reset(); },
+    reset() { active = ""; updateStatus("", null); for (const view of rows.values()) view.reset(); },
     dispose() { for (const view of rows.values()) view.reset(); rows.clear(); },
   };
 }

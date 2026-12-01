@@ -50,6 +50,21 @@ showPage('providers');document.body.dataset.ready='true';
 """
 
 
+def check_provider_dialog(page, title):
+    dialog = page.get_by_role('dialog', name=title, exact=True)
+    expect(dialog).to_be_visible()
+    # Compare the dialog's controls with a normal settings button in the same viewport.
+    box = dialog.evaluate("""el => {
+      const rect = el.getBoundingClientRect();
+      const controls = [...el.querySelectorAll('button')].map(button => button.getBoundingClientRect().height);
+      return {height: rect.height, viewport: innerHeight, top: rect.top, bottom: innerHeight - rect.bottom,
+        largest: Math.max(...controls), normal: document.getElementById('applyButton').getBoundingClientRect().height};
+    }""")
+    assert box['height'] < box['viewport'] * 0.8 and box['largest'] < box['normal'] * 1.7, (title, box)
+    assert abs(box['top'] - box['bottom']) < 3, (title, box)
+    return dialog
+
+
 def check_provider_window(page, origin, output, invoke):
     """Exercise the normal settings entry point with only native IPC replaced."""
     page.expose_function("nativeInvoke", invoke)
@@ -72,6 +87,7 @@ def check_provider_window(page, origin, output, invoke):
     page.goto(origin + '/desktop/frontend/settings/')
     page.locator('[data-page="providers"]').click()
     add = page.get_by_role('button', name='添加模型服务', exact=True)
+    summary = page.locator('.provider-detail-head .provider-test-status')
     key = page.get_by_label('API Key', exact=True)
     expect(key).to_have_value('')
     expect(page.locator('.provider-model-note')).to_have_text('对话模型')
@@ -84,6 +100,7 @@ def check_provider_window(page, origin, output, invoke):
     page.get_by_role('button', name='继续编辑').click()
     expect(key).to_have_value('temporary-key')
     add.click()
+    check_provider_dialog(page, '添加模型服务')
     page.get_by_role('button', name='DeepSeek', exact=True).click()
     expect(page.get_by_label('API 地址')).to_have_value('https://api.deepseek.com/v1')
     search = page.get_by_role('searchbox', name='搜索模型服务')
@@ -110,10 +127,13 @@ def check_provider_window(page, origin, output, invoke):
     page.get_by_role('searchbox', name='筛选当前服务的模型').fill('slow')
     expect(page.locator('.provider-model-row:visible')).to_have_count(1)
     page.get_by_role('button', name='测试 slow-test', exact=True).click()
+    expect(summary).to_have_text('测试中…')
     expect(page.locator('.provider-wavy-active[d]:not([d=""])').first).to_be_visible()
     page.get_by_role('button', name='取消测试 slow-test').click()
     page.get_by_role('button', name='筛选模型', exact=True).click()
-    page.get_by_role('button', name='测试 fixture-model', exact=True).click()
+    expect(summary).to_be_hidden()
+    page.get_by_role('button', name='测试连接', exact=True).click()
+    expect(summary).to_have_text('测试成功')
     expect(page.get_by_role('button', name='fixture-model 测试通过，点击重测')).to_be_visible()
     expect(page.locator('.provider-probe-track')).to_have_count(0)
     expect(page.get_by_role('button', name='测试 slow-test', exact=True)).to_be_enabled()
@@ -131,6 +151,33 @@ def check_provider_window(page, origin, output, invoke):
     expect(page.get_by_role('button', name='删除模型服务')).to_be_in_viewport(ratio=1)
     assert page.locator('.provider-detail').evaluate('el => el.scrollWidth <= el.clientWidth')
     page.screenshot(path=str(output/'provider-900-dark.png'))
+    add.click()
+    check_provider_dialog(page, '添加模型服务')
+    page.screenshot(path=str(output/'provider-presets-dark.png'), animations='disabled')
+    page.keyboard.press('Escape')
+    page.get_by_role('button', name='获取模型列表', exact=True).click()
+    picker = check_provider_dialog(page, '获取到 3 个模型')
+    for control in [picker.get_by_role('searchbox'), search]:
+        expect(control).to_have_css('background-color', 'rgb(24, 33, 44)')
+        expect(control).to_have_css('color', 'rgb(226, 236, 245)')
+        expect(control).to_have_css('appearance', 'none')
+    page.screenshot(path=str(output/'provider-model-picker-dark.png'), animations='disabled')
+    page.keyboard.press('Escape')
+
+    page.get_by_role('button', name='筛选模型', exact=True).click()
+    expect(page.get_by_role('searchbox', name='筛选当前服务的模型')).to_have_css('background-color', 'rgb(24, 33, 44)')
+    page.get_by_role('button', name='测试 alpha', exact=True).click()
+    failure = summary.get_by_role('button', name='测试失败 429，查看 alpha 的错误详情')
+    expect(failure).to_be_in_viewport(ratio=1)
+    page.screenshot(path=str(output/'provider-test-failed-dark.png'))
+    failure.click()
+    details = page.locator('.sakura-error-dialog')
+    details.locator('summary').click()
+    expect(details.locator('pre')).to_contain_text('fixture rate limit')
+    details.get_by_role('button', name='关闭', exact=True).click()
+    key.fill('another-key')
+    expect(summary).to_be_hidden()
+    key.fill('temporary-key')
     page.locator('[data-page="model"]').click()
     page.locator('[data-page="providers"]').click()
     expect(key).to_have_value('temporary-key')
@@ -142,7 +189,7 @@ def check_provider_window(page, origin, output, invoke):
     page.get_by_role('dialog').get_by_role('button', name='确认', exact=True).click()
     expect(page.locator('.provider-model-row')).to_have_count(0)
     expect(page.get_by_role('button', name='1 项模型引用失效')).to_be_visible()
-    expect(page.locator('.sakura-error-dialog')).to_have_count(0)
+    expect(page.locator('.sakura-error-dialog')).to_be_hidden()
     page.close()
 
 
@@ -153,6 +200,12 @@ def run():
         def log_message(self, *args): pass
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if payload['model'] == 'alpha':
+                self.send_response(429)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"fixture rate limit"}}')
+                return
             if payload['model'] == 'slow-test':
                 release_test.wait(8)
             body = json.dumps({'choices':[{'message':{'role':'assistant', 'content':'OK'}, 'finish_reason':'stop'}]}).encode()
@@ -175,7 +228,8 @@ def run():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Handler, directory=str(ROOT)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f'http://127.0.0.1:{server.server_port}'
-    output = ROOT / 'temp/settings-contributions-qa'; output.mkdir(parents=True, exist_ok=True)
+    engine = os.environ.get('SAKURA_BROWSER_ENGINE', 'chromium')
+    output = ROOT / 'temp/settings-contributions-qa' / engine; output.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(prefix='sakura-contributions-') as temporary, sync_playwright() as pw:
             roots = RuntimeRoots(Path(temporary)/'distribution', Path(temporary)/'user')
@@ -226,7 +280,8 @@ def run():
                     raise ValueError(command)
                 snapshot=invoke('settings_plugins_get')
                 assert all(p['state']=='active' for p in snapshot['plugins']), [(p['pluginId'],p['reasonCode']) for p in snapshot['plugins']]
-                browser=pw.chromium.launch(channel=os.environ.get('SAKURA_BROWSER_CHANNEL') or ('msedge' if sys.platform=='win32' else None))
+                channel = os.environ.get('SAKURA_BROWSER_CHANNEL') or ('msedge' if sys.platform == 'win32' else None)
+                browser = pw[engine].launch(channel=channel if engine == 'chromium' else None)
                 errors = []
                 host_page = browser.new_page(viewport={'width':1200,'height':800})
                 host_page.on('pageerror', lambda error: errors.append(str(error)))

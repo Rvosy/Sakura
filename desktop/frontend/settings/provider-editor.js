@@ -212,10 +212,12 @@ export function createConnectionEditor({
     dialog = null;
   }
 
-  function openDialog(className, title) {
-    const panel = el("dialog", `confirm-dialog provider-dialog ${className}`);
+  function openDialog(className, title, ...contents) {
+    const panel = el("dialog", `provider-dialog ${className}`);
     panel.setAttribute("aria-label", title);
-    panel.append(el("h2", "", title));
+    const body = el("div", "confirm-dialog");
+    body.append(el("h2", "", title), ...contents);
+    panel.append(body);
     panel.addEventListener("cancel", event => { event.preventDefault(); closeDialog(); });
     panel.addEventListener("click", event => {
       if (event.target !== panel) return;
@@ -224,6 +226,7 @@ export function createConnectionEditor({
     });
     document.body.append(panel);
     dialog = panel;
+    panel.showModal();
     return panel;
   }
 
@@ -336,7 +339,6 @@ export function createConnectionEditor({
     const testTopBtn = el("button", "secondary-button", "测试连接");
     testTopBtn.type = "button";
     testTopBtn.addEventListener("click", () => request ? cancelRequest() : runProbe("test_connection", profile.models[0]));
-    headActions.append(testTopBtn);
     head.append(identity, headActions);
 
     const form = el("div", "provider-form");
@@ -437,6 +439,7 @@ export function createConnectionEditor({
         modelsChanged();
       },
     });
+    headActions.append(view.testStatus, testTopBtn);
     modelsView = view;
     const fetchBtn = el("button", "secondary-button", "获取模型列表");
     fetchBtn.type = "button";
@@ -517,7 +520,7 @@ export function createConnectionEditor({
       }
       const ticket = { operation, modelId };
       request = ticket;
-      if (outcome?.id === modelId) outcome = null;
+      if (operation === "test_connection") outcome = null;
       updateModels();
       try {
         const result = await probe(operation, { profileId: profile.id, base_url, modelId,
@@ -556,7 +559,6 @@ export function createConnectionEditor({
 
   function openModelPicker(profile, discovered, modelsChanged) {
     const existing = new Set(profile.models || []);
-    const picker = openDialog("model-picker-dialog", `获取到 ${discovered.length} 个模型`);
     const search = el("input", "model-picker-search");
     search.type = "search";
     search.autocomplete = "off";
@@ -626,8 +628,7 @@ export function createConnectionEditor({
       }),
     );
 
-    picker.append(search, toolbar, list, actions);
-    picker.showModal();
+    const picker = openDialog("model-picker-dialog", `获取到 ${discovered.length} 个模型`, search, toolbar, list, actions);
   }
 
   function addApiProfile(preset) {
@@ -649,7 +650,6 @@ export function createConnectionEditor({
   }
 
   function openAddDialog() {
-    const chooser = openDialog("provider-add-dialog", "添加模型服务");
     const grid = el("div", "provider-preset-grid");
     for (const preset of presets) {
       const option = el("button", "provider-preset-option");
@@ -701,8 +701,7 @@ export function createConnectionEditor({
     cancelBtn.addEventListener("click", closeDialog);
     actions.append(cancelBtn);
 
-    chooser.append(grid, actions);
-    chooser.showModal();
+    const chooser = openDialog("provider-add-dialog", "添加模型服务", grid, actions);
   }
 
   function renderAll() {

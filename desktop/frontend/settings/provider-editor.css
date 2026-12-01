@@ -206,27 +206,38 @@
   pointer-events: none;
 }
 
+:is(.connection-editor, .model-picker-dialog) input[type="search"] {
+  -webkit-appearance: none;
+  appearance: none;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  color: var(--sakura-text);
+  font-family: inherit;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+:is(.connection-editor, .model-picker-dialog) input[type="search"]::-webkit-search-decoration,
+:is(.connection-editor, .model-picker-dialog) input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+
+:is(.connection-editor, .model-picker-dialog) input[type="search"]:focus {
+  outline: none;
+  border-color: var(--sakura-primary);
+}
+
 .connection-editor .provider-search-input {
   width: 100%;
   max-width: none;
   min-width: 0;
   height: 34px;
   padding: 6px 26px 6px 30px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  color: var(--sakura-text);
-  font: inherit;
   font-size: 13px;
-  -webkit-user-select: text;
-  user-select: text;
   transition: border-color var(--motion-base) var(--ease);
 }
 
-.connection-editor .provider-search-input:focus {
-  outline: none;
-  border-color: var(--sakura-primary);
-}
 
 .connection-editor .provider-search-clear {
   position: absolute;
@@ -474,7 +485,9 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  flex: 0 0 auto;
+  max-width: 100%;
+  justify-content: flex-end;
+  margin-inline-start: auto;
 }
 
 .connection-editor .provider-head-actions > button {
@@ -482,6 +495,26 @@
   min-height: 34px;
   padding: 6px 12px;
   font-size: 13px;
+}
+
+.provider-test-status {
+  color: var(--sakura-secondary-text);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.provider-test-status[data-state="passed"] { color: color-mix(in srgb, #278655 68%, var(--sakura-text)); }
+.provider-test-status button {
+  min-width: 0;
+  min-height: 0;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--sakura-accent);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 /* 表单区 */
@@ -651,20 +684,9 @@
   max-width: 100%;
   height: 32px;
   padding: 5px 10px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  color: var(--sakura-text);
-  font: inherit;
   font-size: 12.5px;
-  -webkit-user-select: text;
-  user-select: text;
 }
 
-.connection-editor .provider-model-filter:focus {
-  outline: none;
-  border-color: var(--sakura-primary);
-}
 
 .connection-editor .provider-models-tools .secondary-button {
   min-width: 0;
@@ -911,6 +933,27 @@
 }
 
 /* 模型选择弹窗 */
+.provider-dialog {
+  inset: 0;
+  margin: auto;
+  width: min(360px, calc(100vw - 40px));
+  height: auto;
+  height: fit-content;
+  max-height: calc(100dvh - 40px);
+  align-content: start;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--sakura-text);
+  box-shadow: var(--shadow-card);
+}
+
+.provider-dialog > .confirm-dialog {
+  width: 100%;
+  align-content: start;
+}
+
 .provider-dialog::backdrop { background: color-mix(in srgb, var(--sakura-text) 22%, transparent); }
 .provider-stop-icon { width: 11px; height: 11px; border-radius: 2px; background: currentColor; }
 .provider-icon-btn.is-passed .sakura-icon { animation: provider-check-in 260ms var(--ease); }

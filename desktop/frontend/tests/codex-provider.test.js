@@ -303,6 +303,7 @@ test("同步成功后仍可刷新目录，测试指定模型并显示回复和�
   await f.button("刷新模型").fire("click");
   assert.deepEqual(f.component.contributions().modelCatalog[0].profiles[0].models, refreshed);
   await f.button("测试 new-model").fire("click");
+  assert.equal(f.panel.querySelector(".provider-head-actions .provider-test-status").textContent, "测试成功");
   assert.equal(f.calls.at(-1).args.operationRequest.modelId, "new-model");
   assert.match(f.panel.textContent, /new-model.*2\.50 秒/);
   assert.equal(f.panel.querySelector(".codex-test-reply").textContent, "OK");
@@ -328,8 +329,11 @@ test("测试等待中切换模型会取消请求，迟到结果不覆盖新模�
       operation: "test_connection", state: "completed", modelId: "second", reply: "新模型回复" } } };
   }, { account, models });
   const click = f.button("测试 first").fire("click"); await settle();
+  const summary = f.panel.querySelector(".provider-head-actions .provider-test-status");
+  assert.equal(summary.textContent, "测试中…");
   assert.equal(f.button("取消测试 first").disabled, false);
   const changed = f.button("取消测试 first").fire("click"); await settle();
+  assert.equal(summary.hidden, true);
   assert.ok(f.calls.some(call => call.name === "cancel"));
   await f.button("测试 second").fire("click");
   resolve({ values: { operationResult: { requestId: "current-request", operation: "test_connection", state: "completed", modelId: "first", reply: "旧模型回复" } } });
@@ -353,6 +357,7 @@ for (const leave of ["switch", "close"]) for (const operation of ["login", "usag
     const click = f.button({ login: "登录 ChatGPT", usage: "刷新额度", test_connection: "测试 first" }[operation]).fire("click"); await settle();
     if (leave === "switch") {
       await editor.element.querySelectorAll(".provider-card").find(card => card.textContent.includes("Existing")).fire("click");
+      assert.equal(editor.element.querySelector(".provider-head-actions .provider-test-status").hidden, true);
     } else {
       f.lifetime.abort(); f.component.dispose(); editor.dispose();
     }

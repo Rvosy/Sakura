@@ -115,3 +115,37 @@ test("changing probe settings cancels discovery and preserves the saved-key acti
   assert.deepEqual(errors, []);
   editor.dispose();
 });
+
+test("model test header summarizes the provider failure and opens its original diagnostic", async () => {
+  const { document, window } = browserFixture();
+  const cases = [
+    [new Error("denied", { cause: { diagnostics: { http_status: 401 } } }), "测试失败 401"],
+    [new Error("MODEL_PROBE_FAILED|API HTTP 404: model retired"), "测试失败 404"],
+    [new Error("request expired", { cause: { code: "MODEL_READ_TIMEOUT" } }), "测试超时"],
+    [new Error("model-429 is unavailable"), "测试失败"],
+    [new Error("DNS lookup for timeout.example failed"), "测试失败"],
+  ];
+  let failure;
+  const reports = [];
+  const editor = createConnectionEditor({ document, window,
+    read: () => [{ id: "local", alias: "Local", base_url: "https://example.test/v1", models: ["one"] }],
+    write() {}, cancel() {}, notify() {}, probe: async () => { throw failure; },
+    onError: error => reports.push(error),
+  });
+  document.body.append(editor.element);
+  const header = editor.element.querySelector(".provider-detail-head");
+  const run = header.querySelectorAll("button").find(button => button.textContent === "测试连接");
+  for (const [error, label] of cases) {
+    failure = error;
+    await run.fire("click");
+    const details = header.querySelector(".provider-test-status button");
+    assert.equal(details.textContent, label);
+    await details.fire("click");
+    assert.equal(reports.at(-1), error);
+  }
+  const url = editor.element.querySelector('[data-provider-field="base_url"]');
+  url.value = "https://new.test/v1";
+  await url.fire("input");
+  assert.equal(header.querySelector(".provider-test-status").hidden, true);
+  editor.dispose();
+});

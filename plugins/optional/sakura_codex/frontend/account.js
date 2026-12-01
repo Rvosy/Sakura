@@ -153,7 +153,7 @@ function createAccountPanel(context, initial, apply, createProviderModelList) {
   });
   codeRow.append(loginCode, copy);
   codeSection.append(node("p", "detail-desc", "复制代码，在浏览器中完成登录。"), codeRow, open);
-  actions.append(login, refreshModels, logout);
+  actions.append(modelList.testStatus, login, refreshModels, logout);
   foot.append(remove);
   accountRow.append(node("span", "setting-title", "账号"), accountLabel);
   form.append(nameRow, accountRow);
@@ -269,7 +269,7 @@ function createAccountPanel(context, initial, apply, createProviderModelList) {
     if (pending) void cancel().catch(report);
     const request = { ...values, operation, requestId: window.crypto.randomUUID() };
     pending = request;
-    if (operation === "test_connection" && outcome?.id === request.modelId) outcome = null;
+    if (operation === "test_connection") outcome = null;
     const ticket = ++revision;
     let opened = false;
     let terminal = false;
@@ -310,10 +310,7 @@ function createAccountPanel(context, initial, apply, createProviderModelList) {
     } finally {
       if (pending === request) {
         pending = null;
-        if (current()) {
-          render();
-          if (operation === "test_connection" && terminal) feedback.scrollIntoView({ block: "nearest" });
-        }
+        if (current()) render();
         if (!terminal) await invoke("cancel", request).catch(report);
         if (loggedIn && current() && ticket === revision) await start("usage");
       }
