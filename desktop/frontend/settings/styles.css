@@ -4043,14 +4043,6 @@ input.is-invalid:hover,
   animation: toast-in var(--motion-base) var(--ease) both;
 }
 
-.settings-window .toast.is-success {
-  border-inline-start: 3px solid color-mix(in srgb, #278655 80%, var(--sakura-text));
-}
-
-.settings-window .toast.is-warning {
-  border-inline-start: 3px solid color-mix(in srgb, #b66b14 80%, var(--sakura-text));
-}
-
 .toast.is-leaving {
   animation: toast-out var(--motion-base) var(--ease) both;
 }
