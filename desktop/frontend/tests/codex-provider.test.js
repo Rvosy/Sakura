@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { browserFixture, featureFixture, field, snapshot, settle } from "./fixtures/plugin-settings-fixture.js";
-import { createConnectionEditor } from "../../../plugins/builtin/sakura_model_openai_compatible/frontend/connections.js";
+import { createConnectionEditor } from "../settings/provider-editor.js";
 
 const [accountSource, connectionsSource] = await Promise.all([
   readFile(new URL("../../../plugins/optional/sakura_codex/frontend/account.js", import.meta.url), "utf8"),
@@ -12,9 +12,9 @@ const importSource = source => import("data:text/javascript;base64," + Buffer.fr
 const { mount } = await importSource(accountSource);
 const models = [{ modelId: "first", label: "First", inputModalities: ["text", "image"] }, { modelId: "second", label: "Second" }];
 const account = { loggedIn: true, email: "person@example.com", plan: "plus" };
-const button = (root, text) => root.querySelectorAll("button").find(item => item.textContent.endsWith(text));
+const button = (root, text) => root.querySelectorAll("button").find(item => (item.getAttribute("aria-label") === text || item.textContent.endsWith(text)));
 
-function fixture(action, initial = {}) {
+async function fixture(action, initial = {}) {
   const browser = browserFixture();
   browser.window.crypto = { randomUUID: () => "current-request" };
   const values = { profiles: [{ profileId: "first-account", label: "OpenAI Official", createdAt: 1, account: { loggedIn: false }, models: [], ...initial }] };
@@ -22,7 +22,7 @@ function fixture(action, initial = {}) {
   browser.window.navigator = { clipboard: { writeText: async text => copied.push(text) } };
   const lifetime = new AbortController();
   let editor;
-  const component = mount({ ...browser, read: key => values[key], write: () => assert.fail("账号操作应直接保存"),
+  const component = await mount({ ...browser, importModule: path => import(`../${path}`), confirmAction: async () => true, read: key => values[key], write: () => assert.fail("账号操作应直接保存"),
     action: async (name, args) => {
       calls.push({ name, args });
       const result = await action(name, args);
@@ -102,7 +102,7 @@ test("交替添加 API 和多个账号连接按添加顺序排列，登录相互
   assert.deepEqual(names(), ["Unsaved", "OpenAI Official", "Google 官方", "OpenAI Official 2"]);
   await editor.querySelectorAll(".provider-card")[1].fire("click");
   await settle();
-  const detail = editor.querySelector(".admin-detail");
+  const detail = editor.querySelector(".provider-detail");
   await button(detail, "登录 ChatGPT").fire("click");
   assert.deepEqual(codexValues.profiles[1].models, []);
   assert.equal(codexValues.profiles[1].account.loggedIn, false);
@@ -119,7 +119,7 @@ test("删除模型服务不等待登录取消返回，迟到结果不恢复已�
   let finishLogin, finishCancel;
   const loginResponse = new Promise(resolve => { finishLogin = resolve; });
   const cancelResponse = new Promise(resolve => { finishCancel = resolve; });
-  const f = fixture(async name => {
+  const f = await fixture(async name => {
     if (name === "start") return loginResponse;
     if (name === "cancel") return cancelResponse;
     if (name === "remove") return { values: { profiles: [] } };
@@ -143,7 +143,7 @@ test("删除模型服务不等待登录取消返回，迟到结果不恢复已�
 });
 
 test("登录代码可以复制，登录后全部模型立即进入用途目录", async () => {
-  const f = fixture(async (name, args) => {
+  const f = await fixture(async (name, args) => {
     if (name === "start" && args.operationRequest.operation === "usage") return { values: {
       usage: { windows: [], updatedAt: 1 }, operationResult: { requestId: "current-request", state: "completed" },
     } };
@@ -169,7 +169,7 @@ test("登录代码可以复制，登录后全部模型立即进入用途目录",
 
 test("同步失败保留登录，重试后更新完整目录", async () => {
   let attempt = 0;
-  const f = fixture(async name => {
+  const f = await fixture(async name => {
     if (name !== "start") return {};
     attempt++;
     return { values: { account, models: attempt === 1 ? [] : models, operationResult: {
@@ -193,7 +193,7 @@ test("打开账号获取实际额度，刷新失败保留上次数据且可继�
     { label: "额外模型", windowSeconds: 3600, usedPercent: null, resetsAt: null },
   ] };
   let available = true;
-  const f = fixture(async (name, args) => {
+  const f = await fixture(async (name, args) => {
     if (name !== "start") return {};
     assert.equal(args.operationRequest.operation, "usage");
     return { values: { ...(available ? { usage } : {}), operationResult: {
@@ -216,7 +216,7 @@ test("打开账号获取实际额度，刷新失败保留上次数据且可继�
   assert.match(f.panel.textContent, /quota unavailable/);
   await f.button("复制详情").fire("click");
   assert.match(f.copied[0], /HTTP 503: quota unavailable/);
-  assert.equal(f.button("测试模型").disabled, false);
+  assert.equal(f.button("测试 first").disabled, false);
   assert.equal(f.button("刷新模型").disabled, false);
   assert.deepEqual(f.errors, []);
   f.component.dispose();
@@ -228,7 +228,7 @@ for (const operation of ["sync_models", "test_connection", "logout"]) {
     const usageResponse = new Promise(resolve => { finishUsage = resolve; });
     const cancelResponse = new Promise(resolve => { finishCancel = resolve; });
     const refreshed = [...models, { modelId: "new-model", label: "New" }];
-    const f = fixture(async (name, args) => {
+    const f = await fixture(async (name, args) => {
       const request = args.operationRequest;
       if (name === "cancel") return cancelResponse;
       if (name === "logout") return { values: { account: { loggedIn: false }, usage: null, operationResult: {} } };
@@ -244,7 +244,7 @@ for (const operation of ["sync_models", "test_connection", "logout"]) {
       finishCancel({}); finishUsage({ values: { operationResult: { ...usageRequest, state: "cancelled" } } });
       await selecting; f.component.dispose();
     });
-    const label = { sync_models: "刷新模型", test_connection: "测试模型", logout: "退出登录" }[operation];
+    const label = { sync_models: "刷新模型", test_connection: "测试 first", logout: "退出登录" }[operation];
     assert.equal(f.button(label).disabled, false);
     const clicking = f.button(label).fire("click"); await settle();
     assert.ok(f.calls.some(call => call.name === "cancel" && call.args.operationRequest.requestId === usageRequest.requestId));
@@ -265,7 +265,7 @@ for (const operation of ["sync_models", "test_connection", "logout"]) {
 for (const operation of ["usage", "test_connection"]) {
   test(`${operation} 轮询和完成时保留服务列表的键盘焦点`, async t => {
     let completed = false;
-    const f = fixture(async (name, args) => {
+    const f = await fixture(async (name, args) => {
       const request = args.operationRequest;
       if (!["start", "status"].includes(name) || !request.requestId) return {};
       return { values: { operationResult: { ...request, state: completed ? "completed" : "running",
@@ -275,7 +275,7 @@ for (const operation of ["usage", "test_connection"]) {
     const editor = f.workbench();
     t.after(async () => { await f.component.cancel(); await f.runTimers(250); editor.dispose(); f.component.dispose(); });
     await editor.element.querySelectorAll(".provider-card").find(card => card.textContent.includes("OpenAI Official")).fire("click");
-    const clicking = f.button(operation === "usage" ? "刷新额度" : "测试模型").fire("click"); await settle();
+    const clicking = f.button(operation === "usage" ? "刷新额度" : "测试 first").fire("click"); await settle();
     const focused = editor.element.querySelectorAll(".provider-card")[0]; focused.focus();
     await f.runTimers(250);
     assert.equal(f.document.activeElement, focused);
@@ -291,7 +291,7 @@ for (const operation of ["usage", "test_connection"]) {
 
 test("同步成功后仍可刷新目录，测试指定模型并显示回复和耗时", async () => {
   const refreshed = [...models, { modelId: "new-model", label: "New" }];
-  const f = fixture(async (name, args) => {
+  const f = await fixture(async (name, args) => {
     if (name !== "start") return {};
     const request = args.operationRequest;
     return { values: { ...(request.operation === "sync_models" ? { models: refreshed } : {}), operationResult: {
@@ -302,16 +302,14 @@ test("同步成功后仍可刷新目录，测试指定模型并显示回复和�
   assert.equal(f.button("刷新模型").hidden, false);
   await f.button("刷新模型").fire("click");
   assert.deepEqual(f.component.contributions().modelCatalog[0].profiles[0].models, refreshed);
-  const model = f.panel.querySelector('[aria-label="测试使用的模型"]');
-  model.value = "new-model"; await model.fire("change");
-  await f.button("测试模型").fire("click");
+  await f.button("测试 new-model").fire("click");
   assert.equal(f.calls.at(-1).args.operationRequest.modelId, "new-model");
   assert.match(f.panel.textContent, /new-model.*2\.50 秒/);
   assert.equal(f.panel.querySelector(".codex-test-reply").textContent, "OK");
   await f.button("复制详情").fire("click");
   assert.match(f.copied[0], /new-model[\s\S]*OK/);
-  model.value = "first"; await model.fire("change");
-  assert.equal(f.panel.querySelector(".codex-test-reply").hidden, true);
+  await f.button("测试 first").fire("click");
+  assert.equal(f.calls.at(-1).args.operationRequest.modelId, "first");
   assert.deepEqual(f.component.contributions().modelCatalog[0].profiles[0].models, refreshed);
   assert.deepEqual(f.errors, []);
   f.component.dispose();
@@ -322,23 +320,22 @@ test("测试等待中切换模型会取消请求，迟到结果不覆盖新模�
   const response = new Promise(done => { resolve = done; });
   const cancelled = new Promise(done => { finishCancel = done; });
   let started = false;
-  const f = fixture(async (name, args) => {
+  const f = await fixture(async (name, args) => {
     if (name === "cancel") return cancelled;
     if (name !== "start") return {};
     if (!started) { started = true; return response; }
     return { values: { operationResult: { requestId: args.operationRequest.requestId,
       operation: "test_connection", state: "completed", modelId: "second", reply: "新模型回复" } } };
   }, { account, models });
-  const click = f.button("测试模型").fire("click"); await settle();
-  assert.equal(f.button("取消测试").disabled, false);
-  const model = f.panel.querySelector('[aria-label="测试使用的模型"]');
-  model.value = "second"; const changed = model.fire("change"); await settle();
+  const click = f.button("测试 first").fire("click"); await settle();
+  assert.equal(f.button("取消测试 first").disabled, false);
+  const changed = f.button("取消测试 first").fire("click"); await settle();
   assert.ok(f.calls.some(call => call.name === "cancel"));
-  await f.button("测试模型").fire("click");
+  await f.button("测试 second").fire("click");
   resolve({ values: { operationResult: { requestId: "current-request", operation: "test_connection", state: "completed", modelId: "first", reply: "旧模型回复" } } });
   await click;
   finishCancel({}); await changed;
-  assert.equal(model.value, "second");
+  assert.equal(f.calls.filter(call => call.name === "start").at(-1).args.operationRequest.modelId, "second");
   assert.equal(f.panel.querySelector(".codex-test-reply").textContent, "新模型回复");
   assert.deepEqual(f.errors, []);
   f.component.dispose();
@@ -349,11 +346,11 @@ for (const leave of ["switch", "close"]) for (const operation of ["login", "usag
     let resolve;
     const deferred = new Promise(done => { resolve = done; });
     const previousUsage = { windows: [], updatedAt: 1 };
-    const f = fixture(async name => name === "start" ? deferred : {}, operation === "login" ? {} : { account, models, usage: previousUsage });
+    const f = await fixture(async name => name === "start" ? deferred : {}, operation === "login" ? {} : { account, models, usage: previousUsage });
     const previousReading = f.panel.querySelector('.codex-usage-updated').textContent;
     const editor = f.workbench();
     await editor.element.querySelectorAll(".provider-card").find(card => card.textContent.includes("OpenAI Official")).fire("click");
-    const click = f.button({ login: "登录 ChatGPT", usage: "刷新额度", test_connection: "测试模型" }[operation]).fire("click"); await settle();
+    const click = f.button({ login: "登录 ChatGPT", usage: "刷新额度", test_connection: "测试 first" }[operation]).fire("click"); await settle();
     if (leave === "switch") {
       await editor.element.querySelectorAll(".provider-card").find(card => card.textContent.includes("Existing")).fire("click");
     } else {

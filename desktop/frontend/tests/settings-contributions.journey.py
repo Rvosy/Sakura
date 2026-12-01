@@ -35,11 +35,12 @@ function showPage(id) {
   document.querySelectorAll('.settings-page').forEach(p=>{p.classList.toggle('is-active',p.id==='page-'+id);p.hidden=p.id!=='page-'+id;});
   document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('is-active',b.dataset.page===id));
   document.getElementById('pageTitle').textContent = document.querySelector(`[data-page="${id}"] .nav-item-label`)?.textContent || id;
+  document.querySelector('.page-scroll').classList.toggle('is-admin-active', ['providers','memory','plugins'].includes(id));
   feature?.onPageChanged(id);
   models?.onPageChanged(id);
 }
 function dirty(){document.getElementById('applyButton').disabled=!(feature?.isDirty()||models?.isDirty());}
-feature=createPluginSettingsFeature({document,window,invoke:window.nativeInvoke,onDirty:dirty,onError:(error,message)=>{window.lastError=message;if(error)errorDialog.show({error,message});else errorDialog.close();},notify:()=>{},confirmAction:async()=>true,enhanceSelect,refreshSelect,closeSelects,focusSelect,replayMotion:()=>{},removeOverlayAfterExit:async e=>e.remove(),showPage,isCharacterTransitioning:()=>false,hasPendingCharacterSelection:()=>false,onModelCatalogChanged:()=>models?.refreshChoices()});
+feature=createPluginSettingsFeature({document,window,invoke:window.nativeInvoke,onDirty:dirty,onError:(error,message)=>{window.lastError=message;if(error)errorDialog.show({error,message});else errorDialog.close();},notify:()=>{},confirmAction:async()=>true,enhanceSelect,refreshSelect,closeSelects,focusSelect,replayMotion:()=>{},removeOverlayAfterExit:async e=>e.remove(),showPage,isCharacterTransitioning:()=>false,hasPendingCharacterSelection:()=>false,getModelSlots:()=>models?.getModelSlots() || [],onModelCatalogChanged:()=>models?.refreshChoices()});
 models=createProviderSettingsFeature({document,invoke:window.nativeInvoke,onDirty:dirty,onError:e=>{throw e;},enhanceSelect,focusSelect,showPage,getProviderCatalog:()=>feature.providerCatalog()});
 feature.initialize(await window.nativeInvoke('settings_plugins_get')); await models.initialize();
 window.feature=feature; window.models=models; window.showPage=showPage;
@@ -48,10 +49,119 @@ document.getElementById('applyButton').onclick=async()=>{const surfaces=document
 showPage('providers');document.body.dataset.ready='true';
 """
 
+
+def check_provider_window(page, origin, output, invoke):
+    """Exercise the normal settings entry point with only native IPC replaced."""
+    page.expose_function("nativeInvoke", invoke)
+    page.add_init_script("""window.__TAURI__ = {
+      core: {invoke: async (command, args) => {
+        if (/^settings_(plugins|provider_model)_/.test(command)) return nativeInvoke(command, args);
+        if (command === 'settings_capability_manifest') return {
+          schemaVersion:1, windowGeneration:1, unavailableReasons:{},
+          sections:Object.fromEntries([['providers','providers.manage'],['model','model.chat_slot'],['plugins','plugins.manage']]
+            .map(([id, feature])=>[id,{status:'available',features:{[feature]:'available'}}]))
+        };
+        if (command === 'settings_asr_get') return {providers:[]};
+        if (command === 'settings_voice_cache_get') return {directory:'',maxMegabytes:64,idleFill:false};
+        return {};
+      }},
+      event:{listen:async()=>()=>{}},
+      window:{getCurrentWindow:()=>({onCloseRequested:async()=>()=>{},onResized:async()=>()=>{},
+        setDecorations:async()=>{},isMaximized:async()=>false})}
+    };""")
+    page.goto(origin + '/desktop/frontend/settings/')
+    page.locator('[data-page="providers"]').click()
+    add = page.get_by_role('button', name='添加模型服务', exact=True)
+    key = page.get_by_label('API Key', exact=True)
+    expect(key).to_have_value('')
+    expect(page.locator('.provider-model-note')).to_have_text('对话模型')
+    key.fill('temporary-key')
+    page.get_by_role('button', name='显示 API Key').click()
+    expect(key).to_have_attribute('type', 'text')
+    page.get_by_role('button', name='隐藏 API Key').click()
+    expect(key).to_have_attribute('type', 'password')
+    page.locator('#cancelButton').click()
+    page.get_by_role('button', name='继续编辑').click()
+    expect(key).to_have_value('temporary-key')
+    add.click()
+    page.get_by_role('button', name='DeepSeek', exact=True).click()
+    expect(page.get_by_label('API 地址')).to_have_value('https://api.deepseek.com/v1')
+    search = page.get_by_role('searchbox', name='搜索模型服务')
+    search.fill('DeepSeek')
+    expect(page.locator('.provider-card')).to_have_count(1)
+    page.get_by_role('button', name='清空搜索').click()
+    page.get_by_role('button', name='删除模型服务').click()
+    page.locator('.confirm-dialog').get_by_role('button', name='确认', exact=True).click()
+    expect(key).to_have_value('temporary-key')
+
+    add.click()
+    page.get_by_role('button', name='OpenAI Official', exact=True).click()
+    expect(page.get_by_role('button', name='登录 ChatGPT', exact=True)).to_be_visible()
+    page.screenshot(path=str(output/'provider-codex.png'))
+    page.get_by_role('button', name='删除模型服务').click()
+    page.locator('.confirm-dialog').get_by_role('button', name='确认', exact=True).click()
+    expect(key).to_have_value('temporary-key')
+
+    manual = page.get_by_placeholder('手动添加模型 ID')
+    for model in ['slow-test', 'alpha', 'beta', 'gamma', 'delta']:
+        manual.fill(model)
+        manual.press('Enter')
+    page.get_by_role('button', name='筛选模型', exact=True).click()
+    page.get_by_role('searchbox', name='筛选当前服务的模型').fill('slow')
+    expect(page.locator('.provider-model-row:visible')).to_have_count(1)
+    page.get_by_role('button', name='测试 slow-test', exact=True).click()
+    expect(page.locator('.provider-wavy-active[d]:not([d=""])').first).to_be_visible()
+    page.get_by_role('button', name='取消测试 slow-test').click()
+    page.get_by_role('button', name='筛选模型', exact=True).click()
+    page.get_by_role('button', name='测试 fixture-model', exact=True).click()
+    expect(page.get_by_role('button', name='fixture-model 测试通过，点击重测')).to_be_visible()
+    expect(page.locator('.provider-probe-track')).to_have_count(0)
+    expect(page.get_by_role('button', name='测试 slow-test', exact=True)).to_be_enabled()
+    page.set_viewport_size({'width': 1200, 'height': 800})
+    page.screenshot(path=str(output/'provider-1200-light.png'))
+    page.set_viewport_size({'width': 900, 'height': 720})
+    page.evaluate("""async () => {
+      const {applyRuntimeThemeTokens} = await import('../core/theme-runtime.js');
+      applyRuntimeThemeTokens({primary:'#94d6bb',primaryHover:'#b7e9cc',accent:'#ee9ab7',text:'#e2ecf5',
+        secondaryText:'#a9bcd1',mutedText:'#8196ae',pageBackground:'#1c2532',panelBackground:'#243142',
+        inputBackground:'#18212c',bubbleBackground:'#2c3c50',border:'#465c73'});
+    }""")
+    expect(page.locator('.provider-card.is-selected')).to_have_css('border-top-color', 'rgb(148, 214, 187)')
+    expect(page.locator('#saveButton')).to_be_in_viewport(ratio=1)
+    expect(page.get_by_role('button', name='删除模型服务')).to_be_in_viewport(ratio=1)
+    assert page.locator('.provider-detail').evaluate('el => el.scrollWidth <= el.clientWidth')
+    page.screenshot(path=str(output/'provider-900-dark.png'))
+    page.locator('[data-page="model"]').click()
+    page.locator('[data-page="providers"]').click()
+    expect(key).to_have_value('temporary-key')
+    page.get_by_role('button', name='清空模型', exact=True).click()
+    page.get_by_role('dialog').get_by_role('button', name='取消', exact=True).click()
+    expect(page.get_by_role('dialog')).to_have_count(0)
+    expect(page.locator('.provider-model-row')).to_have_count(6)
+    page.get_by_role('button', name='清空模型', exact=True).click()
+    page.get_by_role('dialog').get_by_role('button', name='确认', exact=True).click()
+    expect(page.locator('.provider-model-row')).to_have_count(0)
+    expect(page.get_by_role('button', name='1 项模型引用失效')).to_be_visible()
+    expect(page.locator('.sakura-error-dialog')).to_have_count(0)
+    page.close()
+
+
 def run():
     requests = []
+    release_test = threading.Event()
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args): pass
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if payload['model'] == 'slow-test':
+                release_test.wait(8)
+            body = json.dumps({'choices':[{'message':{'role':'assistant', 'content':'OK'}, 'finish_reason':'stop'}]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            try: self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError): pass  # A cancelled probe closes its HTTP connection.
+
         def do_GET(self):
             if self.path.endswith('/models'):
                 requests.append((self.path, self.headers.get('Authorization')))
@@ -76,12 +186,16 @@ def run():
             (roots.user_root/'config').mkdir()
             for name in ('sakura_assistant', 'sakura_model_openai_compatible', 'sakura_screen_awareness'):
                 shutil.copytree(ROOT/'plugins/builtin'/name, roots.distribution_root/'plugins/builtin'/name, ignore=shutil.ignore_patterns('__pycache__'))
+            codex = roots.distribution_root/'plugins/builtin/sakura_codex'
+            shutil.copytree(ROOT/'plugins/optional/sakura_codex', codex, ignore=shutil.ignore_patterns('__pycache__'))
+            manifest = codex/'plugin.yaml'
+            manifest.write_text(manifest.read_text().replace('enabled: false', 'enabled: true'))
             config = roots.user_root/'data/plugins'/OPENAI_SERVICE/'config.json'; config.parent.mkdir(parents=True)
             config.write_text(json.dumps({'profiles':[{'profileId':'fixture','label':'测试服务','base_url':origin+'/v1','api_key':'fixture-saved-key','timeout_seconds':60,'models':[{'modelId':'fixture-model','contextWindowTokens':96000}]}]}))
             ModelReferenceRepository(roots.user_root).save({'chat':{'serviceKey':OPENAI_SERVICE,'profileId':'fixture','modelId':'fixture-model'},'vision_chat':{'serviceKey':'','profileId':'','modelId':''}})
             common = ("pydantic", "pydantic_core", "typing_extensions", "annotated_types", "typing_inspection")
             for plugin_id, modules in (
-                (OPENAI_SERVICE, common + ("openai", "httpx", "httpcore", "h11", "anyio", "sniffio", "idna", "certifi", "jiter", "distro", "tqdm", "socksio", "colorama")),
+                (OPENAI_SERVICE, common + ("openai", "httpx", "httpcore", "h11", "anyio", "sniffio", "idna", "certifi", "jiter", "distro", "tqdm", "socksio") + (("colorama",) if sys.platform == "win32" else ())),
                 ("sakura.assistant.default", common + ("json_repair",)),
             ):
                 deps = DistributionPaths(roots.distribution_root).plugin_dependency_root_for(plugin_id)
@@ -92,6 +206,8 @@ def run():
                     if source.is_dir(): shutil.copytree(source, deps/source.name, ignore=shutil.ignore_patterns('__pycache__'))
                     else: shutil.copy2(source, deps/source.name)
                 (deps/'.sakura-dependencies.json').write_text(json.dumps({'schemaVersion':1,'kind':'requirements.txt','python':f'{sys.version_info.major}.{sys.version_info.minor}'}))
+            shutil.copytree(DistributionPaths(roots.distribution_root).plugin_dependency_root_for(OPENAI_SERVICE),
+                            DistributionPaths(roots.distribution_root).plugin_dependency_root_for('sakura.model.codex'))
             app = PluginApplicationHost(roots, 'journey', ToolRegistry())
             try:
                 app.start(); assert app.wait_until_loaded(timeout=10)
@@ -111,7 +227,12 @@ def run():
                 snapshot=invoke('settings_plugins_get')
                 assert all(p['state']=='active' for p in snapshot['plugins']), [(p['pluginId'],p['reasonCode']) for p in snapshot['plugins']]
                 browser=pw.chromium.launch(channel=os.environ.get('SAKURA_BROWSER_CHANNEL') or ('msedge' if sys.platform=='win32' else None))
-                page=browser.new_page(viewport={'width':1100,'height':850}); errors=[]
+                errors = []
+                host_page = browser.new_page(viewport={'width':1200,'height':800})
+                host_page.on('pageerror', lambda error: errors.append(str(error)))
+                check_provider_window(host_page, origin, output, invoke)
+                release_test.set()
+                page=browser.new_page(viewport={'width':1100,'height':850})
                 page.on('pageerror',lambda error:errors.append(str(error)))
                 page.expose_function('nativeInvoke',invoke)
                 page.route('**/settings/settings.js',lambda route:route.fulfill(content_type='text/javascript',body=SCRIPT))
@@ -154,13 +275,16 @@ def run():
                 expect(page.locator('[data-provider-field="base_url"]')).to_have_value(origin+'/draft/v1')
                 page.get_by_role('button',name='获取模型列表',exact=True).click()
                 expect(page.locator('.model-picker-dialog')).to_be_visible()
-                page.locator('.model-picker-dialog input[value="unchecked-model"]').uncheck()
+                picker = page.get_by_role('dialog', name='获取到 3 个模型')
+                picker.get_by_role('searchbox').fill('unchecked')
+                expect(picker.get_by_role('checkbox')).to_have_count(1)
+                picker.get_by_role('checkbox').uncheck()
                 page.locator('.model-picker-dialog').get_by_role('button',name='添加',exact=True).click()
-                expect(page.locator('.model-chip').filter(has_text='discovered-model')).to_be_visible()
+                expect(page.locator('.provider-model-row').filter(has_text='discovered-model')).to_be_visible()
                 assert config.read_bytes()==original and not writes
                 page.get_by_placeholder('手动添加模型 ID').fill('manual-model')
-                page.locator('.admin-detail').get_by_role('button',name='添加',exact=True).click()
-                expect(page.locator('.model-chip').filter(has_text='manual-model')).to_be_visible()
+                page.locator('.provider-detail').get_by_role('button',name='添加',exact=True).click()
+                expect(page.locator('.provider-model-row').filter(has_text='manual-model')).to_be_visible()
                 page.locator('[data-provider-field="base_url"]').fill(origin+'/denied/v1')
                 page.get_by_role('button',name='获取模型列表',exact=True).click()
                 expect(page.locator('.sakura-error-dialog')).to_be_visible()
@@ -242,6 +366,7 @@ def run():
                 page.evaluate("showPage('providers')")
                 page.get_by_role('button', name='移除 manual-model', exact=True).click()
                 warning = page.locator('#modelSelectionWarnings')
+                page.get_by_role('button', name='1 项模型引用失效').click()
                 expect(warning).to_be_visible()
                 expect(warning).to_contain_text('manual-model')
                 expect(warning).to_contain_text('对话模型')
@@ -263,6 +388,7 @@ def run():
                 assert saved['api_key'] == 'fixture-draft-key'
                 page.evaluate("showPage('providers')")
                 page.get_by_role('button', name='移除 discovered-model', exact=True).click()
+                page.get_by_role('button', name='1 项模型引用失效').click()
                 expect(warning).to_be_visible()
                 warning.get_by_role('button').click()
                 expect(page.get_by_role('combobox', name='对话模型', exact=True)).to_be_focused()
@@ -301,7 +427,7 @@ def run():
                 assert not errors, errors
                 page.evaluate('numericForm.dispose();feature.dispose();models.dispose()');browser.close()
             finally: app.close()
-    finally: server.shutdown(); server.server_close()
+    finally: release_test.set(); server.shutdown(); server.server_close()
     print('Settings contribution journey passed; screenshots:', output)
 
 if __name__=='__main__': run()

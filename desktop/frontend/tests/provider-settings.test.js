@@ -36,6 +36,7 @@ function browserFixture() {
       return this.options.some((option) => option.value === this._value) ? this._value : "";
     }
     set value(value) { this._value = String(value); }
+    get lastElementChild() { return this.children.at(-1); }
     get options() { return this.children.filter((child) => child.tagName === "option"); }
     get selectedIndex() { return this.options.findIndex((option) => option.value === this.value); }
     get textContent() { return (this.text || "") + this.children.map((child) => child.textContent).join(""); }
@@ -101,12 +102,13 @@ function browserFixture() {
   document.body = new Element("body");
   document.append(document.body);
   for (const id of [
-    "providerStatusStrip", "providerSearch", "addProviderButton", "providerList", "providerDetail",
+    "providerSlotAlert",
     "modelSlots", "modelSelectionWarnings", "contextWindowTokens", "apiTimeout", "apiTemperature", "apiTopPEnabled",
     "apiTopP", "apiMaxTokensEnabled", "apiMaxTokens",
   ]) {
     const element = new Element(id === "addProviderButton" ? "button" : "input");
     element.id = id;
+    if (id === "providerSlotAlert") element.append(new Element("span"));
     document.body.append(element);
   }
   return { document, window: { crypto: { randomUUID: () => "new-provider" } } };
@@ -261,4 +263,23 @@ test("refresh removes retired plugin slots", async () => {
   ui.setCurrent(snapshot()); await ui.feature.refreshCurrent();
   assert.equal(ui.feature.hasModelSettings("memory"), false);
   assert.equal(ui.control("model", "plugin:memory:curation"), null);
+});
+
+test("the reference alert follows the active page and jumps to the affected draft slot", async () => {
+  const ui = fixture();
+  await ui.feature.initialize();
+  ui.feature.onPageChanged("providers");
+  ui.setCatalog([{ serviceKey: "model.remote", profiles: [] }]);
+  const alert = ui.document.getElementById("providerSlotAlert");
+  const warnings = ui.document.getElementById("modelSelectionWarnings");
+  assert.equal(alert.hidden, false);
+  assert.equal(warnings.hidden, true);
+  await alert.fire("click");
+  assert.equal(warnings.hidden, false);
+  await warnings.querySelector("button").fire("click");
+  assert.equal(ui.pages.at(-1), "model");
+  assert.equal(alert.hidden, true);
+  assert.equal(warnings.hidden, true);
+  assert.equal(ui.document.activeElement, ui.control("model", "core:chat"));
+  assert.deepEqual(ui.feature.getModelSlots()[0].selection, ref());
 });

@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Sakura 设置</title>
     <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./provider-editor.css" />
     <link rel="stylesheet" href="../core/data-transfer.css" />
     <script type="module" src="../core/tooltip.js"></script>
   </head>
@@ -106,6 +107,9 @@
               </div>
             </div>
           </div>
+          <button id="providerSlotAlert" class="provider-slot-alert" type="button" aria-controls="modelSelectionWarnings" aria-expanded="false" data-submission-lock hidden>
+            <span class="sakura-icon icon-triangle-alert" aria-hidden="true"></span><span></span>
+          </button>
           <div id="windowControls" class="window-controls" aria-label="窗口控制" hidden>
             <button id="windowMinimize" type="button" aria-label="最小化">
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10" /></svg>

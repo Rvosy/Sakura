@@ -1846,6 +1846,7 @@ async function startSettingsFrontend() {
       runtimePluginController = createPluginSettingsFeature({
         onNavigatePlugin: () => runtimePluginMarketplace?.setView("installed"),
         onCatalogChanged: () => runtimePluginMarketplace?.sync(),
+        getModelSlots: () => runtimeProviderFeature?.getModelSlots() || [],
         onModelCatalogChanged: () => runtimeProviderFeature?.refreshChoices(),
         document,
         window,

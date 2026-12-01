@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createIcon } from "../core/icons.js";
 import { browserFixture } from "./fixtures/plugin-settings-fixture.js";
-import { createConnectionEditor } from "../../../plugins/builtin/sakura_model_openai_compatible/frontend/connections.js";
+import { createConnectionEditor } from "../settings/provider-editor.js";
 import { createCharacterVisualSettings } from "../settings/character-visual-settings.js";
 import { openDownloadSources } from "../settings/download-source-settings.js";
 
@@ -83,4 +83,35 @@ test("download source save failure leaves the editor open and forwards the origi
   assert.equal(dialog.open, true);
   assert.equal(save.disabled, false);
   assert.doesNotMatch(dialog.textContent, /DOWNLOAD_SOURCE_FIXTURE_FAILED/);
+});
+
+test("changing probe settings cancels discovery and preserves the saved-key action", async () => {
+  const { document, window } = browserFixture();
+  let profiles = [{ id: "local", alias: "Local", base_url: "https://example.test/v1",
+    configured: true, credential_action: "keep", api_key: "", models: ["first"] }];
+  let resolveProbe;
+  let cancelled = 0;
+  const errors = [];
+  const editor = createConnectionEditor({ document, window, read: () => profiles, write: value => { profiles = value; },
+    probe: () => new Promise(resolve => { resolveProbe = resolve; }), cancel: () => { cancelled++; },
+    onError: error => errors.push(error), notify() {} });
+  document.body.append(editor.element);
+  const click = label => editor.element.querySelectorAll("button").find(button => button.textContent === label).fire("click");
+  const fetching = click("获取模型列表");
+  const key = editor.element.querySelector('[data-provider-field="api_key"]');
+  key.value = "new-value";
+  await key.fire("input");
+  assert.equal(cancelled, 1);
+  assert.equal(profiles[0].credential_action, "replace");
+  key.value = "";
+  await key.fire("input");
+  assert.equal(profiles[0].credential_action, "keep");
+  resolveProbe({ models: ["stale"] });
+  await fetching;
+  assert.equal(document.querySelector(".model-picker-dialog"), null);
+  await click("清除凭据");
+  assert.equal(profiles[0].credential_action, "clear");
+  assert.equal(profiles[0].api_key, "");
+  assert.deepEqual(errors, []);
+  editor.dispose();
 });

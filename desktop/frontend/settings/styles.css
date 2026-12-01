@@ -2158,14 +2158,6 @@ input[type="checkbox"]:disabled + span {
   align-items: center;
 }
 
-.admin-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
-.status-chip,
 .permission-chip {
   display: inline-flex;
   align-items: center;
@@ -2602,17 +2594,6 @@ input[type="checkbox"]:disabled + span {
   gap: 10px;
 }
 
-#providerDetail > .detail-actions {
-  flex-wrap: nowrap;
-}
-
-#providerDetail > .detail-actions > button {
-  flex: 1 1 0;
-  width: 100%;
-  min-width: 0;
-  padding-inline: 8px;
-}
-
 .danger-button {
   border-color: color-mix(in srgb, var(--sakura-accent) 55%, var(--sakura-border));
   color: var(--sakura-accent);
@@ -2622,22 +2603,6 @@ input[type="checkbox"]:disabled + span {
   margin: 0;
   color: var(--sakura-text);
   font-size: 17px;
-}
-
-.connection-editor .admin-detail > h2,
-.connection-editor .provider-account-title {
-  font-size: 20px;
-  font-weight: var(--font-weight-semibold);
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-
-.connection-editor .admin-detail > h2 {
-  margin-bottom: 8px;
-}
-
-.connection-editor .provider-account-title {
-  margin-bottom: 4px;
 }
 
 .detail-desc {
@@ -2703,276 +2668,6 @@ input[type="checkbox"]:disabled + span {
 body[data-settings-host="runtime-v2"] .nav-item:disabled {
   cursor: not-allowed;
   opacity: 0.48;
-}
-
-/* ---------- 供应商主从页 ---------- */
-
-.provider-card {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 11px;
-  width: 100%;
-  min-width: 0;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  color: var(--sakura-text);
-  padding: 10px 12px;
-  text-align: left;
-  cursor: pointer;
-  transition:
-    border-color var(--motion-base) var(--ease),
-    box-shadow var(--motion-base) var(--ease),
-    transform var(--motion-fast) var(--ease);
-}
-
-.provider-card:hover {
-  border-color: var(--sakura-primary);
-  box-shadow: var(--shadow-pop);
-  transform: translateY(-1px);
-}
-
-.provider-card.is-selected {
-  border-color: var(--sakura-primary);
-  background: color-mix(in srgb, var(--sakura-primary) 8%, var(--surface-raised));
-}
-
-.provider-avatar {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  flex: 0 0 36px;
-  font-size: 18px;
-  line-height: 1;
-}
-
-.provider-avatar.is-initial {
-  color: var(--sakura-primary);
-  font-size: 16px;
-  font-weight: var(--font-weight-semibold);
-}
-
-.provider-avatar-img {
-  width: 22px;
-  height: 22px;
-  display: block;
-  object-fit: contain;
-}
-
-.provider-card-body {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-}
-
-.provider-card-body strong {
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.provider-card-body .card-meta {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.provider-count {
-  flex: 0 0 auto;
-  color: var(--sakura-secondary-text);
-  font-size: 12px;
-  font-weight: var(--font-weight-medium);
-  white-space: nowrap;
-}
-
-.provider-models {
-  display: grid;
-  gap: 10px;
-  padding-top: 4px;
-  border-top: 1px solid var(--sakura-border);
-}
-
-.provider-models-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.provider-models-head h3 {
-  margin: 0;
-  color: var(--sakura-secondary-text);
-  font-size: 12.5px;
-}
-
-.model-chip-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
-.model-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--hairline);
-  border-radius: 999px;
-  background: var(--tint-faint);
-  color: var(--sakura-secondary-text);
-  font-size: 12px;
-  line-height: 1.2;
-  padding: 4px 6px 4px 11px;
-}
-
-.model-chip-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--sakura-muted-text);
-  font-size: 15px;
-  font-weight: var(--font-weight-semibold);
-  line-height: 1;
-}
-
-.model-chip-remove:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--sakura-accent) 16%, transparent);
-  color: var(--sakura-accent);
-  transform: none;
-  box-shadow: none;
-}
-
-.model-add-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.model-add-row .wide-input {
-  flex: 1 1 auto;
-  max-width: none;
-}
-
-.provider-preset-grid {
-  display: grid;
-  gap: 8px;
-}
-
-.admin-detail:has(> .provider-account) {
-  align-content: stretch;
-}
-
-.provider-account {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.provider-account > .detail-actions {
-  margin-top: auto;
-}
-
-.provider-login {
-  display: grid;
-  align-content: start;
-  gap: 16px;
-}
-
-.provider-account-identity {
-  margin: 0;
-  color: var(--sakura-text);
-  font-size: 14px;
-  overflow-wrap: anywhere;
-}
-
-.provider-account-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.provider-avatar .icon-openai,
-.provider-account-title .icon-openai {
-  color: var(--sakura-primary);
-  font-size: 24px;
-}
-
-.provider-login {
-  padding-block: 16px;
-  border-block: 1px solid var(--hairline);
-}
-
-.provider-login > button {
-  justify-self: start;
-}
-
-.provider-login-code {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 16px;
-  border-radius: var(--radius-sm);
-  background: var(--tint-soft);
-}
-
-.provider-login-code code {
-  color: var(--sakura-primary);
-  font-family: "Cascadia Mono", "SFMono-Regular", monospace;
-  font-size: 24px;
-  font-weight: var(--font-weight-semibold);
-  letter-spacing: 0.08em;
-  user-select: all;
-}
-
-.provider-preset-option {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  width: 100%;
-  min-height: 52px;
-  border: 1px solid var(--sakura-border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  color: var(--sakura-text);
-  padding: 8px 12px;
-  font-size: 14px;
-  font-weight: var(--font-weight-medium);
-  text-align: left;
-}
-
-.model-picker-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.model-picker-list {
-  display: grid;
-  gap: 4px;
-  max-height: min(46vh, 360px);
-  overflow-y: auto; scrollbar-gutter: stable;
-  padding-right: 2px;
-}
-
-.model-picker-item {
-  gap: 9px;
-  padding: 5px 4px;
-  font-size: 13px;
-  font-weight: var(--font-weight-regular);
 }
 
 /* ---------- 内置确认弹窗 ---------- */
@@ -4498,13 +4193,7 @@ input.is-invalid:hover,
     grid-template-columns: minmax(0, 1fr) max-content;
   }
 
-  .admin-strip {
-    gap: 6px;
-  }
 
-  .status-chip {
-    padding-inline: 7px;
-  }
 }
 .setting-help-button {
   display: inline-grid;
@@ -4646,27 +4335,13 @@ input.is-invalid:hover,
 .plugin-group-heading .sakura-icon { width: 14px; height: 14px; }
 .plugin-dialog-close, .memory-dialog-close { display: grid; place-items: center; }
 .plugin-dialog-close .sakura-icon, .memory-dialog-close .sakura-icon { width: 20px; height: 20px; }
-.model-chip-remove .sakura-icon, .icon-button .sakura-icon { width: 16px; height: 16px; }
+.icon-button .sakura-icon { width: 16px; height: 16px; }
 
 .plugin-configure { display: inline-flex; align-items: center; gap: 6px; }
 .plugin-configure .sakura-icon { width: 14px; height: 14px; }
 .resource-actions button:has(.sakura-icon) { display: inline-flex; align-items: center; gap: 7px; }
 .resource-actions .sakura-icon { width: 14px; height: 14px; }
 .plugin-settings-dialog .plugin-resource-card:focus-visible { outline: none; }
-.provider-probe-error {
-  margin-top: 12px;
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.provider-probe-error summary {
-  cursor: pointer;
-}
-
-.provider-probe-error p {
-  white-space: pre-wrap;
-}
-
 /* 主动屏幕感知的三个数字框和分辨率下拉框共用同一控件列。 */
 .aligned-controls {
   --screen-awareness-control-width: 120px;
@@ -4698,7 +4373,6 @@ input.is-invalid:hover,
 }
 
 #modelProviderSurface, #modelSettingsSurface, #screenAwarenessSurface, .settings-contributions { display: contents; }
-.connection-editor { display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: 14px; min-height: 0; height: 100%; }
 .provider-unavailable {
   display: grid;
   align-content: start;
@@ -4711,8 +4385,6 @@ input.is-invalid:hover,
   color: var(--sakura-secondary-text);
   line-height: 1.6;
 }
-#page-providers:has(.connection-editor) { grid-template-rows: minmax(0, 1fr); }
-#page-providers:has(.connection-editor):has(.model-selection-warnings:not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
 
 .settings-form { display: contents; }
 /* Upgrade progress stays visible while switching settings pages. */

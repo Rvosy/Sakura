@@ -9,7 +9,8 @@ import { createMorphIcon } from "../../core/morph-icon.js";
 import { createErrorDialog } from "../../core/error-dialog.js";
 import { createAsrWaveform } from "../../audio/asr-waveform.js";
 import { createAsrController } from "../../audio/asr-controller.js";
-import { createConnectionEditor } from "../../../../plugins/builtin/sakura_model_openai_compatible/frontend/connections.js";
+import { PROVIDER_PRESETS } from "../../../../plugins/builtin/sakura_model_openai_compatible/frontend/connections.js";
+import { createConnectionEditor } from "../../settings/provider-editor.js";
 import { mount as mountAsr } from "../../../../plugins/builtin/sakura_asr_hub/frontend/input.js";
 import { createMicrophoneLevels } from "./microphone.js";
 
@@ -108,7 +109,8 @@ function cancelProbe() {
   probe = null;
 }
 const connection = createConnectionEditor({
-  document, window, createIcon, read: () => profiles,
+  document, window, presets: PROVIDER_PRESETS, serviceKey, getModelSlots: () => models?.getModelSlots() || [],
+  confirmAction: message => window.confirm(message), read: () => profiles,
   write: value => { profiles = value; markDirty(); },
   notify, onError, onCatalogChanged: () => models?.refreshChoices(),
   cancel: async () => cancelProbe(),
@@ -130,7 +132,7 @@ const connection = createConnectionEditor({
     text.setAttribute("role", "status");
     text.textContent = operation === "list_models" ? "正在获取模型…" : "正在测试连接…";
     feedback.append(icon, text);
-    connection.element.querySelector(".admin-detail").append(feedback);
+    connection.element.querySelector(".provider-detail").append(feedback);
     const motion = createMorphIcon({ element: stage, initial: "loader-circle" });
     motion.set("loader-circle", review.enabled);
     const ticket = { controller, feedback, motion };
@@ -171,14 +173,14 @@ plugins = createPluginSettingsFeature({
 plugins.initialize(await invoke("settings_plugins_get"));
 models = createProviderSettingsFeature({
   document, invoke, onDirty: () => { if (models?.isDirty()) markDirty(); }, onError, enhanceSelect,
-  getProviderCatalog: providerCatalog,
+  getProviderCatalog: providerCatalog, showPage, focusSelect,
 });
 await models.initialize();
 $("modelProviderSurface").replaceChildren(connection.element);
 connection.update();
 
 function showPage(page) {
-  if (currentPage !== page) { cancelProbe(); void asr?.cancel(); }
+  if (currentPage !== page) { connection.cancel(); void asr?.cancel(); }
   currentPage = page;
   closeSelects();
   document.querySelectorAll(".settings-page").forEach(element => {
@@ -194,6 +196,7 @@ function showPage(page) {
   $("pageTitle").textContent = document.querySelector(`.nav-item[data-page="${page}"] .nav-item-label`)?.textContent || "设置";
   $("pageSubtitle").hidden = true;
   document.querySelector(".page-scroll").classList.toggle("is-admin-active", ["memory", "plugins", "providers"].includes(page));
+  models?.onPageChanged(page);
   if (!["providers", "model"].includes(page)) plugins?.onPageChanged(page);
   replayMotion(document.querySelector(".page-head"), "is-switching");
 }
@@ -348,7 +351,7 @@ window.addEventListener("pagehide", () => {
 showPage("providers");
 review.showDemo = key => {
   const targets = {
-    connection: ["providers", ".detail-actions button"],
+    connection: ["providers", ".provider-head-actions button"],
     apply: [currentPage, "#applyButton"],
     advanced: ["voice", ".advanced-section summary"],
     voice: ["voice", ".asr-input-controls .plugin-setting-actions button:nth-child(2)"],

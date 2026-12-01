@@ -26,6 +26,7 @@ export function createPluginSettingsFeature({
   showPage,
   isCharacterTransitioning,
   hasPendingCharacterSelection,
+  getModelSlots = () => [],
   onModelCatalogChanged = () => {},
   onNavigatePlugin = () => {},
   onCatalogChanged = () => {},
@@ -110,7 +111,7 @@ export function createPluginSettingsFeature({
         context: { document, window, section, read, write, invoke, notify, onError: setError,
           enhanceSelect, refreshSelect, closeSelects, createIcon,
           onCatalogChanged: moduleContributionsChanged,
-          modelServices, modelServicePresets,
+          modelServices, modelServicePresets, getModelSlots, confirmAction,
           readSection: (sectionId, key) => pluginSectionValues(plugin.id, sectionId)[key],
           isCurrent: () => generation === runtimePluginController.snapshot()?.coreGenerationId,
           action: (actionId, values) => runtimePluginController.action({
