@@ -648,7 +648,7 @@ def test_numeric_controls_follow_assistant_result_and_core_projection_into_histo
     from sakura_assistant.agent.actions import AgentEvent
     from app.core_host.assistant_adapter import apply_visual_reply
     from app.core_host.real_chat import _project_reply
-    from sakura_assistant.llm.api_client import AssistantModelClient, ChatCompletionTurn
+    from sakura_assistant.llm.api_client import AssistantModelClient, ChatCompletionTurn, DialogueSettings
     from sakura_assistant.llm.chat_reply import parse_chat_reply
     from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore
 
@@ -656,6 +656,7 @@ def test_numeric_controls_follow_assistant_result_and_core_projection_into_histo
     binding = application.visuals.bind("character", package, resource)
     raw = json.dumps({"segments": [{"ja": "こんにちは", "zh": "你好", "tone": "中性", "control": _control(resource, payload)}]})
     client = MagicMock(spec=AssistantModelClient)
+    client.settings = DialogueSettings(model="model")
     client.complete_with_tools.return_value = ChatCompletionTurn(content=raw, tool_calls=[], message={"role": "assistant", "content": raw})
     client.chat.return_value = parse_chat_reply(raw)
     client.resolve_dialogue_params.return_value = (0.8, {})

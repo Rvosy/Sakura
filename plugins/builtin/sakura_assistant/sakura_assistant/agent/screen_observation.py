@@ -3,54 +3,7 @@ from __future__ import annotations
 from sakura_assistant_contract import ScreenObservation
 
 
-SCREEN_OBSERVATION_TRIGGER_KEYWORDS = (
-    "看屏幕",
-    "观察屏幕",
-    "看看屏幕",
-    "看看当前画面",
-    "帮我看这个",
-)
-SCREEN_OBSERVATION_HISTORY_MARKER = "[Sakura 已自主观察屏幕]"
-MANUAL_SCREEN_OBSERVATION_HISTORY_MARKER = "[Sakura 已附加手动框选截图]"
 SCREEN_OBSERVATION_IMAGE_DETAIL = "high"
-
-
-def should_observe_screen(text: str) -> bool:
-    """判断用户是否明确要求观察屏幕。"""
-    normalized = "".join(text.split()).lower()
-    return any(keyword in normalized for keyword in SCREEN_OBSERVATION_TRIGGER_KEYWORDS)
-
-
-def append_observation_marker(
-    text: str,
-    observation: ScreenObservation,
-    visual_id: str | None = None,
-) -> str:
-    """给历史记录追加观察标记，避免保存 base64 图片。"""
-    _ = observation
-    return f"{text.rstrip()}\n{_marker_with_visual_id(SCREEN_OBSERVATION_HISTORY_MARKER, visual_id)}"
-
-
-def append_manual_observation_marker(
-    text: str,
-    observation: ScreenObservation,
-    visual_id: str | None = None,
-) -> str:
-    """给手动框选截图追加历史标记，避免保存 base64 图片。"""
-    _ = observation
-    return f"{text.rstrip()}\n{_marker_with_visual_id(MANUAL_SCREEN_OBSERVATION_HISTORY_MARKER, visual_id)}"
-
-
-def append_manual_observation_batch_marker(
-    text: str,
-    observations: tuple[ScreenObservation, ...],
-    visual_id: str | None = None,
-) -> str:
-    """给一组手动截图追加不包含图像内容的历史标记。"""
-    if not observations:
-        raise ValueError("manual screen observation batch must not be empty")
-    marker = f"[Sakura 已附加 {len(observations)} 张手动框选截图]"
-    return f"{text.rstrip()}\n{_marker_with_visual_id(marker, visual_id)}"
 
 
 def build_screen_observation_user_message(
@@ -121,11 +74,3 @@ def build_manual_screen_observation_batch_user_message(
         for observation in observations
     )
     return {"role": "user", "content": content}
-
-
-def _marker_with_visual_id(marker: str, visual_id: str | None) -> str:
-    if not visual_id:
-        return marker
-    if marker.endswith("]"):
-        return f"{marker[:-1]}，视觉记录 visual_id={visual_id}]"
-    return f"{marker}，视觉记录 visual_id={visual_id}"

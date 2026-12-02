@@ -14,17 +14,10 @@ from tests.model_fixture import LocalModelClient, mock_http
 from sakura_assistant.agent.actions import AgentEvent
 from sakura_assistant.agent.runtime import (
     AgentRuntime,
-    _chat_provider_system_prompt,
-    _final_provider_system_prompt,
     _redact_tool_result_for_model,
-    _trim_continuation_context_messages,
 )
 from sakura_cancellation import CancellationToken, OperationCancelled
-from sakura_assistant.agent.tool_routing import _filter_openai_tools_for_browser_routing
-
-
 from sakura_assistant.agent.runtime_limits import (
-    MAX_CONTINUATION_CONTEXT_MESSAGES,
     MAX_TOOL_RESULT_CHARS,
     RuntimeLoopSettings,
 )
@@ -59,6 +52,7 @@ def _dummy_tool(name: str, **kwargs: object) -> Tool:
 
 def _dummy_api_client() -> MagicMock:
     client = MagicMock(spec=AssistantModelClient)
+    client.settings = DialogueSettings(model="model")
     client.complete_with_tools.return_value = MagicMock(
         content=json.dumps(
             {"segments": [{"ja": "おはよう", "zh": "早安", "tone": "开心", "portrait": "站立待机"}]},
@@ -120,44 +114,6 @@ def test_tool_logs_report_actual_outcome_without_exposing_result(monkeypatch, ou
     assert "private-tool-result" not in str(tools)
 
 
-def test_continuation_context_trimming_keeps_complete_tool_transactions() -> None:
-    messages: list[ChatMessage] = [
-        {"role": "user", "content": f"old-{index}"}
-        for index in range(MAX_CONTINUATION_CONTEXT_MESSAGES)
-    ]
-    messages.extend(
-        [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "demo", "arguments": "{}"},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
-        ]
-    )
-
-    trimmed = _trim_continuation_context_messages(messages, MAX_CONTINUATION_CONTEXT_MESSAGES)
-
-    assert trimmed[-2]["role"] == "assistant"
-    assert trimmed[-1]["tool_call_id"] == "call_1"
-    assistant_ids = {
-        call["id"]
-        for message in trimmed
-        for call in message.get("tool_calls", [])
-    }
-    assert all(
-        message.get("tool_call_id") in assistant_ids
-        for message in trimmed
-        if message.get("role") == "tool"
-    )
-
-
 def test_large_sequence_tool_result_is_truncated() -> None:
     result = ToolExecutionResult(
         tool_name="large",
@@ -171,42 +127,93 @@ def test_large_sequence_tool_result_is_truncated() -> None:
     assert redacted["content"]["truncated"] is True
 
 
-def test_chat_prompt_budget_excludes_native_visual_reply_instruction() -> None:
-    messages = [
-        ChatMessage(
-            role="user",
-            content=[
-                {"type": "text", "text": "summarize"},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "data:image/png;base64,AAAA"},
-                },
-            ],
-        )
-    ]
-
-    chat_prompt = _chat_provider_system_prompt("system", ["中性"], None)
-    native_prompt = _final_provider_system_prompt(
-        "system", messages, ["中性"], None
-    )
-
-    assert "visual_observation" not in chat_prompt
-    assert "visual_observation" in native_prompt
+def _tool_turn(*names: str) -> ChatCompletionTurn:
+    calls = [NativeToolCall(id=f"call-{name}", name=name, arguments={}) for name in names]
+    return ChatCompletionTurn(content="", tool_calls=calls, message={
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": call.id, "type": "function", "function": {
+            "name": call.name, "arguments": "{}",
+        }} for call in calls],
+    })
 
 
-class TestBrowserRouting:
-    """浏览器工具路由拦截"""
+@pytest.mark.parametrize("user_input", ["请核实这个信息", "用可见浏览器打开网页并总结"])
+def test_model_selects_from_all_registered_tools_on_every_step(user_input):
+    client = _dummy_api_client()
+    registry = ToolRegistry([
+        _dummy_tool("playwright_navigate", group="browser", capability="browser.navigate"),
+        _dummy_tool("playwright_get_text", group="browser"),
+        _dummy_tool("web__web_search", group="plugin"),
+        _dummy_tool("web__fetch_url"),
+        _dummy_tool("recall", group="memory"),
+    ])
+    registry.execute = MagicMock(wraps=registry.execute)
+    navigate = _tool_turn("playwright_navigate")
+    search = _tool_turn("web__web_search", "web__fetch_url")
+    client.complete_with_tools.side_effect = [navigate, search, client.complete_with_tools.return_value]
+    runtime = AgentRuntime(client, "角色", tools=registry)
+    result = runtime.handle_user_message([{"role": "user", "content": user_input}])
 
-    def test_visible_browser_mode_filters_background_web_tools(self) -> None:
-        tools = [
-            {"function": {"name": "playwright_navigate"}},
-            {"function": {"name": "web__web_search"}},
-            {"function": {"name": "add_todo"}},
-        ]
-        result = _filter_openai_tools_for_browser_routing(tools, browser_page_mode=True, visible_browser_mode=True)
-        names = {t["function"]["name"] for t in result}
-        assert "playwright_navigate" in names
-        assert "web__web_search" not in names
+    requests = client.complete_with_tools.call_args_list
+    assert len(requests) == 3
+    registered = {tool.name for tool in registry.all()}
+    for request in requests:
+        assert {tool["function"]["name"] for tool in request.kwargs["tools"]} == registered
+    assert "visual_observation" not in requests[0].args[0]
+    assert all(req.args[0] == requests[0].args[0] for req in requests)
+    assert [msg["role"] for msg in requests[1].args[1]] == ["user", "assistant", "tool"]
+    assert requests[1].args[1][-2]["tool_calls"] == navigate.message["tool_calls"]
+    calls = [*navigate.tool_calls, *search.tool_calls]
+    assert [execution.args[0] for execution in registry.execute.call_args_list] == [call.name for call in calls]
+    results = [msg for msg in requests[2].args[1] if msg["role"] == "tool"]
+    assert [(msg["tool_call_id"], msg["name"]) for msg in results] == [(call.id, call.name) for call in calls]
+    assert [action.payload["content"]["tool"] for action in result.actions] == [call.name for call in calls]
+
+
+def test_call_quota_completes_native_transaction_before_forwarding_images():
+    text_client, vision_client = _dummy_api_client(), _dummy_api_client()
+    images = ["data:image/png;base64,AA==", "data:image/png;base64,AQ=="]
+    registry = ToolRegistry([
+        _dummy_tool("first", handler=lambda _: {"screenshot_data_url": images[0]}),
+        _dummy_tool("second", handler=lambda _: {"screenshot_data_url": images[1]}),
+        _dummy_tool("skipped"),
+    ])
+    text_client.complete_with_tools.return_value = _tool_turn("first", "second", "skipped")
+    runtime = AgentRuntime(text_client, "角色", tools=registry, vision_api_client=vision_client,
+                           runtime_loop_settings=RuntimeLoopSettings(max_tool_calls_per_step=2, max_tool_calls_per_turn=2))
+    runtime.handle_user_message([{"role": "user", "content": "检查"}])
+
+    text_client.complete_with_tools.assert_called_once()
+    vision_client.complete_with_tools.assert_called_once()
+    final = vision_client.complete_with_tools.call_args
+    assert final.kwargs["tools"] == [] and final.kwargs["tool_choice"] == "none"
+    first = text_client.complete_with_tools.call_args
+    for request, has_images in [(first, False), (final, True)]:
+        assert ("visual_observation" in request.args[0]) == has_images
+        schema = request.kwargs["response_format"]["json_schema"]["schema"]
+        assert ("visual_observation" in schema["required"]) == has_images
+    assert final.kwargs["trace_metadata"].snapshot.request.current_input == "检查"
+    messages = final.args[1]
+    assert [msg["role"] for msg in messages] == ["user", "assistant", "tool", "tool", "tool", "user"]
+    assert [msg["tool_call_id"] for msg in messages[2:5]] == ["call-first", "call-second", "call-skipped"]
+    skipped = json.loads(messages[4]["content"])
+    assert skipped["tool_name"] == messages[4]["name"] == "skipped"
+    assert skipped["content"]["reason"] == "tool_call_limit"
+    assert [part["image_url"]["url"] for part in messages[-1]["content"] if part["type"] == "image_url"] == images
+
+
+def test_final_request_propagates_provider_error_after_tool_execution():
+    client = _dummy_api_client()
+    error = ApiRequestError("function_response.name required_field_missing")
+    client.complete_with_tools.side_effect = [_tool_turn("check"), error]
+    runtime = AgentRuntime(client, "角色", tools=ToolRegistry([_dummy_tool("check")]),
+                           runtime_loop_settings=RuntimeLoopSettings(max_agent_steps_per_turn=1))
+
+    with pytest.raises(ApiRequestError) as caught:
+        runtime.handle_user_message([{"role": "user", "content": "检查"}])
+    assert caught.value is error
+    assert client.complete_with_tools.call_count == 2
+    assert client.complete_with_tools.call_args.kwargs["tools"] == []
 
 
 class TestVisionFallback:
@@ -229,6 +236,15 @@ class TestVisionFallback:
                   if isinstance(message["content"], list) for part in message["content"] if part["type"] == "image_url"]
         assert images == [image["image_url"]["url"]]
         assert result.reply.segments[0].translation
+
+    def test_image_request_preserves_unrelated_provider_error(self):
+        client = _dummy_api_client()
+        error = ApiRequestError("invalid image_url: malformed base64")
+        client.complete_with_tools.side_effect = error
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,broken"}}
+        with pytest.raises(ApiRequestError) as caught:
+            AgentRuntime(client, "角色").handle_user_message([{"role": "user", "content": [image]}])
+        assert caught.value is error
 
     def test_visual_reply_extracts_observation_from_same_response(self) -> None:
         client = _dummy_api_client()
@@ -344,55 +360,6 @@ class TestScreenAwarenessEventFlow:
 class TestAgentRuntimeBasics:
     """AgentRuntime 基本属性验证"""
 
-    @pytest.mark.parametrize("snapshot_success", [True, False])
-    def test_auto_browser_snapshot_has_a_matching_tool_call(self, snapshot_success) -> None:
-        client = _dummy_api_client()
-        navigation = {
-            "role": "assistant", "content": None,
-            "tool_calls": [{"id": "navigate-1", "type": "function",
-                "function": {"name": "playwright_navigate", "arguments": "{}"}}],
-        }
-        calls = []
-
-        def complete(_prompt, messages, **_kwargs):
-            calls.append(messages)
-            if len(calls) == 1:
-                return ChatCompletionTurn(content="", message=navigation,
-                    tool_calls=[NativeToolCall(id="navigate-1", name="playwright_navigate", arguments={})])
-            pending = set()
-            results = []
-            for message in messages:
-                if message["role"] == "tool":
-                    assert message["tool_call_id"] in pending, "orphan tool result rejected by provider"
-                    pending.remove(message["tool_call_id"])
-                    results.append(message["name"])
-                else:
-                    assert not pending, "tool transaction interrupted"
-                    pending.update(call["id"] for call in message.get("tool_calls", []))
-            assert not pending
-            assert results == ["playwright_navigate", "playwright_get_text"]
-            return ChatCompletionTurn(
-                content=json.dumps({"segments": [{"ja": "確認したよ。", "zh": "已经检查了。", "tone": "中性"}]}),
-                message={"role": "assistant", "content": ""}, tool_calls=[],
-            )
-
-        client.complete_with_tools.side_effect = complete
-        def snapshot(_args):
-            if not snapshot_success:
-                raise RuntimeError("snapshot failed")
-            return "A page with useful information"
-
-        registry = ToolRegistry([
-            _dummy_tool("playwright_navigate"),
-            _dummy_tool("playwright_get_text", handler=snapshot),
-        ])
-        runtime = AgentRuntime(client, _dummy_system_prompt(), tools=registry, strict_provider_errors=True,
-            runtime_loop_settings=RuntimeLoopSettings(max_agent_steps_per_turn=1))
-        result = runtime.handle_user_message([ChatMessage(role="user", content="用浏览器打开网页并总结")])
-        assert result.reply.segments[0].translation == "已经检查了。"
-        assert len(calls) == 2
-        assert len(navigation["tool_calls"]) == 1, "do not mutate the recorded model response"
-
     def test_final_reply_retries_once_when_json_invalid(self) -> None:
         client = _dummy_api_client()
         client.complete_with_tools.side_effect = [
@@ -467,87 +434,6 @@ class TestAgentRuntimeBasics:
         assert "segments" not in result.reply.segments[0].text
         assert result.reply.segments[0].suppress_tts is True
 
-    def test_final_native_tool_summary_retry_rebuilds_text_messages(self) -> None:
-        class ToolSummaryClient:
-            def __init__(self) -> None:
-                self.settings = SimpleNamespace(model="text-model")
-                self.complete_calls: list[list[ChatMessage]] = []
-                self.chat_messages: list[ChatMessage] = []
-                self.chat_kwargs: dict[str, object] = {}
-
-            def resolve_dialogue_params(self):  # type: ignore[no-untyped-def]
-                return 0.8, {}
-
-            def complete_with_tools(self, _system_prompt, messages, **_kwargs):  # type: ignore[no-untyped-def]
-                self.complete_calls.append(messages)
-                if len(self.complete_calls) == 1:
-                    return ChatCompletionTurn(
-                        content="調べるね。",
-                        tool_calls=[
-                            NativeToolCall(
-                                id="call_1",
-                                name="inspect_tool",
-                                arguments={},
-                            )
-                        ],
-                        message={
-                            "role": "assistant",
-                            "content": "調べるね。",
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {"name": "inspect_tool", "arguments": "{}"},
-                                }
-                            ],
-                        },
-                    )
-                raise ApiRequestError(
-                    "API HTTP 400: function_response.name: [REQUIRED_FIELD_MISSING]"
-                )
-
-            def chat(self, _system_prompt, messages, *_args, **_kwargs):  # type: ignore[no-untyped-def]
-                self.chat_messages = messages
-                self.chat_kwargs = _kwargs
-                return ChatReply(
-                    segments=[
-                        ChatSegment(
-                            text="結果をまとめたよ。",
-                            translation="我整理好工具结果了。",
-                            tone="中性",
-                        )
-                    ]
-                )
-
-        client = ToolSummaryClient()
-        registry = ToolRegistry(
-            [
-                _dummy_tool(
-                    "inspect_tool",
-                    handler=lambda _args: {"answer": "工具结果文本"},
-                )
-            ]
-        )
-        runtime = AgentRuntime(
-            client,  # type: ignore[arg-type]
-            _dummy_system_prompt(),
-            tools=registry,
-            runtime_loop_settings=RuntimeLoopSettings(max_agent_steps_per_turn=1),
-        )
-
-        result = runtime.handle_user_message([ChatMessage(role="user", content="执行工具")])
-
-        assert result.reply.segments[0].translation == "我整理好工具结果了。"
-        assert client.chat_messages
-        assert all(message.get("role") != "tool" for message in client.chat_messages)
-        summary_content = client.chat_messages[-1]["content"]
-        assert isinstance(summary_content, str)
-        assert "工具执行结果如下" in summary_content
-        assert "工具结果文本" in summary_content
-        trace_metadata = client.chat_kwargs["trace_metadata"]
-        assert trace_metadata.snapshot.context_window_tokens == 32_768
-        assert trace_metadata.inspection is not None
-
     def test_reply_repair_fails_before_second_provider_call_when_raw_reply_exceeds_window(
         self,
     ) -> None:
@@ -567,92 +453,6 @@ class TestAgentRuntimeBasics:
             runtime.handle_user_message([ChatMessage(role="user", content="hello")])
 
         assert client.complete_with_tools.call_count == 1
-
-    def test_native_tool_result_block_cache_uses_actual_vision_client(self) -> None:
-        class TextClient:
-            def __init__(self) -> None:
-                self.settings = SimpleNamespace(model="text-model")
-
-            def resolve_dialogue_params(self):  # type: ignore[no-untyped-def]
-                return 0.8, {}
-
-        class VisionClient:
-            def __init__(self) -> None:
-                self.settings = SimpleNamespace(model="vision-model")
-                self.complete_call_count = 0
-
-            def complete_with_tools(self, _system_prompt, _messages, **_kwargs):  # type: ignore[no-untyped-def]
-                self.complete_call_count += 1
-                if self.complete_call_count == 1:
-                    return ChatCompletionTurn(
-                        content="見るね。",
-                        tool_calls=[
-                            NativeToolCall(
-                                id="call_1",
-                                name="inspect_tool",
-                                arguments={},
-                            )
-                        ],
-                        message={
-                            "role": "assistant",
-                            "content": "見るね。",
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {"name": "inspect_tool", "arguments": "{}"},
-                                }
-                            ],
-                        },
-                    )
-                raise ApiRequestError(
-                    "API HTTP 400: function_response.name: [REQUIRED_FIELD_MISSING]"
-                )
-
-            def chat(self, _system_prompt, _messages, *_args, **_kwargs):  # type: ignore[no-untyped-def]
-                return ChatReply(
-                    segments=[
-                        ChatSegment(
-                            text="画像つき結果をまとめたよ。",
-                            translation="我整理好带图工具结果了。",
-                            tone="中性",
-                        )
-                    ]
-                )
-
-        text_client = TextClient()
-        vision_client = VisionClient()
-        registry = ToolRegistry(
-            [
-                _dummy_tool(
-                    "inspect_tool",
-                    handler=lambda _args: {"answer": "vision tool result"},
-                )
-            ]
-        )
-        runtime = AgentRuntime(
-            text_client,  # type: ignore[arg-type]
-            _dummy_system_prompt(),
-            vision_api_client=vision_client,  # type: ignore[arg-type]
-            tools=registry,
-        )
-        messages = [
-            ChatMessage(
-                role="user",
-                content=[
-                    {"type": "text", "text": "看图执行工具"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "data:image/png;base64,AAAA"},
-                    },
-                ],
-            )
-        ]
-
-        result = runtime.handle_user_message(messages)
-
-        assert result.reply.segments[0].translation == "我整理好带图工具结果了。"
-        assert runtime._native_tool_results_blocked_models == {"vision-model"}
 
     def test_cancel_after_planning_stops_before_tool_execution(self) -> None:
         token = CancellationToken()

@@ -21,17 +21,5 @@ from sakura_assistant_contract import (
 # 工具结果截断字符数
 MAX_TOOL_RESULT_CHARS = 6000
 
-# 屏幕观察续跑时保留的消息数上限
-MAX_CONTINUATION_CONTEXT_MESSAGES = 12
-
-# 屏幕观察续跑时保留的文本字符上限
-MAX_CONTINUATION_CONTEXT_TEXT_CHARS = 4000
-
-# 主动事件中保留的最近对话消息数上限
-MAX_EVENT_RECENT_CONVERSATION_MESSAGES = 12
-
-# 主动事件中保留的最近对话文本字符上限
-MAX_EVENT_RECENT_CONVERSATION_CONTENT_CHARS = 800
-
 # 进度回调类型
 ProgressCallback = Callable[[AgentProgress], None]

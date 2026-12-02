@@ -515,25 +515,32 @@ class PromptRuntime:
             inspections.append(_inspect_prompt_section(section, rendered))
 
         system_prompt = "\n\n".join(rendered_sections).strip()
-        runtime_context = ""
-        if snapshot is not None and snapshot.selected:
-            runtime_context = _render_context_snapshot(snapshot)
-            for decision in (*snapshot.selected, *snapshot.dropped):
-                inspections.append(_inspect_context_decision(decision))
-
-        redacted_parts = [_redact_text(system_prompt)]
-        if runtime_context:
-            redacted_parts.append(_redact_runtime_context(snapshot, runtime_context))
-        combined = "\n\n".join(part for part in (system_prompt, runtime_context) if part)
         inspection = PromptInspection(
             recipe_name=recipe.name,
             sections=tuple(inspections),
+            total_chars=len(system_prompt),
+            estimated_tokens=estimate_prompt_tokens(system_prompt),
+            runtime_role=runtime_role,
+            redacted_prompt=_redact_text(system_prompt),
+        )
+        static = PromptBuildResult(system_prompt, "", inspection)
+        return self.with_snapshot(static, snapshot) if snapshot is not None else static
+
+    def with_snapshot(self, static: PromptBuildResult, snapshot: ContextSnapshot) -> PromptBuildResult:
+        """把本步选中的上下文附到已渲染的静态提示。"""
+        runtime_context = _render_context_snapshot(snapshot) if snapshot.selected else ""
+        combined = "\n\n".join(filter(None, (static.system_prompt, runtime_context)))
+        decisions = (*snapshot.selected, *snapshot.dropped)
+        inspection = replace(
+            static.inspection,
+            sections=static.inspection.sections + tuple(_inspect_context_decision(item) for item in decisions),
             total_chars=len(combined),
             estimated_tokens=estimate_prompt_tokens(combined),
-            runtime_role=runtime_role,
-            redacted_prompt="\n\n".join(redacted_parts),
+            redacted_prompt="\n\n".join(filter(None, (
+                static.inspection.redacted_prompt, _redact_runtime_context(snapshot, runtime_context),
+            ))),
         )
-        return PromptBuildResult(system_prompt, runtime_context, inspection, snapshot)
+        return PromptBuildResult(static.system_prompt, runtime_context, inspection, snapshot)
 
 
 def _render_section(section: PromptSection) -> str:
@@ -622,9 +629,7 @@ def _inspect_context_decision(
     )
 
 
-def _redact_runtime_context(snapshot: ContextSnapshot | None, rendered: str) -> str:
-    if snapshot is None:
-        return _redact_text(rendered)
+def _redact_runtime_context(snapshot: ContextSnapshot, rendered: str) -> str:
     redacted = rendered
     for decision in snapshot.selected:
         fragment = decision.fragment

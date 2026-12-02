@@ -215,6 +215,8 @@ def test_next_day_model_request_keeps_history_times_and_session_boundaries(tmp_p
 
     def post(payload, **_kwargs):
         captured.append(payload)
+        if len(captured) == 1:
+            return {"choices": [{"message": {"role": "assistant", "content": "invalid reply"}}]}
         return {"choices": [{"message": {"role": "assistant", "content":
             '{"segments":[{"ja":"こんにちは。","zh":"你好。","tone":"中性"}]}'}}]}
 
@@ -224,6 +226,9 @@ def test_next_day_model_request_keeps_history_times_and_session_boundaries(tmp_p
     runtime.context_orchestrator.history = history
     runtime.handle_user_message([{"role": "user", "content": "我回来了"}])
 
+    assert len(captured) == 2
+    repair_messages = captured[1]["messages"]
+    assert sum(message["content"] == "我今天下午要写报告" for message in repair_messages) == 1
     messages = captured[0]["messages"]
     assert [message["content"] for message in messages if message["role"] == "user"] == [
         "我今天下午要写报告", "我回来了",
