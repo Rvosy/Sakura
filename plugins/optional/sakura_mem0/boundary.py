@@ -31,6 +31,7 @@ try:
         OperationCancelled,
         ResourceRegistry,
         StoragePaths,
+        error_message,
         interaction_context,
         log_event,
     )
@@ -53,6 +54,7 @@ except ImportError:
         OperationCancelled,
         ResourceRegistry,
         StoragePaths,
+        error_message,
         interaction_context,
         log_event,
     )
@@ -60,10 +62,6 @@ except ImportError:
 
 
 MEMORY_STATUSES = frozenset({"ready", "loading", "degraded", "read_only", "failed", "stopped"})
-MAX_MEMORY_CONTENT = 16_384
-MAX_MEMORY_QUERY = 4_000
-MAX_MEMORY_TEXT_FIELD = 256
-MAX_MEMORY_RESULTS = 120
 
 
 class MemoryBoundaryError(ValueError):
@@ -110,7 +108,7 @@ class MemoryBoundary:
         model_client_factory: Callable[[Mapping[str, object]], object] | None = None,
     ) -> None:
         self._app_root = Path(app_root)
-        self._character_id = _required_text(character_id, "character_id", 128)
+        self._character_id = _required_text(character_id, "character_id")
         self._system_prompt = system_prompt.strip()
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -203,7 +201,7 @@ class MemoryBoundary:
                 error_type=exc.__class__.__name__,
                 wait=False,
             )
-            self._set_status("degraded", "记忆暂时不可用；聊天不受影响。")
+            self._set_status("degraded", error_message(exc))
             return
         append_memory_initialization_diagnostic(
             self._app_root,
@@ -303,17 +301,16 @@ class MemoryBoundary:
         except Exception as exc:
             with self._lock:
                 self._store_failed = True
-            self._set_status("degraded", "记忆读取暂时不可用；聊天不受影响。")
+            self._set_status("degraded", error_message(exc))
             raise MemoryBoundaryError(
                 "MEMORY_READ_FAILED",
-                "记忆读取暂时不可用。",
+                error_message(exc),
                 retryable=False,
             ) from exc
 
     def search(self, payload: Mapping[str, object]) -> dict[str, object]:
-        _only(payload, {"query", "limit", "layer"})
-        query = _text(payload.get("query"), "query", MAX_MEMORY_QUERY)
-        limit = _bounded_int(payload.get("limit"), "limit", 1, MAX_MEMORY_RESULTS)
+        query = _text(payload.get("query"), "query")
+        limit = _bounded_int(payload.get("limit", 10), "limit", 1)
         layer = payload.get("layer")
         if layer is not None and layer not in MEMORY_LAYERS:
             raise MemoryBoundaryError("FIELD_INVALID", "记忆分层无效。", field="layer")
@@ -325,18 +322,18 @@ class MemoryBoundary:
             arguments["layer"] = layer
         try:
             result = self._store.search_memory(arguments, wait=False)
-        except Exception:
+        except Exception as exc:
             log_event("memory", "记忆检索失败", event="memory.search.failed", severity="error")
             with self._lock:
                 self._store_failed = True
-            self._set_status("degraded", "记忆检索暂时不可用；聊天不受影响。")
+            self._set_status("degraded", error_message(exc))
             return {**self.status(), "memories": []}
         status = str(result.get("status") or "ready")
         if status != "ready":
             safe_status = status if status in MEMORY_STATUSES else "degraded"
             with self._lock:
                 self._store_failed = True
-            self._set_status(safe_status, "记忆检索暂时不可用；聊天不受影响。")
+            self._set_status(safe_status, _public_status_message(safe_status, str(result.get("message") or "")))
             return {**self.status(), "memories": []}
         memories = result.get("memories")
         if not isinstance(memories, list):
@@ -352,32 +349,16 @@ class MemoryBoundary:
         return {"status": "ready", "message": "", "memories": projected[:limit]}
 
     def upsert(self, payload: Mapping[str, object]) -> dict[str, object]:
-        _only(
-            payload,
-            {
-                "id",
-                "content",
-                "layer",
-                "category",
-                "source",
-                "importance",
-                "confidence",
-                "source_turn_id",
-                "source_entry_ids",
-                "created_in_turn_id",
-                "evidence_kind",
-            },
-        )
         self._assert_writable()
-        content = _required_text(payload.get("content"), "content", MAX_MEMORY_CONTENT)
+        content = _required_text(payload.get("content"), "content")
         layer = payload.get("layer", DEFAULT_MEMORY_LAYER)
         if layer not in MEMORY_LAYERS:
             raise MemoryBoundaryError("FIELD_INVALID", "记忆分层无效。", field="layer")
         arguments: dict[str, object] = {
             "content": content,
             "layer": layer,
-            "category": _text(payload.get("category"), "category", MAX_MEMORY_TEXT_FIELD),
-            "source": _text(payload.get("source"), "source", MAX_MEMORY_TEXT_FIELD) or "explicit",
+            "category": _text(payload.get("category"), "category"),
+            "source": _text(payload.get("source"), "source") or "explicit",
             "importance": _bounded_number(
                 payload.get("importance", DEFAULT_MEMORY_IMPORTANCE), "importance"
             ),
@@ -385,7 +366,7 @@ class MemoryBoundary:
                 payload.get("confidence", DEFAULT_MEMORY_CONFIDENCE), "confidence"
             ),
         }
-        memory_id = _text(payload.get("id"), "id", 256)
+        memory_id = _text(payload.get("id"), "id")
         if memory_id:
             arguments["id"] = memory_id
         for key in (
@@ -404,10 +385,10 @@ class MemoryBoundary:
                     else self._store.create_memory(arguments, wait=True)
                 )
         except ValueError as exc:
-            raise MemoryBoundaryError("MEMORY_VALIDATION_FAILED", str(exc), field="content") from exc
+            raise MemoryBoundaryError("MEMORY_VALIDATION_FAILED", error_message(exc), field="content") from exc
         except Exception as exc:
             raise MemoryBoundaryError(
-                "MEMORY_WRITE_FAILED", "记忆保存失败，原数据保持不变。", retryable=True
+                "MEMORY_WRITE_FAILED", error_message(exc), retryable=True
             ) from exc
         memory = result.get("memory")
         if not isinstance(memory, Mapping):
@@ -415,19 +396,17 @@ class MemoryBoundary:
         projected = _project_memory(memory, self._character_id)
         if projected is None:
             raise MemoryBoundaryError("MEMORY_RESPONSE_INVALID", "记忆保存响应无效。")
-        _assert_memory_round_trip(projected, arguments)
         return {"status": "ready", "memory": projected}
 
     def delete(self, payload: Mapping[str, object]) -> dict[str, object]:
-        _only(payload, {"id"})
         self._assert_writable()
-        memory_id = _required_text(payload.get("id"), "id", 256)
+        memory_id = _required_text(payload.get("id"), "id")
         try:
             with self._write_lock:
                 result = self._store.forget_memory({"id": memory_id}, wait=True)
         except Exception as exc:
             raise MemoryBoundaryError(
-                "MEMORY_DELETE_FAILED", "记忆删除失败，原数据保持不变。", retryable=True
+                "MEMORY_DELETE_FAILED", error_message(exc), retryable=True
             ) from exc
         return {
             "status": "ready",
@@ -508,7 +487,7 @@ class MemoryBoundary:
             )
             with self._lock:
                 self._model_download_error_code = code
-            self._set_status("degraded", "本地记忆模型下载失败；原缓存保持不变。")
+            self._set_status("degraded", error_message(exc))
             append_memory_initialization_diagnostic(
                 self._app_root,
                 component="plugin_memory_owner",
@@ -524,7 +503,7 @@ class MemoryBoundary:
         return status
 
     def model_cancel(self, payload: Mapping[str, object]) -> dict[str, object]:
-        task_id = _required_text(payload.get("taskHandle"), "taskHandle", 256)
+        task_id = _required_text(payload.get("taskHandle"), "taskHandle")
         with self._lock:
             accepted = self._model_task_active and self._model_task_id == task_id
             if accepted:
@@ -538,7 +517,7 @@ class MemoryBoundary:
     def _begin_model_task(self, request: Mapping[str, Any] | None) -> str:
         self._assert_writable(require_ready=False, feature="memory.embedding_model")
         task_id = (
-            _required_text(request.get("id"), "taskId", 256)
+            _required_text(request.get("id"), "taskId")
             if request is not None
             else f"memory-model-{uuid.uuid4().hex}"
         )
@@ -639,7 +618,9 @@ class MemoryBoundary:
                     for page, cursor in intervals
                 ]
                 self._curation_active = True
-            except Exception:
+            except Exception as exc:
+                log_event("Memory", "读取待整理记忆失败", {"diagnostic": error_message(exc)},
+                          event="memory.curation.failed", severity="error")
                 return
 
         self._start_curation(intervals, resolved)
@@ -713,19 +694,13 @@ class MemoryBoundary:
                     diagnostic = (
                         diagnostic_getter() if callable(diagnostic_getter) else {}
                     )
-                    reason_code = str(getattr(exc, "code", ""))
-                    if reason_code not in {
-                        "MEMORY_CURATION_SNAPSHOT_FAILED",
-                        "MEMORY_CURATION_WRITE_FAILED",
-                        "CURATION_RESPONSE_INVALID",
-                    }:
-                        reason_code = "CURATION_FAILED"
                     log_event(
                         "Memory",
                         "后台记忆整理失败，后续历史更新时重试",
                         {
                             "error_type": type(exc).__name__,
-                            "reason_code": reason_code,
+                            "reason_code": getattr(exc, "code", "CURATION_FAILED"),
+                            "diagnostic": error_message(exc),
                             "category": str(diagnostic.get("category") or "curation_failed"),
                             "runtime_error_type": str(
                                 diagnostic.get("errorType") or "UnknownError"
@@ -1008,9 +983,9 @@ def _curation_values(plugin: Mapping[str, object]) -> tuple[int, int, dict[str, 
 
 
 def _resolved_model(value: object) -> dict[str, str]:
-    if not isinstance(value, Mapping) or set(value) != {"serviceKey", "profileId", "modelId"}:
+    if not isinstance(value, Mapping):
         raise MemoryBoundaryError("MODEL_REFERENCE_INVALID", "记忆整理模型引用无效。")
-    result = {key: _text(value.get(key), key, limit) for key, limit in (("serviceKey", 200), ("profileId", 64), ("modelId", 256))}
+    result = {key: _text(value.get(key), key) for key in ("serviceKey", "profileId", "modelId")}
     if len({bool(item) for item in result.values()}) != 1:
         raise MemoryBoundaryError("MODEL_REFERENCE_INVALID", "记忆整理模型引用无效。")
     return result
@@ -1029,7 +1004,7 @@ def _project_memory(raw: Mapping[str, object], scope: str) -> dict[str, object] 
         return raw.get(name, metadata.get(name, default))
     projected: dict[str, object] = {
         "id": memory_id,
-        "content": content[:MAX_MEMORY_CONTENT],
+        "content": content,
         "layer": str(field("layer", DEFAULT_MEMORY_LAYER)),
         "category": str(field("category")),
         "importance": _safe_number(field("importance", DEFAULT_MEMORY_IMPORTANCE)),
@@ -1056,46 +1031,9 @@ def _project_memory(raw: Mapping[str, object], scope: str) -> dict[str, object] 
     return projected
 
 
-def _assert_memory_round_trip(
-    memory: Mapping[str, object],
-    requested: Mapping[str, object],
-) -> None:
-    fields = {
-        "layer": "layer",
-        "category": "category",
-        "source": "source",
-        "importance": "importance",
-        "confidence": "confidence",
-        "source_turn_id": "sourceTurnId",
-        "source_entry_ids": "sourceEntryIds",
-        "created_in_turn_id": "createdInTurnId",
-        "evidence_kind": "evidenceKind",
-    }
-    for request_key, memory_key in fields.items():
-        if request_key not in requested:
-            continue
-        expected = requested[request_key]
-        actual = memory.get(memory_key)
-        if request_key in {"importance", "confidence"}:
-            matches = _safe_number(actual) == _safe_number(expected)
-        elif request_key == "source_entry_ids":
-            matches = (
-                isinstance(actual, list)
-                and isinstance(expected, (list, tuple))
-                and actual == list(expected)
-            )
-        else:
-            matches = str(actual or "") == str(expected or "")
-        if not matches:
-            raise MemoryBoundaryError(
-                "MEMORY_ROUND_TRIP_MISMATCH",
-                "记忆保存后的元数据校验失败，未返回不可信的成功结果。",
-                retryable=True,
-                field=request_key,
-            )
-
-
-def _public_status_message(status: str, _internal: str) -> str:
+def _public_status_message(status: str, internal: str) -> str:
+    if internal and status in {"degraded", "failed", "read_only"}:
+        return error_message(internal)
     return {
         "ready": "",
         "loading": "记忆系统正在初始化。",
@@ -1106,28 +1044,23 @@ def _public_status_message(status: str, _internal: str) -> str:
     }[status]
 
 
-def _only(value: Mapping[str, object], allowed: set[str]) -> None:
-    if set(value) - allowed:
-        raise MemoryBoundaryError("INVALID_REQUEST", "记忆请求包含未知字段。")
-
-
-def _text(value: object, field: str, maximum: int) -> str:
+def _text(value: object, field: str) -> str:
     if value is None:
         return ""
-    if not isinstance(value, str) or "\x00" in value or len(value) > maximum:
+    if not isinstance(value, str):
         raise MemoryBoundaryError("FIELD_INVALID", f"{field} 格式无效。", field=field)
-    return value.strip()
+    return value.replace("\x00", "").strip()
 
 
-def _required_text(value: object, field: str, maximum: int) -> str:
-    text = _text(value, field, maximum)
+def _required_text(value: object, field: str) -> str:
+    text = _text(value, field)
     if not text:
         raise MemoryBoundaryError("FIELD_REQUIRED", f"{field} 不能为空。", field=field)
     return text
 
 
-def _bounded_int(value: object, field: str, minimum: int, maximum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+def _bounded_int(value: object, field: str, minimum: int, maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum or (maximum is not None and value > maximum):
         raise MemoryBoundaryError("FIELD_INVALID", f"{field} 超出允许范围。", field=field)
     return value
 

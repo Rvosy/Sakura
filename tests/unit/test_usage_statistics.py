@@ -124,7 +124,17 @@ def test_statistics_uses_current_builtin_names_and_preserves_unknown_usage(tmp_p
 def test_upgrade_preserves_old_totals_and_enriches_trace_categories(tmp_path):
     from app.storage.usage import trace_replies
     yesterday = datetime.now().astimezone() - timedelta(days=1)
-    trace = make_trace(tmp_path, yesterday)
+    trace = tmp_path / "data/logs/sakura-agent-trace.log"
+    trace.parent.mkdir(parents=True)
+    time = yesterday.isoformat()
+    header = f"追踪编号 : 1\n模型调用 : 1\n时间 : {time}\n"
+    rule = "-" * 60 + "\n"
+    trace.write_text(
+        "=" * 60 + "\n[Agent Trace] 模型请求\n" + rule + header + "模型 : old-model\n用途 : agent_step\n"
+        + rule + "正文\n" + "=" * 60 + "\n[Agent Trace] 模型回复\n" + rule + header
+        + rule + "Token 用量\n  提示词 tokens : 100\n  回复 tokens : 20\n  总计 tokens : 120\n",
+        encoding="utf-8",
+    )
     record = next(trace_replies(trace, {}))
     identity = "trace:" + json.dumps([record["request_time"], record["trace"], record["call"], record["model"]])
     store = UsageStore(tmp_path)

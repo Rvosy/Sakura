@@ -552,7 +552,8 @@ def test_default_assistant_keeps_committed_model_settings_until_session_replacem
     assert chat.send("after-failed-settings-apply", "continue")["name"] == "chat.completed"
     assert [item["model"] for item in chat.requests] == ["fixture-model", "fixture-model"]
     log = (chat.session.character.package_dir / "data/logs/sakura-agent-trace.log").read_text(encoding="utf-8")
-    assert re.findall(r"追踪编号\s*:\s*(\d+)", log) == ["1", "1", "2", "2"]
+    events = [json.loads(line) for line in log.splitlines()]
+    assert [e["trace_id"] for e in events if e["type"] in {"request", "reply"}] == [1, 1, 2, 2]
 
 
 @pytest.fixture

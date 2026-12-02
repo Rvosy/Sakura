@@ -92,11 +92,8 @@ MEMORY_LAYER_LABELS = {
 DEFAULT_MEMORY_IMPORTANCE = 0.5
 DEFAULT_MEMORY_CONFIDENCE = 0.75
 DEFAULT_MEMORY_SOURCE = "manual"
-MAX_MEMORY_SOURCE_ENTRY_IDS = 500
-MAX_MEMORY_SOURCE_ENTRY_ID_CHARS = 128
-CORE_PROFILE_CONTEXT_BUDGET = 1200
-SESSION_CONTEXT_BUDGET = 600
-MEMORY_SECTION_CHAR_BUDGET = 1600
+MEMORY_CONTEXT_CHAR_BUDGET = 6600
+
 DEFAULT_MODELSCOPE_ENDPOINT = "https://www.modelscope.cn"
 DEFAULT_MODELSCOPE_EMBEDDING_REPO = "onnx-community/all-MiniLM-L6-v2-ONNX"
 DEFAULT_MODELSCOPE_EMBEDDING_REVISION = "e1da369847063d70f2fd772226551865bcab1c2d"
@@ -1125,10 +1122,10 @@ class MemoryStore:
         include_episodic = _query_needs_episodic_memory(query_text, mode)
         return _format_memory_context(
             core_profile=core_profile,
-            semantic=grouped[MEMORY_LAYER_SEMANTIC][:8],
-            episodic=grouped[MEMORY_LAYER_EPISODIC][:3] if include_episodic else [],
-            procedural=grouped[MEMORY_LAYER_PROCEDURAL][:3] if include_procedural else [],
-            session=grouped[MEMORY_LAYER_SESSION][:3],
+            semantic=grouped[MEMORY_LAYER_SEMANTIC],
+            episodic=grouped[MEMORY_LAYER_EPISODIC] if include_episodic else [],
+            procedural=grouped[MEMORY_LAYER_PROCEDURAL] if include_procedural else [],
+            session=grouped[MEMORY_LAYER_SESSION],
             status=status,
         )
 
@@ -1244,17 +1241,6 @@ class MemoryStore:
             default_scope=self.scope_id,
             fallback_content=content,
         )
-        memory_id = str(memory.get("id") or memory.get("memory_id") or "").strip()
-        if memory_id:
-            authoritative = mem.get(memory_id)
-            if authoritative is not None:
-                memory = _memory_result_with_requested_fallback(
-                    authoritative,
-                    metadata,
-                    default_scope=self.scope_id,
-                    fallback_content=content,
-                    fallback_id=memory_id,
-                )
         return {"memory": memory, "ok": True}
 
     def remember_memory(self, arguments: dict[str, Any], *, wait: bool = True) -> dict[str, Any]:
@@ -1318,9 +1304,8 @@ class MemoryStore:
             updated_at=_now_iso(),
         )
         raw = mem.update(memory_id, content, metadata=metadata)
-        current = mem.get(memory_id)
         memory = _memory_result_with_requested_fallback(
-            current if current is not None else raw,
+            raw,
             metadata,
             default_scope=self.scope_id,
             fallback_content=content,
@@ -2502,8 +2487,6 @@ def _memory_metadata(
     for key in ("source_turn_id", "created_in_turn_id"):
         value = _optional_text(arguments, key)
         if value:
-            if len(value) > MAX_MEMORY_SOURCE_ENTRY_ID_CHARS:
-                raise ValueError(f"{key} contains an invalid Timeline turn ID")
             metadata[key] = value
     evidence_kind = _optional_text(arguments, "evidence_kind")
     if evidence_kind:
@@ -2514,22 +2497,9 @@ def _memory_metadata(
 
 
 def _merged_source_entry_ids(existing: object, added: object) -> list[str]:
-    result: list[str] = []
-    for value, strict in ((existing, False), (added, True)):
-        if value is None:
-            continue
-        if not isinstance(value, (list, tuple, set)):
-            if not strict:
-                continue
-            raise ValueError("source_entry_ids must be a list of Timeline entry IDs")
-        for item in value:
-            if not isinstance(item, str) or not item or len(item) > MAX_MEMORY_SOURCE_ENTRY_ID_CHARS:
-                if not strict:
-                    continue
-                raise ValueError("source_entry_ids contains an invalid Timeline entry ID")
-            if item not in result:
-                result.append(item)
-    return result[-MAX_MEMORY_SOURCE_ENTRY_IDS:]
+    identifiers = (item for values in (existing, added) if isinstance(values, (list, tuple, set))
+                   for item in values if isinstance(item, str) and item)
+    return list(dict.fromkeys(identifiers))
 
 
 def looks_like_sensitive_memory(content: str) -> bool:
@@ -2677,37 +2647,30 @@ def _format_memory_context(
     if status.strip():
         sections.append(f"记忆系统状态：{status.strip()}")
     if core_profile is not None:
-        content = _clip_text(str(core_profile.get("content") or ""), CORE_PROFILE_CONTEXT_BUDGET)
+        content = str(core_profile.get("content") or "").strip()
         if content:
             sections.append(f"【常驻档案】\n{content}")
     sections.extend(
-        _format_memory_section(
-            title,
-            memories,
-            budget=budget,
-        )
-        for title, memories, budget in (
-            ("【当前任务记忆】", session, SESSION_CONTEXT_BUDGET),
-            ("【相关长期事实】", semantic, MEMORY_SECTION_CHAR_BUDGET),
-            ("【协作规则与偏好】", procedural, MEMORY_SECTION_CHAR_BUDGET),
-            ("【过往事件总结】", episodic, MEMORY_SECTION_CHAR_BUDGET),
+        _format_memory_section(title, memories)
+        for title, memories in (
+            ("【当前任务记忆】", session),
+            ("【相关长期事实】", semantic),
+            ("【协作规则与偏好】", procedural),
+            ("【过往事件总结】", episodic),
         )
         if memories
     )
     if not sections:
         return "暂无可注入的长期记忆。"
     sections.append("注入说明：以上记忆按相关性选择；低置信或过时内容应结合当前对话核实。")
-    return "\n\n".join(sections)
+    return "\n\n".join(sections)[:MEMORY_CONTEXT_CHAR_BUDGET]
 
 
 def _format_memory_section(
     title: str,
     memories: list[dict[str, Any]],
-    *,
-    budget: int,
 ) -> str:
     lines: list[str] = []
-    used = 0
     for memory in memories:
         content = str(memory.get("content") or "").strip()
         if not content:
@@ -2718,20 +2681,10 @@ def _format_memory_section(
         line = f"{prefix} {content}"
         if confidence < 0.7:
             line += f"（置信度 {confidence:.2f}）"
-        if used + len(line) > budget and lines:
-            break
         lines.append(line)
-        used += len(line) + 1
     if not lines:
         return ""
     return f"{title}\n" + "\n".join(lines)
-
-
-def _clip_text(text: str, budget: int) -> str:
-    value = text.strip()
-    if len(value) <= budget:
-        return value
-    return value[: max(0, budget - 1)].rstrip() + "…"
 
 
 def _normalize_memory_results(raw: Any, *, default_scope: str = DEFAULT_MEMORY_SCOPE) -> list[dict[str, Any]]:

@@ -14,6 +14,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+
+def error_message(error: object) -> str:
+    from sakura_provider_errors import sanitize_provider_diagnostic
+
+    secrets = (value for key, value in os.environ.items()
+               if key.upper().endswith(("API_KEY", "TOKEN", "SECRET", "PASSWORD")))
+    return sanitize_provider_diagnostic(str(error), secrets=secrets)
+
+
 _logger: object | None = None
 _operation_id: ContextVar[str] = ContextVar("memory_log_operation", default="")
 

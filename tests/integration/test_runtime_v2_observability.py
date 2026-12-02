@@ -108,12 +108,12 @@ def test_real_core_lifecycle_keeps_stdout_framed_and_uses_only_stderr_bridge(
     assert not (app_root / "data/logs/sakura-runtime.log").exists()
 
 
-def test_core_bootstrap_failure_is_structured_without_stdout_pollution(tmp_path: Path) -> None:
+def test_core_partial_frame_failure_is_structured_without_stdout_pollution(tmp_path: Path) -> None:
     app_root = tmp_path / "app-root"
     app_root.mkdir()
-    result = _run_core(app_root, b"")
+    result = _run_core(app_root, b"\x05\x00")
 
-    assert result.returncode == 74
+    assert result.returncode == 64
     assert result.stdout == b""
     records = _bridge_records(result.stderr)
     assert [record["event"] for record in records] == [
@@ -121,11 +121,11 @@ def test_core_bootstrap_failure_is_structured_without_stdout_pollution(tmp_path:
         "core.error.unhandled",
         "core.process.stopping",
     ]
-    assert records[1]["attributes"]["code"] == "CORE_HOST_TRANSPORT_ERROR"
-    assert records[1]["attributes"]["category"] == "TransportFailure"
-    assert "generation credential bootstrap was missing or incomplete" in records[1]["attributes"]["diagnostic"]
+    assert records[1]["attributes"]["code"] == "CORE_HOST_PROTOCOL_ERROR"
+    assert records[1]["attributes"]["category"] == "ProtocolError"
+    assert "stream ended in the middle of a frame" in records[1]["attributes"]["diagnostic"]
     assert "exception_stack" in records[1]["attributes"]
-    assert b"CORE_HOST_TRANSPORT_ERROR TransportFailure" in result.stderr
+    assert b"CORE_HOST_PROTOCOL_ERROR INCOMPLETE_FRAME" in result.stderr
 
 
 def test_saturated_unread_stderr_cannot_hold_core_bridge_process_open() -> None:

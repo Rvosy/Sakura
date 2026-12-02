@@ -33,13 +33,12 @@ def caller():
 
 
 class RecordingTrace(AgentTraceRecorder):
-    def __init__(self, path):
-        self.documents = []
-        super().__init__(path)
-
-    def _commit_documents(self, documents):
-        self.documents.extend(json.loads(json.dumps(documents)))
-        super()._commit_documents(documents)
+    @property
+    def documents(self):
+        if not self.path.exists():
+            return []
+        events = map(json.loads, self.path.read_text().splitlines())
+        return [event for event in events if event["type"] == "operation_finished"]
 
 
 class Assistant:

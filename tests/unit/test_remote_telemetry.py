@@ -56,7 +56,7 @@ def assistant_metric_host_bridge(monkeypatch):
         finally:
             HOST_CALLER.reset(token)
 
-    logger = _LoggingProxy(SimpleNamespace(_logging_closed=False, _remote_call=remote_call))
+    logger = _LoggingProxy(SimpleNamespace(in_process=False, _logging_closed=False, _remote_call=remote_call))
     # Wait for delivery before a test closes Core's bridge.
     def model_call(candidate):
         delivered.clear()
@@ -139,7 +139,8 @@ def test_extended_model_metric_reaches_the_internal_bridge() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     candidate = {"schema": 2, "modelFamily": "future", "purpose": "new-purpose",
-                 "usage": {"cacheWriteTokens": 7}, "extension": True}
+                 "usage": {"cacheWriteTokens": 7}, "estimate": {"imageTokens": 1024},
+                 "request": {"retryDelayMs": 20}, "queueDepth": 2}
     try:
         diagnostics.submit_telemetry_model_call(candidate)
     finally:

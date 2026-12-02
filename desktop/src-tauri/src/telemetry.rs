@@ -1,8 +1,8 @@
 mod contract;
 mod evidence;
 mod outbox;
-pub(crate) use contract::DiagnosticDetail;
-use contract::{DiagnosticContext, RequestDiagnostic};
+use contract::DiagnosticContext;
+type DiagnosticDetail = serde_json::Map<String, Value>;
 use evidence::ErrorEvidence;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -248,7 +248,6 @@ struct TelemetryErrorCandidate {
     evidence: ErrorEvidence,
     #[serde(default)]
     details: DiagnosticDetail,
-    schema: u8,
     component: String,
     event: String,
     code: String,
@@ -264,8 +263,7 @@ struct TelemetryErrorCandidate {
 #[serde(rename_all = "camelCase")]
 struct TelemetryModelCallMetricV1 {
     #[serde(default)]
-    request: RequestDiagnostic,
-    schema: u8,
+    request: DiagnosticDetail,
     operation_id: Option<String>,
     model_call: u64,
     purpose: String,
@@ -275,39 +273,16 @@ struct TelemetryModelCallMetricV1 {
     latency_ms: u64,
     context_window_tokens: u64,
     context_window_source: String,
-    usage: Option<TokenUsage>,
-    estimate: Option<ContextEstimate>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TokenUsage {
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-    total_tokens: Option<u64>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ContextEstimate {
-    request_tokens: u64,
-    history_tokens: u64,
-    memory_tokens: u64,
-    dynamic_context_tokens: u64,
-    tool_schema_tokens: u64,
-    history_messages: u64,
-    memories: u64,
-    tool_count: u64,
+    #[serde(flatten)]
+    metrics: DiagnosticDetail,
+    usage: Option<DiagnosticDetail>,
+    estimate: Option<DiagnosticDetail>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelCallItem {
-    request: RequestDiagnostic,
+    request: DiagnosticDetail,
     diagnostics: DiagnosticContext,
     installation_id: String,
     run_id: String,
@@ -321,8 +296,10 @@ struct ModelCallItem {
     latency_ms: u64,
     context_window_tokens: u64,
     context_window_source: String,
-    usage: Option<TokenUsage>,
-    estimate: Option<ContextEstimate>,
+    #[serde(skip)]
+    metrics: DiagnosticDetail,
+    usage: Option<DiagnosticDetail>,
+    estimate: Option<DiagnosticDetail>,
 }
 
 impl TelemetryService {
@@ -527,7 +504,8 @@ impl TelemetryService {
 
     pub fn activate_generation(&self, generation_id: &str) {
         if let Ok(mut runtime) = self.inner.runtime.lock() {
-            runtime.active_generation = valid_token(generation_id, 128).map(str::to_string);
+            runtime.active_generation =
+                (!generation_id.is_empty()).then(|| generation_id.to_owned());
         }
     }
 
@@ -565,14 +543,34 @@ impl TelemetryService {
         if active.as_deref() != Some(context.generation_id.as_str()) {
             return Ok(false);
         }
-        let cleaned = forbidden_secret
-            .filter(|s| !s.is_empty())
-            .map(|secret| payload.replace(secret, "[REDACTED]"));
-        let envelope: CoreTelemetryEnvelope =
-            serde_json::from_str(cleaned.as_deref().unwrap_or(payload)).map_err(|_| ())?;
+        let mut wire: Value = serde_json::from_str(payload).map_err(|_| ())?;
+        let secrets = forbidden_secret
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if !secrets.is_empty() {
+            evidence::clean_strings(&mut wire, &secrets);
+        }
+        let envelope: CoreTelemetryEnvelope = serde_json::from_value(wire).map_err(|_| ())?;
         match (envelope.kind.as_str(), envelope.error, envelope.model_call) {
             ("error", Some(candidate), None) => {
-                validate_core_error_candidate(&candidate)?;
+                let mut fields = candidate.evidence.clone();
+                fields.insert("code".into(), json!(candidate.code));
+                for (source, key) in [
+                    ("reasonCode", "reason_code"),
+                    ("causeType", "cause_type"),
+                    ("causeCode", "cause_code"),
+                ] {
+                    if let Some(value) = candidate.details.get(source) {
+                        fields.insert(key.into(), value.clone());
+                    }
+                }
+                if let Some(kind) = &candidate.exception_type {
+                    fields.entry("error_type").or_insert(json!(kind));
+                }
+                if expected_cancellation(Some(&Value::Object(fields))) {
+                    return Ok(false);
+                }
                 self.submit_error_candidate(candidate)
             }
             ("modelCall", None, Some(candidate)) => self.submit_model_call(candidate),
@@ -624,24 +622,23 @@ impl TelemetryService {
         };
         if let Some(name) = runtime_event {
             let mut details = details_from_attributes(severity, attributes);
-            details.outcome = if cancelled {
-                details.severity = None;
-                details.impact = None;
-                Some("cancelled".into())
+            let outcome = if cancelled {
+                details.remove("severity");
+                details.remove("impact");
+                "cancelled".to_owned()
             } else {
-                outcome_attribute(attributes).or_else(|| {
-                    Some(
-                        if event.ends_with("failed") {
-                            "failed"
-                        } else if event.ends_with("cancelled") {
-                            "cancelled"
-                        } else {
-                            "success"
-                        }
-                        .into(),
-                    )
+                outcome_attribute(attributes).unwrap_or_else(|| {
+                    if event.ends_with("failed") {
+                        "failed"
+                    } else if event.ends_with("cancelled") {
+                        "cancelled"
+                    } else {
+                        "success"
+                    }
+                    .into()
                 })
             };
+            details.insert("outcome".into(), json!(outcome));
             self.submit_detailed_event(name, operation_id, details);
         }
 
@@ -653,35 +650,43 @@ impl TelemetryService {
         if cancelled {
             return;
         }
-        let report = allowlisted_runtime_error(source, event, attributes)
-            .or_else(|| allowlisted_runtime_warning(source, severity, event, attributes))
-            .or_else(|| {
-                (matches!(severity, "error" | "warning")
-                    && !matches!(event, "core.error.unhandled" | "core.stderr.detected")
-                    && attributes.is_some_and(|a| {
-                        a.get("diagnostic").is_some() || a.get("exception_stack").is_some()
-                    }))
-                .then(|| {
-                    (
-                        source,
-                        stable_attribute(attributes, "code")
-                            .or_else(|| stable_attribute(attributes, "reason_code"))
-                            .or_else(|| stable_attribute(attributes, "provider_error_code"))
-                            .unwrap_or_else(|| "RUNTIME_ERROR".into()),
-                    )
-                })
-            });
-        if let Some((component, code)) = report {
+        if matches!(severity, "error" | "warning" | "critical")
+            && !matches!(event, "core.error.unhandled" | "core.stderr.detected")
+        {
+            let component = match event.split('.').next() {
+                Some(part @ ("tts" | "memory" | "context" | "screen" | "reply")) => part,
+                _ => source,
+            };
+            let code = ["provider_error_code", "reason_code", "code"]
+                .into_iter()
+                .find_map(|key| stable_attribute(attributes, key))
+                .unwrap_or_else(|| {
+                    match event {
+                        "shell.error.unhandled" => "RUST_PANIC",
+                        "first_run.state.failed" => "FIRST_RUN_STATE_FAILED",
+                        "memory.recall.failed" => "MEMORY_RECALL_FAILED",
+                        "core.spawn.failed" => {
+                            match attributes.and_then(|a| a["category"].as_str()) {
+                                Some("hello_timeout") => "CORE_HELLO_TIMEOUT",
+                                Some("unexpected_exit") => "CORE_UNEXPECTED_EXIT",
+                                _ => "CORE_SPAWN_FAILED",
+                            }
+                        }
+                        _ => "RUNTIME_ERROR",
+                    }
+                    .into()
+                });
             let candidate = TelemetryErrorCandidate {
-                evidence: evidence::from_attributes(attributes),
+                evidence: attributes
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default(),
                 details: details_from_attributes(severity, attributes),
-                schema: 2,
                 component: component.to_string(),
                 event: event.to_string(),
                 code,
-                operation_id: operation_id
-                    .and_then(|value| valid_token(value, 128).map(str::to_string)),
-                exception_type: stable_token_attribute(attributes, "error_type", 128),
+                operation_id: operation_id.filter(|id| !id.is_empty()).map(str::to_owned),
+                exception_type: stable_attribute(attributes, "error_type"),
                 stack: Vec::new(),
             };
             let _ = self.submit_error_candidate(candidate);
@@ -719,11 +724,11 @@ impl TelemetryService {
             arch: std::env::consts::ARCH.into(),
             event: name.into(),
             feature: None,
-            duration_ms: details.elapsed_ms,
+            duration_ms: details.get("elapsedMs").and_then(Value::as_u64),
             from_version: None,
             to_version: None,
             error_code: None,
-            operation_id: operation_id.and_then(|id| valid_token(id, 128).map(str::to_string)),
+            operation_id: operation_id.filter(|id| !id.is_empty()).map(str::to_owned),
             details,
             diagnostics,
         };
@@ -768,6 +773,9 @@ impl TelemetryService {
     }
 
     fn bump_epoch(&self) {
+        if let Ok(mut ring) = self.inner.breadcrumbs.lock() {
+            ring.clear();
+        }
         if let Ok(mut reports) = self.inner.reports.lock() {
             reports.clear();
         }
@@ -851,11 +859,10 @@ impl TelemetryService {
             let accepted = self.submit_detailed_event_generation(
                 "error.repeated",
                 None,
-                DiagnosticDetail {
-                    fingerprint: Some(report.fingerprint.clone()),
-                    occurrence_count: Some(report.count),
-                    ..Default::default()
-                },
+                DiagnosticDetail::from_iter([
+                    ("fingerprint".into(), json!(report.fingerprint)),
+                    ("occurrenceCount".into(), json!(report.count)),
+                ]),
                 report.generation.clone(),
             );
             if !accepted {
@@ -868,20 +875,18 @@ impl TelemetryService {
                 }
             }
         }
-        let details = self.inner.diagnostics.lock().ok().and_then(|d| {
-            (d.dropped + d.failed + d.rejected > 0).then(|| DiagnosticDetail {
-                dropped: Some(d.dropped),
-                failed: Some(d.failed),
-                rejected: Some(d.rejected),
-                ..Default::default()
-            })
-        });
-        if let Some(details) = details {
-            let current = (
-                details.dropped.unwrap_or(0),
-                details.failed.unwrap_or(0),
-                details.rejected.unwrap_or(0),
-            );
+        let counters = self
+            .inner
+            .diagnostics
+            .lock()
+            .ok()
+            .map(|d| (d.dropped, d.failed, d.rejected));
+        if let Some(current) = counters.filter(|c| *c != (0, 0, 0)) {
+            let details = DiagnosticDetail::from_iter([
+                ("dropped".into(), json!(current.0)),
+                ("failed".into(), json!(current.1)),
+                ("rejected".into(), json!(current.2)),
+            ]);
             if let Ok(mut last) = self.inner.summary_sent.lock() {
                 if *last != current
                     && self.submit_detailed_event_generation(
@@ -930,10 +935,10 @@ impl TelemetryService {
     }
 
     fn submit_error_candidate(&self, mut candidate: TelemetryErrorCandidate) -> Result<bool, ()> {
-        if candidate.details.stage.as_deref() != Some("cleanup")
+        if candidate.details.get("stage").and_then(Value::as_str) != Some("cleanup")
             && [
                 Some(candidate.code.as_str()),
-                candidate.details.reason_code.as_deref(),
+                candidate.details.get("reasonCode").and_then(Value::as_str),
             ]
             .into_iter()
             .flatten()
@@ -942,6 +947,7 @@ impl TelemetryService {
                     code,
                     "TTS_DISABLED"
                         | "TTS_PROVIDER_NOT_SELECTED"
+                        | "TTS_PORT_IN_USE"
                         | "MEMORY_NOT_READY"
                         | "GENERATION_INVALIDATED"
                         | "SERVICE_BINDING_EXPIRED"
@@ -950,16 +956,22 @@ impl TelemetryService {
         {
             return Ok(false);
         }
-        evidence::bound(&mut candidate.evidence);
+        if [&candidate.component, &candidate.event, &candidate.code]
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(());
+        }
+        candidate.evidence = evidence::project(&candidate.evidence, false);
+        candidate.details = evidence::project(&candidate.details, true);
         candidate
             .details
-            .severity
-            .get_or_insert_with(|| "error".into());
+            .entry("severity")
+            .or_insert(json!("error"));
         candidate
             .details
-            .impact
-            .get_or_insert_with(|| "unavailable".into());
-        validate_error_candidate(&candidate)?;
+            .entry("impact")
+            .or_insert(json!("unavailable"));
         let Some((installation_id, epoch)) = self.installation_context() else {
             return Ok(false);
         };
@@ -1011,8 +1023,8 @@ impl TelemetryService {
             candidate.component,
             candidate.event,
             candidate.code,
-            candidate.details.reason_code,
-            candidate.details.stage,
+            candidate.details.get("reasonCode"),
+            candidate.details.get("stage"),
             candidate.evidence.get("diagnostic"),
             candidate.evidence.get("exception_stack"),
             candidate.evidence.get("exception_chain"),
@@ -1042,7 +1054,7 @@ impl TelemetryService {
         let mut report = ErrorReport {
             evidence: candidate.evidence,
             fingerprint_version: 3,
-            details: candidate.details.clone(),
+            details: candidate.details,
             diagnostics: self.diagnostic_context(),
             schema: 3,
             report_id: Uuid::new_v4().hyphenated().to_string(),
@@ -1059,7 +1071,7 @@ impl TelemetryService {
                 arch: std::env::consts::ARCH.to_string(),
                 webview_version: tauri::webview_version()
                     .ok()
-                    .and_then(|value| valid_token(&value, 128).map(str::to_string)),
+                    .filter(|value| !value.is_empty()),
             },
             error: ErrorDescriptor {
                 component: candidate.component,
@@ -1105,12 +1117,31 @@ impl TelemetryService {
     }
 
     fn submit_model_call(&self, candidate: TelemetryModelCallMetricV1) -> Result<bool, ()> {
-        validate_model_call(&candidate)?;
+        if candidate.purpose.trim().is_empty()
+            || candidate.model_family.trim().is_empty()
+            || candidate.outcome.trim().is_empty()
+        {
+            return Err(());
+        }
         let Some((installation_id, epoch)) = self.installation_context() else {
             return Ok(false);
         };
         let item = ModelCallItem {
-            request: candidate.request,
+            metrics: evidence::metrics(&candidate.metrics),
+            request: {
+                let mut fields = evidence::metrics(&candidate.request);
+                for key in [
+                    "faultDomain",
+                    "reasonCode",
+                    "stage",
+                    "compatibilityFallback",
+                ] {
+                    if let Some(text) = candidate.request.get(key).and_then(Value::as_str) {
+                        fields.insert(key.into(), json!(text));
+                    }
+                }
+                fields
+            },
             diagnostics: self.diagnostic_context(),
             installation_id,
             run_id: self.inner.run_id.clone(),
@@ -1124,8 +1155,8 @@ impl TelemetryService {
             latency_ms: candidate.latency_ms,
             context_window_tokens: candidate.context_window_tokens,
             context_window_source: candidate.context_window_source,
-            usage: candidate.usage,
-            estimate: candidate.estimate,
+            usage: candidate.usage.map(|fields| evidence::metrics(&fields)),
+            estimate: candidate.estimate.map(|fields| evidence::metrics(&fields)),
         };
         Ok(self.enqueue_at_epoch(TelemetryRecord::ModelCall(item), epoch))
     }
@@ -1148,11 +1179,7 @@ impl TelemetryService {
         ) {
             return;
         }
-        if !matches!(source, "rust" | "core" | "webview" | "plugin")
-            || !matches!(severity, "trace" | "debug" | "info" | "warning" | "error")
-            || !valid_event_name(channel, 32)
-            || !valid_event_name(event, 96)
-        {
+        if source.is_empty() || event.is_empty() || channel.is_empty() {
             return;
         }
         let mut ring = match self.inner.breadcrumbs.lock() {
@@ -1472,7 +1499,7 @@ fn record_endpoint(record: &TelemetryRecord) -> &'static str {
 }
 
 fn encode_records(endpoint: &str, records: &[TelemetryRecord]) -> Option<Vec<u8>> {
-    let (value, limit) = match endpoint {
+    let (mut value, limit) = match endpoint {
         "/v3/errors" => {
             if records.len() != 1 {
                 return None;
@@ -1502,7 +1529,14 @@ fn encode_records(endpoint: &str, records: &[TelemetryRecord]) -> Option<Vec<u8>
             let items = records
                 .iter()
                 .map(|record| match record {
-                    TelemetryRecord::ModelCall(item) => serde_json::to_value(item).ok(),
+                    TelemetryRecord::ModelCall(item) => {
+                        let mut wire = serde_json::to_value(item).ok()?;
+                        let fields = wire.as_object_mut()?;
+                        for (key, value) in &item.metrics {
+                            fields.entry(key).or_insert_with(|| value.clone());
+                        }
+                        Some(wire)
+                    }
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -1510,6 +1544,7 @@ fn encode_records(endpoint: &str, records: &[TelemetryRecord]) -> Option<Vec<u8>
         }
         _ => return None,
     };
+    evidence::clean_strings(&mut value, &crate::runtime_log::environment_secrets());
     let bytes = serde_json::to_vec(&value).ok()?;
     (bytes.len() <= limit).then_some(bytes)
 }
@@ -1610,430 +1645,52 @@ fn persist_telemetry(
     Ok(saved_id)
 }
 
-fn validate_core_error_candidate(candidate: &TelemetryErrorCandidate) -> Result<(), ()> {
-    if candidate.component != "core" || candidate.event != "core.error.unhandled" {
-        return Err(());
-    }
-    validate_error_candidate(candidate)
-}
-
-fn validate_error_candidate(candidate: &TelemetryErrorCandidate) -> Result<(), ()> {
-    if !matches!(candidate.schema, 1 | 2 | 3)
-        || !validate_detail(&candidate.details)
-        || !valid_event_name(&candidate.component, 32)
-        || !valid_event_name(&candidate.event, 96)
-        || !valid_code(&candidate.code)
-        || candidate.evidence.len() > 40
-        || candidate
-            .operation_id
-            .as_deref()
-            .is_some_and(|value| valid_token(value, 128).is_none())
-        || candidate
-            .exception_type
-            .as_deref()
-            .is_some_and(|value| valid_token(value, 128).is_none())
-        || candidate.stack.len() > 16
-        || candidate
-            .stack
-            .iter()
-            .any(|frame| !valid_stack_frame(frame))
-    {
-        return Err(());
-    }
-    Ok(())
-}
-
-fn validate_model_call(candidate: &TelemetryModelCallMetricV1) -> Result<(), ()> {
-    const PURPOSES: &[&str] = &[
-        "agent_step",
-        "final_reply",
-        "reply_repair",
-        "screen_observation",
-        "proactive_reply",
-        "background_agent",
-        "memory_curation",
-        "memory_curation_repair",
-    ];
-    const FAMILIES: &[&str] = &[
-        "openai",
-        "anthropic",
-        "gemini",
-        "deepseek",
-        "custom",
-        "unknown",
-    ];
-    if !matches!(candidate.schema, 1 | 2)
-        || !validate_request(&candidate.request)
-        || candidate.model_call == 0
-        || !PURPOSES.contains(&candidate.purpose.as_str())
-        || !FAMILIES.contains(&candidate.model_family.as_str())
-        || !matches!(
-            candidate.outcome.as_str(),
-            "success" | "failed" | "cancelled"
-        )
-        || !matches!(
-            candidate.context_window_source.as_str(),
-            "provider" | "configured" | "fallback" | "unknown"
-        )
-        || candidate
-            .operation_id
-            .as_deref()
-            .is_some_and(|value| valid_token(value, 128).is_none())
-        || candidate
-            .error_code
-            .as_deref()
-            .is_some_and(|value| !valid_code(value))
-        || (candidate.outcome == "success" && candidate.error_code.is_some())
-    {
-        return Err(());
-    }
-    Ok(())
-}
-
-fn valid_stack_frame(frame: &SafeStackFrame) -> bool {
-    let any = frame.module.is_some()
-        || frame.function.is_some()
-        || frame.file.is_some()
-        || frame.line.is_some();
-    any && frame
-        .line
-        .is_none_or(|line| line > 0 && line <= 10_000_000 && frame.file.is_some())
-        && frame
-            .module
-            .as_deref()
-            .is_none_or(|value| valid_token(value, 128).is_some())
-        && frame
-            .function
-            .as_deref()
-            .is_none_or(|value| valid_token(value, 128).is_some())
-        && frame.file.as_deref().is_none_or(|value| {
-            !value.starts_with('/')
-                && !value.contains(':')
-                && !value.contains("..")
-                && value.len() <= 240
-                && value.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'-' | b'.')
-                })
-        })
-}
-
 fn valid_uuid_v4(value: &str) -> bool {
     Uuid::parse_str(value)
         .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.hyphenated().to_string() == value)
 }
 
-fn valid_token(value: &str, max: usize) -> Option<&str> {
-    (!value.is_empty()
-        && value.len() <= max
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')))
-    .then_some(value)
-}
-
-fn valid_event_name(value: &str, max: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max
-        && value.bytes().enumerate().all(|(index, byte)| {
-            if index == 0 {
-                byte.is_ascii_lowercase()
-            } else {
-                byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'.' | b'_' | b'-')
-            }
-        })
-}
-
-fn valid_code(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value.bytes().enumerate().all(|(index, byte)| {
-            if index == 0 {
-                byte.is_ascii_uppercase()
-            } else {
-                byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
-            }
-        })
-}
-
-pub(crate) fn validate_detail(detail: &DiagnosticDetail) -> bool {
-    if [
-        detail.queue_ms,
-        detail.request_ms,
-        detail.engine_total_ms,
-        detail.inference_ms,
-        detail.reference_ms,
-        detail.frontend_ms,
-        detail.gpt_ms,
-        detail.sovits_ms,
-        detail.audio_seconds,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|value| !value.is_finite() || value < 0.0)
-    {
-        return false;
-    }
-    let Ok(Value::Object(fields)) = serde_json::to_value(detail) else {
-        return false;
-    };
-    for (key, value) in fields {
-        if let Some(value) = value.as_str() {
-            if key == "file" {
-                if !valid_stack_frame(&SafeStackFrame {
-                    module: None,
-                    function: None,
-                    file: Some(value.into()),
-                    line: None,
-                }) {
-                    return false;
-                }
-            } else if matches!(
-                key.as_str(),
-                "providerId"
-                    | "bundleVersion"
-                    | "bundleSourceCommit"
-                    | "requestedBackend"
-                    | "backend"
-                    | "profile"
-                    | "runtimeMode"
-                    | "gpuName"
-                    | "gpuDriver"
-            ) {
-                if value.chars().count() > 128 {
-                    return false;
-                }
-            } else if valid_token(value, 128).is_none() {
-                return false;
-            }
-            let choices: &[&str] = match key.as_str() {
-                "severity" => &["warning", "error", "critical"],
-                "impact" => &["unavailable", "degraded", "diagnostic"],
-                "probeOutcome" => &[
-                    "ready",
-                    "timeout",
-                    "spawn_failed",
-                    "exited",
-                    "invalid_output",
-                    "unavailable",
-                ],
-                "recoveryOutcome" => &["success", "failed", "skipped", "unknown"],
-                "outcome" => &["success", "failed", "cancelled", "degraded", "skipped"],
-                "repairOutcome" => &["valid", "invalid", "request_failed", "cancelled"],
-                "referenceCache" => &["memory", "disk", "package", "miss"],
-                "synthesisStatus" => &["completed", "stopped_at_limit"],
-                _ => &[],
-            };
-            if !choices.is_empty() && !choices.contains(&value) {
-                return false;
-            }
-            if key.ends_with("Code") && !valid_code(value) {
-                return false;
-            }
-        } else if let Some(value) = value.as_u64() {
-            if value > 9_007_199_254_740_991 {
-                return false;
+fn details_from_attributes(severity: &str, attributes: Option<&Value>) -> DiagnosticDetail {
+    let mut detail = DiagnosticDetail::new();
+    if let Some(fields) = attributes.and_then(Value::as_object) {
+        detail = evidence::project(fields, true);
+        if let Some(nested) = fields.get("diagnostic_detail").and_then(Value::as_object) {
+            detail.extend(evidence::project(nested, true));
+        }
+        for (source, target) in [
+            ("sourceFile", "file"),
+            ("sourceLine", "line"),
+            ("windowLabel", "surface"),
+            ("deadlineMs", "timeoutMs"),
+            ("durationMs", "elapsedMs"),
+            ("returnCode", "exitCode"),
+            ("providerErrorCode", "reasonCode"),
+        ] {
+            if let Some(value) = detail.remove(source) {
+                detail.entry(target).or_insert(value);
             }
         }
     }
-    if detail.file.is_none() && (detail.line.is_some() || detail.column.is_some()) {
-        return false;
-    }
-    if detail.line.is_some_and(|v| v == 0 || v > 10_000_000)
-        || detail.column.is_some_and(|v| v == 0 || v > 10_000_000)
-    {
-        return false;
-    }
-    detail
-        .exit_code
-        .is_none_or(|v| (-2_147_483_648..=4_294_967_295).contains(&v))
-}
-
-fn validate_request(request: &RequestDiagnostic) -> bool {
-    request.fault_domain.as_deref().is_none_or(|s| {
-        [
-            "authentication",
-            "rate_limit",
-            "provider",
-            "transport",
-            "protocol",
-            "context",
-            "compatibility",
-            "cancelled",
-            "unknown",
-        ]
-        .contains(&s)
-    }) && request.reason_code.as_deref().is_none_or(valid_code)
-        && request.http_status.is_none_or(|s| (100..=599).contains(&s))
-        && request.stage.as_deref().is_none_or(|s| {
-            [
-                "connect", "read", "decode", "request", "response", "unknown",
-            ]
-            .contains(&s)
-        })
-        && request.attempt_count.is_none_or(|s| s <= 1_000_000)
-        && request
-            .compatibility_fallback
-            .as_deref()
-            .is_none_or(|s| ["response_format", "temperature", "runtime_context_role"].contains(&s))
-}
-
-fn details_from_attributes(severity: &str, attributes: Option<&Value>) -> DiagnosticDetail {
-    let mut detail = attributes
-        .and_then(|a| a.get("diagnostic_detail"))
-        .and_then(|d| serde_json::from_value::<DiagnosticDetail>(d.clone()).ok())
-        .filter(validate_detail)
-        .unwrap_or_default();
     if matches!(severity, "warning" | "error" | "critical") {
-        detail.severity = Some(severity.into());
-        detail.impact = Some(
-            if severity == "warning" {
+        detail.insert("severity".into(), json!(severity));
+        detail.insert(
+            "impact".into(),
+            json!(if severity == "warning" {
                 "degraded"
             } else {
                 "unavailable"
-            }
-            .into(),
+            }),
         );
     }
-    macro_rules! token {
-        ($field:ident, $key:expr) => {
-            if detail.$field.is_none() {
-                detail.$field = stable_token_attribute(attributes, $key, 128);
-            }
-        };
-    }
-    token!(stage, "stage");
-    token!(cause_type, "cause_type");
-    token!(primary_code, "primary_code");
-    token!(recovery_code, "recovery_code");
-    token!(recovery_outcome, "recovery_outcome");
-    token!(probe_outcome, "probe_outcome");
-    token!(repair_reason, "repair_reason");
-    token!(repair_outcome, "repair_outcome");
-    detail.reason_code = detail
-        .reason_code
-        .or_else(|| stable_attribute(attributes, "reason_code"))
-        .or_else(|| stable_attribute(attributes, "provider_error_code"));
-    detail.timeout_ms = integer_attribute(attributes, "timeout_ms")
-        .or_else(|| integer_attribute(attributes, "deadline_ms"));
-    detail.elapsed_ms = integer_attribute(attributes, "elapsed_ms");
-    detail.provider_id = attributes
-        .and_then(|a| a.get("provider_id"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.bundle_version = attributes
-        .and_then(|a| a.get("bundle_version"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.bundle_source_commit = attributes
-        .and_then(|a| a.get("bundle_source_commit"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.requested_backend = attributes
-        .and_then(|a| a.get("requested_backend"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.backend = attributes
-        .and_then(|a| a.get("backend"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.profile = attributes
-        .and_then(|a| a.get("profile"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.runtime_mode = attributes
-        .and_then(|a| a.get("runtime_mode"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.gpu_name = attributes
-        .and_then(|a| a.get("gpu_name"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.gpu_driver = attributes
-        .and_then(|a| a.get("gpu_driver"))
-        .and_then(Value::as_str)
-        .map(|s| crate::runtime_log::sanitize_diagnostic(s, &[], 128));
-    detail.gpu_memory_mib = integer_attribute(attributes, "gpu_memory_mib");
-    detail.queue_ms = number_attribute(attributes, "queue_ms");
-    detail.request_ms = number_attribute(attributes, "request_ms");
-    detail.engine_total_ms = number_attribute(attributes, "engine_total_ms");
-    detail.inference_ms = number_attribute(attributes, "inference_ms");
-    detail.reference_ms = number_attribute(attributes, "reference_ms");
-    detail.frontend_ms = number_attribute(attributes, "frontend_ms");
-    detail.gpt_ms = number_attribute(attributes, "gpt_ms");
-    detail.sovits_ms = number_attribute(attributes, "sovits_ms");
-    detail.audio_seconds = number_attribute(attributes, "audio_seconds");
-    detail.text_chars = integer_attribute(attributes, "text_chars");
-    token!(language, "language");
-    detail.reference_cache = stable_token_attribute(attributes, "reference_cache", 128)
-        .filter(|value| matches!(value.as_str(), "memory" | "disk" | "package" | "miss"));
-    detail.synthesis_status = stable_token_attribute(attributes, "synthesis_status", 128)
-        .filter(|value| matches!(value.as_str(), "completed" | "stopped_at_limit"));
-    detail.exit_code = attributes
-        .and_then(|a| a.get("exit_code").or_else(|| a.get("return_code")))
-        .and_then(Value::as_i64);
-    detail.child_exited = attributes
-        .and_then(|a| a.get("child_exited"))
-        .and_then(Value::as_bool);
-    detail.source_exists = attributes
-        .and_then(|a| a.get("source_exists"))
-        .and_then(Value::as_bool);
-    detail.staged_exists = attributes
-        .and_then(|a| a.get("staged_exists"))
-        .and_then(Value::as_bool);
-    detail.backup_exists = attributes
-        .and_then(|a| a.get("backup_exists"))
-        .and_then(Value::as_bool);
-    if detail.file.is_none() {
-        detail.file = attributes
-            .and_then(|a| a.get("source_file"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        detail.line =
-            integer_attribute(attributes, "source_line").and_then(|v| u32::try_from(v).ok());
-    }
-    detail.surface = detail
-        .surface
-        .or_else(|| stable_token_attribute(attributes, "window_label", 64));
-    if validate_detail(&detail) {
-        detail
-    } else {
-        DiagnosticDetail {
-            severity: matches!(severity, "warning" | "error" | "critical").then(|| severity.into()),
-            impact: matches!(severity, "warning" | "error" | "critical")
-                .then(|| "diagnostic".into()),
-            outcome: outcome_attribute(attributes),
-            ..Default::default()
-        }
-    }
+    detail
 }
 
 fn stable_attribute(attributes: Option<&Value>, key: &str) -> Option<String> {
-    attributes
-        .and_then(Value::as_object)
-        .and_then(|map| map.get(key))
-        .and_then(Value::as_str)
-        .filter(|value| valid_code(value))
-        .map(str::to_string)
-}
-
-fn stable_token_attribute(attributes: Option<&Value>, key: &str, max: usize) -> Option<String> {
-    attributes
-        .and_then(Value::as_object)
-        .and_then(|map| map.get(key))
-        .and_then(Value::as_str)
-        .filter(|value| valid_token(value, max).is_some())
-        .map(str::to_string)
-}
-
-fn token_attribute(attributes: Option<&Value>, key: &str, allowed: &[&str]) -> Option<String> {
-    attributes
-        .and_then(Value::as_object)
-        .and_then(|map| map.get(key))
-        .and_then(Value::as_str)
-        .filter(|value| allowed.contains(value))
-        .map(str::to_string)
+    attributes?
+        .get(key)?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn outcome_attribute(attributes: Option<&Value>) -> Option<String> {
@@ -2070,7 +1727,7 @@ fn project_breadcrumbs(items: &VecDeque<BreadcrumbState>, now_ms: u64) -> Vec<Br
 // accept it. Only the operation's identity and phase are copied, never payloads.
 fn breadcrumb_diagnostic(operation_id: Option<&str>, attributes: Option<&Value>) -> Option<String> {
     let mut context = Vec::new();
-    if let Some(operation) = operation_id.and_then(|value| valid_token(value, 128)) {
+    if let Some(operation) = operation_id.filter(|value| !value.is_empty()) {
         context.push(format!("operation_id={operation}"));
     }
     for key in [
@@ -2081,7 +1738,7 @@ fn breadcrumb_diagnostic(operation_id: Option<&str>, attributes: Option<&Value>)
         "service_key",
         "request_id",
     ] {
-        if let Some(value) = stable_token_attribute(attributes, key, 128) {
+        if let Some(value) = stable_attribute(attributes, key) {
             context.push(format!("{key}={value}"));
         }
     }
@@ -2099,13 +1756,6 @@ fn breadcrumb_diagnostic(operation_id: Option<&str>, attributes: Option<&Value>)
         text.push_str(diagnostic);
     }
     Some(crate::runtime_log::sanitize_diagnostic(&text, &[], 512))
-}
-
-fn number_attribute(attributes: Option<&Value>, key: &str) -> Option<f64> {
-    attributes
-        .and_then(|map| map.get(key))
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
 fn integer_attribute(attributes: Option<&Value>, key: &str) -> Option<u64> {
@@ -2151,8 +1801,12 @@ fn expected_cancellation(attributes: Option<&Value>) -> bool {
     {
         return false;
     }
-    let is_cancel_code =
-        |code: &str| matches!(code, "REQUEST_CANCELLED" | "TTS_SYNTHESIS_CANCELLED");
+    let is_cancel_code = |code: &str| {
+        matches!(
+            code,
+            "CANCELLED" | "REQUEST_CANCELLED" | "TTS_SYNTHESIS_CANCELLED"
+        )
+    };
     let primary_codes = ["provider_error_code", "reason_code", "code"]
         .into_iter()
         .filter_map(|key| stable_attribute(attributes, key))
@@ -2195,172 +1849,6 @@ fn expected_cancellation(attributes: Option<&Value>) -> bool {
             == Some("OperationCancelled"))
 }
 
-fn allowlisted_runtime_error(
-    source: &str,
-    event: &str,
-    attributes: Option<&Value>,
-) -> Option<(&'static str, String)> {
-    match event {
-        "shell.error.unhandled" => Some(("rust", "RUST_PANIC".to_string())),
-        "webview.error.unhandled" => attributes
-            .and_then(Value::as_object)
-            .and_then(|map| map.get("code"))
-            .and_then(Value::as_str)
-            .filter(|code| {
-                matches!(
-                    *code,
-                    "WEBVIEW_UNHANDLED_ERROR" | "WEBVIEW_UNHANDLED_REJECTION"
-                )
-            })
-            .map(|code| ("webview", code.to_string())),
-        "first_run.state.failed" => Some(("rust", "FIRST_RUN_STATE_FAILED".to_string())),
-        "core.spawn.failed" if source == "rust" => match token_attribute(
-            attributes,
-            "category",
-            &["unexpected_exit", "hello_timeout"],
-        )
-        .as_deref()
-        {
-            Some("unexpected_exit") => Some(("rust", "CORE_UNEXPECTED_EXIT".to_string())),
-            Some("hello_timeout") => Some(("rust", "CORE_HELLO_TIMEOUT".to_string())),
-            _ => None,
-        },
-        "tts.service.failed"
-        | "tts.service.warmup_failed"
-        | "tts.process.cleanup.failed"
-        | "tts.synthesis.failed"
-        | "tts.weights.failed"
-        | "tts.settings.partial"
-            if source == "core" =>
-        {
-            selected_tts_error_code(event, attributes).map(|code| ("tts", code))
-        }
-        "tts.playback.failed" if source == "rust" => {
-            selected_tts_error_code(event, attributes).map(|code| ("tts", code))
-        }
-        _ => None,
-    }
-}
-
-fn selected_tts_error_code(event: &str, attributes: Option<&Value>) -> Option<String> {
-    let codes = ["provider_error_code", "reason_code", "code"]
-        .into_iter()
-        .filter_map(|key| stable_attribute(attributes, key))
-        .collect::<Vec<_>>();
-    if codes.iter().any(|code| {
-        matches!(
-            code.as_str(),
-            "TTS_DISABLED" | "TTS_PROVIDER_NOT_SELECTED" | "REQUEST_CANCELLED" | "TTS_PORT_IN_USE"
-        )
-    }) {
-        return None;
-    }
-    codes
-        .into_iter()
-        .find(|code| selected_tts_code(event, code))
-}
-
-fn selected_tts_code(event: &str, code: &str) -> bool {
-    match event {
-        "tts.service.failed" => matches!(
-            code,
-            "TTS_ACCELERATOR_UNAVAILABLE"
-                | "TTS_DEVICE_PROBE_FAILED"
-                | "TTS_ENDPOINT_PROBE_FAILED"
-                | "TTS_RUNTIME_EXITED"
-                | "TTS_RUNTIME_INVALID"
-                | "TTS_RUNTIME_PYTHON_MISSING"
-                | "TTS_RUNTIME_START_FAILED"
-                | "TTS_RUNTIME_TIMEOUT"
-        ),
-        "tts.service.warmup_failed" => matches!(
-            code,
-            "TTS_ACCELERATOR_UNAVAILABLE"
-                | "TTS_DEVICE_PROBE_FAILED"
-                | "TTS_ENDPOINT_PROBE_FAILED"
-                | "TTS_RUNTIME_EXITED"
-                | "TTS_RUNTIME_INVALID"
-                | "TTS_RUNTIME_PYTHON_MISSING"
-                | "TTS_RUNTIME_START_FAILED"
-                | "TTS_RUNTIME_TIMEOUT"
-                | "TTS_STORAGE_UNAVAILABLE"
-                | "TTS_WARMUP_FAILED"
-                | "TTS_WEIGHTS_UNAVAILABLE"
-        ),
-        "tts.process.cleanup.failed" => code == "TTS_STALE_PROCESS_KILL_FAILED",
-        "tts.synthesis.failed" => matches!(
-            code,
-            "TTS_ARTIFACT_INVALID"
-                | "TTS_CONNECTION_FAILED"
-                | "TTS_RUNTIME_UNAVAILABLE"
-                | "TTS_AUDIO_INVALID"
-                | "TTS_JOB_RESULT_INVALID"
-                | "TTS_PROVIDER_UNAVAILABLE"
-                | "TTS_REQUEST_TIMEOUT"
-                | "TTS_RUNTIME_EXITED"
-                | "TTS_RUNTIME_PYTHON_MISSING"
-                | "TTS_OUTPUT_READ_FAILED"
-                | "TTS_PUBLICATION_FAILED"
-                | "TTS_SERVICE_UNAVAILABLE"
-                | "TTS_SYNTHESIS_FAILED"
-                | "TTS_SYNTHESIS_TIMEOUT"
-                | "TTS_SYNTHESIS_WORKER_FAILED"
-                | "TTS_WEIGHTS_UNAVAILABLE"
-        ),
-        "tts.playback.failed" => matches!(
-            code,
-            "AUDIO_DEVICE_UNAVAILABLE" | "AUDIO_RECORDING_INVALID" | "AUDIO_FORMAT_UNSUPPORTED"
-        ),
-        "tts.weights.failed" => code == "TTS_WEIGHTS_UNAVAILABLE",
-        "tts.settings.partial" => matches!(
-            code,
-            "TTS_PROVIDER_SETTINGS_SAVE_FAILED" | "TTS_SELECTION_SAVE_FAILED"
-        ),
-        _ => false,
-    }
-}
-
-fn allowlisted_runtime_warning(
-    source: &str,
-    severity: &str,
-    event: &str,
-    attributes: Option<&Value>,
-) -> Option<(&'static str, String)> {
-    if severity != "warning" {
-        return None;
-    }
-    let stable_code = || {
-        ["reason_code", "provider_error_code", "code"]
-            .into_iter()
-            .find_map(|key| stable_attribute(attributes, key))
-    };
-    match (source, event) {
-        ("core", "memory.recall.failed") => {
-            let code = stable_code().unwrap_or_else(|| "MEMORY_RECALL_FAILED".to_string());
-            matches!(code.as_str(), "MEMORY_RECALL_FAILED" | "INVALID_RESULT")
-                .then_some(("memory", code))
-        }
-        ("core", "memory.recall.unavailable") => (stable_code().as_deref()
-            == Some("MEMORY_NOT_READY"))
-        .then(|| ("memory", "MEMORY_NOT_READY".to_string())),
-        ("core", "memory.curation.failed") => stable_code().map(|code| ("memory", code)),
-        ("core", "memory.curation.request_fuse_opened") => (stable_code().as_deref()
-            == Some("CURATION_REQUEST_FUSE_OPEN"))
-        .then(|| ("memory", "CURATION_REQUEST_FUSE_OPEN".to_string())),
-        ("core", "context.dependencies.degraded") => stable_code().map(|code| ("context", code)),
-        ("core", "reply.processing.failed") => {
-            let code = stable_code()
-                .filter(|code| code == "REPLY_REPAIR_REQUEST_FAILED")
-                .unwrap_or_else(|| "REPLY_PROCESSING_FALLBACK".to_string());
-            Some(("reply", code))
-        }
-        ("rust", "screen.capture.failed") => stable_code()
-            .filter(|code| code.starts_with("SCREEN_"))
-            .map(|code| ("screen", code)),
-        _ => None,
-    }
-}
-
 fn platform_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows"
@@ -2392,7 +1880,7 @@ fn os_version() -> String {
     let bytes = unsafe { std::ffi::CStr::from_ptr(value.release.as_ptr()) }.to_bytes();
     std::str::from_utf8(bytes)
         .ok()
-        .and_then(|text| valid_token(text, 128))
+        .filter(|text| !text.is_empty())
         .unwrap_or(std::env::consts::OS)
         .to_string()
 }
@@ -2907,38 +2395,41 @@ mod tests {
     }
 
     #[test]
-    fn privacy_candidate_rejects_absolute_stack_paths_and_discards_unknown_fields() {
-        let absolute = r#"{"kind":"error","error":{"schema":1,"component":"core","event":"core.error.unhandled","code":"CORE_UNHANDLED_ERROR","operationId":null,"exceptionType":"RuntimeError","stack":[{"file":"/Users/private/chat.txt","line":2}]}}"#;
-        let envelope: CoreTelemetryEnvelope = serde_json::from_str(absolute).unwrap();
-        assert!(validate_error_candidate(&envelope.error.unwrap()).is_err());
-        let envelope: CoreTelemetryEnvelope = serde_json::from_str(
-            r#"{"kind":"modelCall","prompt":"PRIVATE"}"#
-        ).unwrap();
-        assert!(envelope.model_call.is_none());
-        let arbitrary = serde_json::from_str::<CoreTelemetryEnvelope>(
-            r#"{"kind":"error","error":{"schema":1,"component":"core","event":"api.request.failed","code":"MODEL_REQUEST_FAILED","operationId":null,"exceptionType":null,"stack":[]}}"#,
-        )
-        .unwrap();
-        assert!(validate_error_candidate(&arbitrary.error.unwrap()).is_ok());
-    }
-
-    #[test]
     fn extended_model_metric_omits_private_fields_from_http_body() {
         let server = TestServer::start(202, Duration::ZERO);
         let (root, service) = service_for(&server, "extended-model-metric", 4, TEST_WAIT);
         service.activate_generation("active");
-        let context = CoreLogContext { generation_id: "active".into(), generation_number: 1, core_pid: 42 };
+        let context = CoreLogContext {
+            generation_id: "active".into(),
+            generation_number: 1,
+            core_pid: 42,
+        };
         let wire = json!({"kind": "modelCall", "modelCall": {
-            "schema": 2, "modelCall": 1, "purpose": "final_reply", "modelFamily": "custom",
+            "schema": 2, "modelCall": 1, "purpose": "new.plugin", "modelFamily": "new-family",
             "outcome": "success", "latencyMs": 12, "contextWindowTokens": 32000,
-            "contextWindowSource": "configured", "usage": {"promptTokens": 99, "futureMetric": 77},
+            "contextWindowSource": "configured", "queue_depth": 3, "installationId": 7,
+            "usage": {"promptTokens": 99, "futureMetric": 77, "prompt": "private prompt sentinel"},
+            "request": {"attemptCount": 2, "retry_delay_ms": 50, "messages": ["private prompt sentinel"]},
             "prompt": "private prompt sentinel", "apiKey": "sk-private-credential-sentinel"
         }});
-        assert!(service.submit_core_bridge(&wire.to_string(), &context, None).unwrap());
+        assert!(service
+            .submit_core_bridge(&wire.to_string(), &context, None)
+            .unwrap());
         let (_, bytes) = server.next_request(&service);
         let body = String::from_utf8(bytes).unwrap();
-        assert!(body.contains("promptTokens"));
-        for private in ["private prompt sentinel", "sk-private-credential-sentinel", "futureMetric", "apiKey"] {
+        let batch: Value = serde_json::from_str(&body).unwrap();
+        let item = &batch["items"][0];
+        assert_eq!(item["usage"]["promptTokens"], 99);
+        assert_eq!(item["usage"]["futureMetric"], 77);
+        assert_eq!(item["queueDepth"], 3);
+        assert_eq!(item["request"]["retryDelayMs"], 50);
+        assert!(valid_uuid_v4(item["installationId"].as_str().unwrap()));
+
+        for private in [
+            "private prompt sentinel",
+            "sk-private-credential-sentinel",
+            "apiKey",
+        ] {
             assert!(!body.contains(private));
         }
         service.shutdown();
@@ -2947,7 +2438,64 @@ mod tests {
     }
 
     #[test]
-    fn internal_webview_error_is_reported_but_core_bridge_cannot_spoof_its_source() {
+    fn bridge_error_preserves_new_codes_and_metrics_without_private_fields() {
+        let server = TestServer::start(202, Duration::ZERO);
+        let (root, service) = service_for(&server, "new-error", 8, TEST_WAIT);
+        service.activate_generation("active");
+        let context = CoreLogContext {
+            generation_id: "active".into(),
+            generation_number: 1,
+            core_pid: 42,
+        };
+        let mut error = json!({
+            "component": "new.plugin", "event": "plugin.Operation-failed", "code": "new-code",
+            "details": {"buffer_fill_ratio": 0.625, "userInput": "private-body",
+                "replyText": "private-body", "authorization": "private-key"},
+            "evidence": {"diagnostic": "read failed token=private-key", "messages": ["private-body"],
+                "unknownNote": "private-body", "memory": "private-body", "prediction_count": 8,
+                "recovery_diagnostic": "decode failed: {\"messages\":[{\"content\":\"private-body\"}]}"},
+            "stack": [{"file": "/Users/private/project.py", "function": "Worker<T>::run"}]
+        });
+        assert!(service
+            .submit_core_bridge(
+                &json!({"kind":"error", "error":error}).to_string(),
+                &context,
+                None
+            )
+            .unwrap());
+        let (endpoint, bytes) = server.next_request(&service);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(endpoint, "/v3/errors");
+        assert_eq!(body["error"]["code"], "new-code");
+        assert_eq!(body["details"]["bufferFillRatio"], 0.625);
+        assert_eq!(body["evidence"]["prediction_count"], 8);
+        assert_eq!(body["stack"][0]["function"], "Worker<T>::run");
+        assert!(body["evidence"]["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("read failed"));
+        for private in ["private-body", "private-key", "/Users/private"] {
+            assert!(!body.to_string().contains(private));
+        }
+        error["evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("recovery_diagnostic");
+        error["code"] = json!("REQUEST_CANCELLED");
+        assert!(!service
+            .submit_core_bridge(
+                &json!({"kind":"error", "error":error}).to_string(),
+                &context,
+                None
+            )
+            .unwrap());
+        service.shutdown();
+        assert!(wait_for_sender_exit(&service));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn internal_webview_error_is_reported() {
         let server = TestServer::start(202, Duration::ZERO);
         let (root, service) = service_for(&server, "webview-error", 4, TEST_WAIT);
         service.observe_runtime_event(
@@ -2965,105 +2513,12 @@ mod tests {
         assert_eq!(body["error"]["event"], "webview.error.unhandled");
         assert_eq!(body["error"]["code"], "WEBVIEW_UNHANDLED_ERROR");
 
-        let spoofed = TelemetryErrorCandidate {
-            evidence: ErrorEvidence::new(),
-            details: DiagnosticDetail::default(),
-            schema: 1,
-            component: "webview".to_string(),
-            event: "webview.error.unhandled".to_string(),
-            code: "WEBVIEW_UNHANDLED_ERROR".to_string(),
-            operation_id: None,
-            exception_type: None,
-            stack: Vec::new(),
-        };
-        assert!(validate_error_candidate(&spoofed).is_ok());
-        assert!(validate_core_error_candidate(&spoofed).is_err());
         service.shutdown();
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn core_hello_timeout_is_reported_with_a_specific_safe_code() {
-        assert_eq!(
-            allowlisted_runtime_error(
-                "rust",
-                "core.spawn.failed",
-                Some(&json!({"category": "hello_timeout"})),
-            ),
-            Some(("rust", "CORE_HELLO_TIMEOUT".to_string()))
-        );
-        assert_eq!(
-            allowlisted_runtime_error(
-                "rust",
-                "core.spawn.failed",
-                Some(&json!({"category": "unexpected_exit"})),
-            ),
-            Some(("rust", "CORE_UNEXPECTED_EXIT".to_string()))
-        );
-        assert_eq!(
-            allowlisted_runtime_error(
-                "webview",
-                "core.spawn.failed",
-                Some(&json!({"category": "hello_timeout"})),
-            ),
-            None
-        );
-
-        let candidate = TelemetryErrorCandidate {
-            evidence: ErrorEvidence::new(),
-            details: DiagnosticDetail::default(),
-            schema: 1,
-            component: "rust".to_string(),
-            event: "core.spawn.failed".to_string(),
-            code: "CORE_HELLO_TIMEOUT".to_string(),
-            operation_id: None,
-            exception_type: None,
-            stack: Vec::new(),
-        };
-        assert!(validate_error_candidate(&candidate).is_ok());
-    }
-
-    #[test]
-    fn selected_internal_tts_failures_are_reported_with_the_specific_safe_code() {
-        let selected = [
-            (
-                "core",
-                "tts.service.failed",
-                json!({"reason_code": "TTS_RUNTIME_EXITED"}),
-                "TTS_RUNTIME_EXITED",
-            ),
-            (
-                "core",
-                "tts.service.warmup_failed",
-                json!({"code": "TTS_WARMUP_FAILED"}),
-                "TTS_WARMUP_FAILED",
-            ),
-            (
-                "core",
-                "tts.process.cleanup.failed",
-                json!({"code": "TTS_STALE_PROCESS_KILL_FAILED"}),
-                "TTS_STALE_PROCESS_KILL_FAILED",
-            ),
-            (
-                "core",
-                "tts.synthesis.failed",
-                json!({"provider_error_code": "TTS_JOB_RESULT_INVALID"}),
-                "TTS_JOB_RESULT_INVALID",
-            ),
-            (
-                "rust",
-                "tts.playback.failed",
-                json!({"code": "AUDIO_FORMAT_UNSUPPORTED"}),
-                "AUDIO_FORMAT_UNSUPPORTED",
-            ),
-        ];
-        for (source, event, attributes, expected_code) in selected {
-            assert_eq!(
-                allowlisted_runtime_error(source, event, Some(&attributes)),
-                Some(("tts", expected_code.to_string()))
-            );
-        }
-
+    fn tts_errors_preserve_provider_code_and_evidence() {
         let server = TestServer::start(202, Duration::ZERO);
         let (root, service) = service_for(&server, "tts-error", 4, TEST_WAIT);
         service.observe_runtime_event(
@@ -3094,124 +2549,6 @@ mod tests {
 
         service.shutdown();
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn selected_tts_environment_warnings_are_reported_but_noise_and_spoofing_are_rejected() {
-        let cases = [
-            (
-                "core",
-                "tts.synthesis.failed",
-                json!({"provider_error_code": "TTS_PROVIDER_UNAVAILABLE"}),
-                Some(("tts", "TTS_PROVIDER_UNAVAILABLE")),
-            ),
-            (
-                "rust",
-                "tts.playback.failed",
-                json!({"code": "AUDIO_DEVICE_UNAVAILABLE"}),
-                Some(("tts", "AUDIO_DEVICE_UNAVAILABLE")),
-            ),
-            (
-                "core",
-                "tts.process.cleanup.failed",
-                json!({"code": "TTS_PORT_OCCUPIED_BY_OTHER_PROCESS"}),
-                None,
-            ),
-            (
-                "webview",
-                "tts.synthesis.failed",
-                json!({"provider_error_code": "TTS_JOB_RESULT_INVALID"}),
-                None,
-            ),
-        ];
-
-        for (source, event, attributes, expected) in cases {
-            assert_eq!(
-                allowlisted_runtime_error(source, event, Some(&attributes)),
-                expected.map(|(component, code)| (component, code.to_string()))
-            );
-        }
-
-        let rejected = TelemetryErrorCandidate {
-            evidence: ErrorEvidence::new(),
-            details: DiagnosticDetail::default(),
-            schema: 1,
-            component: "tts".to_string(),
-            event: "tts.synthesis.failed".to_string(),
-            code: "TTS_DISABLED".to_string(),
-            operation_id: None,
-            exception_type: None,
-            stack: Vec::new(),
-        };
-        assert!(validate_error_candidate(&rejected).is_ok());
-    }
-
-    #[test]
-    fn high_signal_runtime_warnings_use_safe_codes_and_reject_noise() {
-        let selected = [
-            (
-                "core",
-                "warning",
-                "memory.recall.failed",
-                json!({"error_type": "RuntimeError"}),
-                Some(("memory", "MEMORY_RECALL_FAILED")),
-            ),
-            (
-                "core",
-                "warning",
-                "context.dependencies.degraded",
-                json!({"reason_code": "PROCESS_EXITED"}),
-                Some(("context", "PROCESS_EXITED")),
-            ),
-            (
-                "core",
-                "warning",
-                "reply.processing.failed",
-                json!({"reason_code": "invalid_reply_shape"}),
-                Some(("reply", "REPLY_PROCESSING_FALLBACK")),
-            ),
-            (
-                "rust",
-                "warning",
-                "screen.capture.failed",
-                json!({"code": "SCREEN_CAPTURE_PLATFORM_DENIED"}),
-                Some(("screen", "SCREEN_CAPTURE_PLATFORM_DENIED")),
-            ),
-        ];
-        for (source, severity, event, attributes, expected) in selected {
-            assert_eq!(
-                allowlisted_runtime_warning(source, severity, event, Some(&attributes)),
-                expected.map(|(component, code)| (component, code.to_string()))
-            );
-        }
-
-        assert_eq!(
-            allowlisted_runtime_warning(
-                "core",
-                "warning",
-                "tool.execution.failed",
-                Some(&json!({"reason_code": "CANCELLED"})),
-            ),
-            None
-        );
-        assert_eq!(
-            allowlisted_runtime_warning(
-                "webview",
-                "warning",
-                "context.dependencies.degraded",
-                Some(&json!({"reason_code": "PROCESS_EXITED"})),
-            ),
-            None
-        );
-        assert_eq!(
-            allowlisted_runtime_warning(
-                "core",
-                "info",
-                "memory.recall.unavailable",
-                Some(&json!({"reason_code": "MEMORY_NOT_READY"})),
-            ),
-            None
-        );
     }
 
     #[test]
@@ -3499,29 +2836,6 @@ mod tests {
         }]);
         assert!(project_breadcrumbs(&old, 86_400_002).is_empty());
         drop(ring);
-        let frames = (1..17)
-            .map(|line| SafeStackFrame {
-                module: Some("app.core".to_string()),
-                function: Some("run".to_string()),
-                file: Some("app/core.py".to_string()),
-                line: Some(line),
-            })
-            .collect::<Vec<_>>();
-        let candidate = TelemetryErrorCandidate {
-            evidence: ErrorEvidence::new(),
-            details: DiagnosticDetail::default(),
-            schema: 1,
-            component: "core".to_string(),
-            event: "core.error.unhandled".to_string(),
-            code: "CORE_UNHANDLED_ERROR".to_string(),
-            operation_id: None,
-            exception_type: Some("RuntimeError".to_string()),
-            stack: frames.clone(),
-        };
-        assert!(validate_error_candidate(&candidate).is_ok());
-        let mut too_many = candidate;
-        too_many.stack.push(frames[0].clone());
-        assert!(validate_error_candidate(&too_many).is_err());
         service.shutdown();
         let _ = fs::remove_dir_all(root);
     }
@@ -3609,19 +2923,11 @@ mod tests {
                 "request_ms": -1, "audio_seconds": "10", "gpt_ms": true, "reference_ms": 0.25
             })),
         );
-        assert_eq!(detail.stage.as_deref(), Some("synthesis"));
-        assert_eq!(detail.backend.as_deref(), Some("cuda"));
-        assert_eq!(detail.reference_ms, Some(0.25));
-        assert!(
-            detail.request_ms.is_none()
-                && detail.audio_seconds.is_none()
-                && detail.gpt_ms.is_none()
-        );
-        for value in [-1.0, f64::NAN, f64::INFINITY] {
-            assert!(!validate_detail(&DiagnosticDetail {
-                audio_seconds: Some(value),
-                ..Default::default()
-            }));
+        assert_eq!(detail["stage"], "synthesis");
+        assert_eq!(detail["backend"], "cuda");
+        assert_eq!(detail["referenceMs"], 0.25);
+        for key in ["requestMs", "audioSeconds", "gptMs"] {
+            assert!(!detail.contains_key(key));
         }
     }
 
@@ -3751,10 +3057,7 @@ mod tests {
             let report: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(report["schema"], 3);
             assert_eq!(report["evidence"]["diagnostic"], message);
-            assert_eq!(
-                report["evidence"]["path"],
-                "C:\\Users\\测试 用户\\Sakura\\data\\memory.db"
-            );
+            assert_eq!(report["evidence"]["path"], "[LOCAL_PATH]");
             assert_eq!(
                 report["evidence"]["endpoint"],
                 "https://example.test/v1?token=[REDACTED]&model=demo"
@@ -4256,14 +3559,13 @@ mod tests {
         server.next_request(&service);
         for _ in 0..10 {
             let mut item = event_item(&service, "chat.finished");
-            item.details = DiagnosticDetail {
-                stage: Some("s".repeat(128)),
-                cause_type: Some("C".repeat(128)),
-                surface: Some("p".repeat(128)),
-                repair_reason: Some("r".repeat(128)),
-                file: Some(format!("app/{}.py", "x".repeat(200))),
-                ..Default::default()
-            };
+            item.details = details_from_attributes(
+                "error",
+                Some(&json!({
+                    "stage": "s".repeat(128), "cause_type": "C".repeat(128), "surface": "p".repeat(128),
+                    "repair_reason": "r".repeat(128), "file": format!("app/{}.py", "x".repeat(200))
+                })),
+            );
             assert!(service.enqueue(TelemetryRecord::Event(item)));
         }
         let mut received = 0;

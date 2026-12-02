@@ -2619,7 +2619,10 @@ def _collection_item(
     projected: dict[str, Any] = {}
     for key, item in values.items():
         source, spec = allowed[key]
-        if source == "field":
+        if spec["type"] == "string" and isinstance(item, str):
+            # Collection reads can contain records older than the current editor limit.
+            valid = True
+        elif source == "field":
             valid = _settings_value_valid(spec, item)
         else:
             valid = _collection_cell_valid(spec, item)

@@ -45,7 +45,9 @@ impl Outbox {
         {
             let _ = fs::remove_file(file);
         }
-        let bytes = serde_json::to_vec(report).map_err(|error| {
+        let mut value = serde_json::to_value(report).map_err(|error| error.to_string())?;
+        super::evidence::clean_strings(&mut value, &crate::runtime_log::environment_secrets());
+        let bytes = serde_json::to_vec(&value).map_err(|error| {
             crate::runtime_log::diagnostic_error("TELEMETRY_ENCODE_FAILED", error)
         })?;
         crate::ui_config::atomic_write(
@@ -70,7 +72,9 @@ impl Outbox {
                 .and_then(|_| fs::read(&file).ok())
                 .and_then(|b| serde_json::from_slice::<ErrorReport>(&b).ok())
                 .filter(|r| r.schema == 3 && Some(r.installation_id.as_str()) == installation_id);
-            if let Some(report) = report {
+            if let Some(mut report) = report {
+                report.evidence = super::evidence::project(&report.evidence, false);
+                report.details = super::evidence::project(&report.details, true);
                 reports.push(report);
             } else {
                 let _ = fs::remove_file(file);

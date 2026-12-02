@@ -5,9 +5,11 @@ from time import monotonic
 from typing import Any, Protocol
 
 try:
+    from .memory import MEMORY_CONTEXT_CHAR_BUDGET
     from .support import log_event
     from .domain_types import ContextFragment, ContextRequest
 except ImportError:
+    from memory import MEMORY_CONTEXT_CHAR_BUDGET
     from support import log_event
     from domain_types import ContextFragment, ContextRequest
 
@@ -18,7 +20,6 @@ DEFAULT_MEMORY_RECALL_CANDIDATES = 10
 # 0.5 会把所有候选都过滤掉、令自动召回形同虚设。用 0.3 作为去噪下限，配合 top-k=5
 # 与按分排序，既挡住明显无关项，又能让最相关的少量记忆进入上下文。
 DEFAULT_MEMORY_RELEVANCE_THRESHOLD = 0.3
-MAX_MEMORY_QUERY_CHARS = 4000
 
 
 class MemoryLike(Protocol):
@@ -101,12 +102,17 @@ class MemoryRecallService:
             excluded_created_in_turn_id=request.current_turn_id,
         )
         fragments: list[ContextFragment] = []
+        remaining = MEMORY_CONTEXT_CHAR_BUDGET
         for memory in selected:
+            if not remaining:
+                break
+            content = f"与本轮相关的长期记忆：{memory['content']}"[:remaining]
+            remaining -= len(content)
             source = memory["source"].lower()
             fragments.append(ContextFragment(
                 fragment_id=f"memory.{memory['id']}",
                 source="memory",
-                content=f"与本轮相关的长期记忆：{memory['content']}",
+                content=content,
                 trust="trusted" if source == "explicit" else "untrusted",
                 priority=80 if source == "explicit" else 70,
                 freshness=memory["updatedAt"],
@@ -162,8 +168,7 @@ def _build_memory_query(request: ContextRequest) -> str:
     parts.extend(recent_user[-2:])
     parts.extend(summary.strip() for summary in request.visual_summaries if summary.strip())
     unique = list(dict.fromkeys(parts))
-    query = "\n".join(unique).strip()
-    return query[:MAX_MEMORY_QUERY_CHARS].rstrip()
+    return "\n".join(unique)
 
 
 def _select_memories(

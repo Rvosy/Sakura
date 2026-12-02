@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -13,13 +12,13 @@ try:
     from .memory import MEMORY_LAYERS
     from .memory_recall import MemoryRecallService
     from .domain_types import ContextMessage, ContextRequest
-    from .support import bind_logger, log_event
+    from .support import bind_logger, error_message, log_event
 except ImportError:
     from boundary import MemoryBoundary, _project_memory
     from memory import MEMORY_LAYERS
     from memory_recall import MemoryRecallService
     from domain_types import ContextMessage, ContextRequest
-    from support import bind_logger, log_event
+    from support import bind_logger, error_message, log_event
 
 
 PLUGIN_ID = "sakura.memory.mem0"
@@ -29,7 +28,6 @@ MEMORY_COMPONENT_SECTION_ID = "memory_embedding_component"
 MEMORY_MANAGEMENT_SECTION_ID = "memory_management"
 MEMORY_COLLECTION_ID = "memories"
 HOST_CHAT_COMPLETED_EVENT = "sakura.host.chat.completed"
-_MAX_COLLECTION_ITEMS = 10_000
 
 
 class SakuraMem0Runtime:
@@ -420,18 +418,8 @@ class SakuraMem0Runtime:
             raise ValueError("MEMORY_CURSOR_INVALID") from error
         if offset < 0:
             raise ValueError("MEMORY_CURSOR_INVALID")
-        limit = max(1, min(100, int(request.get("limit", 25))))
-        page: list[dict[str, object]] = []
-        for item in records[offset : offset + limit]:
-            projected = _collection_item(item)
-            candidate = {
-                "items": [*page, projected],
-                "nextCursor": str(offset + len(page) + 1),
-                "total": len(records),
-            }
-            if page and not _json_fits(candidate, 240 * 1024):
-                break
-            page.append(projected)
+        limit = int(request.get("limit", 25))
+        page = [_collection_item(item) for item in records[offset:offset + limit]]
         next_offset = offset + len(page)
         return {
             "items": page,
@@ -483,8 +471,9 @@ class SakuraMem0Runtime:
             return
         try:
             self._boundary.note_timeline_changed(self._timeline)
-        except Exception:
-            log_event("memory", "记忆时间线同步失败", event="memory.timeline.failed", severity="error")
+        except Exception as exc:
+            log_event("memory", "记忆时间线同步失败", {"diagnostic": error_message(exc)},
+                      event="memory.timeline.failed", severity="error")
 
     def close(self) -> None:
         with self._task_lock:
@@ -511,7 +500,7 @@ class SakuraMem0Runtime:
         )
         projected = [
             item
-            for raw in records[:_MAX_COLLECTION_ITEMS]
+            for raw in records
             if isinstance(raw, Mapping)
             and (item := _project_memory(raw, self._character_id)) is not None
         ]
@@ -864,69 +853,35 @@ def _context_request(value: object) -> ContextRequest:
     recent: list[ContextMessage] = []
     messages = raw.get("recent_messages", [])
     if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
-        for item in messages[-8:]:
+        for item in messages:
             message = _mapping(item)
             role = str(message.get("role", ""))
             content = message.get("content")
             if role in {"user", "assistant"} and isinstance(content, str):
-                recent.append(ContextMessage(role, content[:2000]))
+                recent.append(ContextMessage(role, content))
+    def strings(key: str) -> tuple[str, ...]:
+        items = raw.get(key)
+        return tuple(str(item) for item in items) if isinstance(items, (list, tuple)) else ()
+
     return ContextRequest(
-        current_input=str(raw.get("current_input", ""))[:4096],
-        character_id=str(raw.get("character_id", ""))[:128],
-        character_name=str(raw.get("character_name", ""))[:120],
-        current_turn_id=str(raw.get("current_turn_id", ""))[:128],
-        source_entry_ids=tuple(
-            str(item)[:128]
-            for item in (
-                raw.get("source_entry_ids", [])
-                if isinstance(raw.get("source_entry_ids"), (list, tuple))
-                else []
-            )[:16]
-        ),
-        human_entry_id=str(raw.get("human_entry_id", ""))[:128],
-        observation_entry_ids=tuple(
-            str(item)[:128]
-            for item in (
-                raw.get("observation_entry_ids", [])
-                if isinstance(raw.get("observation_entry_ids"), (list, tuple))
-                else []
-            )[:16]
-        ),
-        source=(
-            raw.get("source")
-            if raw.get("source") in {"chat", "event"}
-            else "chat"
-        ),
-        mode=(
-            raw.get("mode")
-            if raw.get("mode") in {"normal", "screen_awareness"}
-            else "normal"
-        ),
-        event_type=str(raw.get("event_type", ""))[:64],
-        step_index=_bounded_context_int(raw.get("step_index"), 0, 32),
-        remaining_steps=_bounded_context_int(raw.get("remaining_steps"), 0, 32),
+        current_input=str(raw.get("current_input", "")),
+        character_id=str(raw.get("character_id", "")),
+        character_name=str(raw.get("character_name", "")),
+        current_turn_id=str(raw.get("current_turn_id", "")),
+        source_entry_ids=strings("source_entry_ids"),
+        human_entry_id=str(raw.get("human_entry_id", "")),
+        observation_entry_ids=strings("observation_entry_ids"),
+        source="event" if raw.get("source") == "event" else "chat",
+        mode="screen_awareness" if raw.get("mode") == "screen_awareness" else "normal",
+        event_type=str(raw.get("event_type", "")),
+        step_index=raw.get("step_index", 0),
+        remaining_steps=raw.get("remaining_steps", 0),
         recent_messages=tuple(recent),
-        available_tools=tuple(
-            str(item)[:64]
-            for item in (
-                raw.get("available_tools", [])
-                if isinstance(raw.get("available_tools"), list)
-                else []
-            )[:64]
-        ),
+        available_tools=strings("available_tools"),
+        visual_summaries=strings("visual_summaries"),
         screen_context_available=bool(raw.get("screen_context_available")),
-        current_time=str(raw.get("current_time", ""))[:80],
+        current_time=str(raw.get("current_time", "")),
     )
-
-
-def _bounded_context_int(value: object, minimum: int, maximum: int) -> int:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return min(maximum, max(minimum, value))
-    return minimum
-
-
-def _json_fits(value: object, maximum: int) -> bool:
-    return len(json.dumps(value, ensure_ascii=False).encode("utf-8")) <= maximum
 
 
 def _parse_model_slot_selection(value: object) -> dict[str, str]:

@@ -23,18 +23,8 @@ from app.plugin_sdk.sakura_context import (
 )
 
 
-class CapturingTraceRecorder(AgentTraceRecorder):
-    def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        self.committed_documents: list[dict[str, Any]] = []
-        super().__init__(*args, **kwargs)
-
-    def _commit_documents(self, documents):  # type: ignore[no-untyped-def]
-        self.committed_documents.extend(json.loads(json.dumps(documents, ensure_ascii=False)))
-        super()._commit_documents(documents)
-
-
-def _documents(recorder: CapturingTraceRecorder) -> list[dict[str, Any]]:
-    return recorder.committed_documents
+def _documents(recorder):
+    return [json.loads(line) for line in recorder.path.read_text().splitlines()]
 
 
 class CapturingClient(AssistantModelClient):
@@ -149,7 +139,7 @@ def _base_messages() -> list[dict[str, Any]]:
 def test_final_provider_payload_and_trace_prompt_are_parallel_and_provenance_free(
     tmp_path: Path,
 ) -> None:
-    recorder = CapturingTraceRecorder(tmp_path)
+    recorder = AgentTraceRecorder(tmp_path)
     client = CapturingClient(recorder)
     with recorder.operation("operation-tail-system", finalize_external=True):
         client.complete_with_tools(
@@ -170,7 +160,8 @@ def test_final_provider_payload_and_trace_prompt_are_parallel_and_provenance_fre
         )
 
     payload = client.payloads[0]
-    request, reply = _documents(recorder)
+    request, reply, finished = _documents(recorder)
+    assert finished["type"] == "operation_finished"
     assert [message["role"] for message in payload["messages"]] == [
         "system",
         "user",
@@ -178,32 +169,18 @@ def test_final_provider_payload_and_trace_prompt_are_parallel_and_provenance_fre
         "user",
         "system",
     ]
-    assert [next(iter(part)) for part in request["prompt"]] == [
-        "system_prompt",
-        "history",
-        "user_input",
-        "runtime_context",
+    assert request["payload"] == payload
+    assert [item["kind"] for item in request["provenance"]] == [
+        "system_prompt", "history", "history", "user_input", "runtime_context",
     ]
-    history_items = request["prompt"][1]["history"]["items"]
-    assert history_items == [
-        {"role": message["role"], "content": message["content"]}
-        for message in payload["messages"][1:3]
-    ]
-    current = request["prompt"][2]["user_input"]
-    assert current["role"] == payload["messages"][3]["role"]
-    assert current["content"] == [payload["messages"][3]["content"]]
-    assert [item["name"] for item in request["tools"]["definitions"]] == ["search"]
-    assert "parameters" not in request["tools"]["definitions"][0]
-    assert request["parameters"]["temperature"] == payload["temperature"]
-    assert request["parameters"]["response_format"] == payload["response_format"]
-    assert reply["model_output"]["visual_observation"]["summary"] == "画面摘要"
+    assert json.loads(reply["message"]["content"])["visual_observation"]["summary"] == "画面摘要"
     assert reply["usage"] == {"prompt_tokens": 51, "completion_tokens": 19, "total_tokens": 70}
 
 
 def test_runtime_context_tail_user_and_merged_system_follow_real_payload_positions(
     tmp_path: Path,
 ) -> None:
-    recorder = CapturingTraceRecorder(tmp_path)
+    recorder = AgentTraceRecorder(tmp_path)
     user_client = CapturingClient(recorder)
     user_client._runtime_context_role = "user"
     with recorder.operation("operation-tail-user", finalize_external=True):
@@ -214,7 +191,7 @@ def test_runtime_context_tail_user_and_merged_system_follow_real_payload_positio
             trace_metadata=_metadata(),
         )
     first_request = _documents(recorder)[0]
-    assert next(iter(first_request["prompt"][-1])) == "runtime_context"
+    assert first_request["provenance"][-1]["kind"] == "runtime_context"
     assert user_client.payloads[0]["messages"][-1]["role"] == "user"
 
     merged_client = CapturingClient(recorder)
@@ -249,18 +226,18 @@ def test_runtime_context_tail_user_and_merged_system_follow_real_payload_positio
     assert merged_client.payloads[0]["messages"][-1]["role"] == "tool"
     assert "动态事实" in merged_client.payloads[0]["messages"][0]["content"]
     merged_request = [item for item in _documents(recorder) if item["type"] == "request"][-1]
-    assert [next(iter(part)) for part in merged_request["prompt"]][-2:] == [
+    assert [item["kind"] for item in merged_request["provenance"]][-2:] == [
         "assistant_tool_call",
         "tool_result",
     ]
-    appended = merged_request["prompt"][0]["system_prompt"]["appended_runtime_context"]
-    assert appended["items"][1]["memory"]["id"] == "m-42"
+    appended = merged_request["provenance"][0]
+    assert appended["runtime_items"][1]["memory"]["id"] == "m-42"
 
 
 def test_provider_compatibility_keeps_one_semantic_trace_call(
     tmp_path: Path,
 ) -> None:
-    recorder = CapturingTraceRecorder(tmp_path)
+    recorder = AgentTraceRecorder(tmp_path)
     client = CapturingClient(recorder, provider_compatibility_fallback=True)
     with recorder.operation("operation-compat", finalize_external=True):
         client.complete_with_tools(
@@ -269,10 +246,10 @@ def test_provider_compatibility_keeps_one_semantic_trace_call(
             response_format=reply_response_format(),
             trace_metadata=_metadata("final_reply"),
         )
-    documents = _documents(recorder)
+    documents = [d for d in _documents(recorder) if d["type"] != "operation_finished"]
     assert [(item["type"], item["model_call"]) for item in documents] == [
         ("request", 1),
         ("reply", 1),
     ]
     assert [item["purpose"] for item in documents] == ["final_reply"] * 2
-    assert "response_format" in documents[0]["parameters"]
+    assert "response_format" in documents[0]["payload"]

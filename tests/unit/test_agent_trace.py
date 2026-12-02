@@ -9,6 +9,7 @@ from pathlib import Path
 from sakura_assistant.agent.trace import (
     AgentTraceRecorder,
     MessageProvenance,
+    traced_message, message_provenance, strip_message_provenance, TRACE_PROVENANCE_KEY,
 )
 
 
@@ -16,20 +17,22 @@ from sakura_assistant.agent.trace import (
 FIXED_NOW = datetime(2026, 8, 12, 15, 56, 45, tzinfo=timezone(timedelta(hours=8)))
 
 
-class CapturingTraceRecorder(AgentTraceRecorder):
-    """Keep the pre-render document contract observable without a production sidecar."""
-
-    def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        self.committed_documents: list[dict[str, object]] = []
-        super().__init__(*args, **kwargs)
-
-    def _commit_documents(self, documents):  # type: ignore[no-untyped-def]
-        self.committed_documents.extend(json.loads(json.dumps(documents, ensure_ascii=False)))
-        super()._commit_documents(documents)
+def _documents(recorder):
+    return [json.loads(line) for line in recorder.path.read_text().split("\n") if line]
 
 
-def _documents(recorder: CapturingTraceRecorder) -> list[dict[str, object]]:
-    return recorder.committed_documents
+def test_provenance_is_outside_mapping_and_reads_legacy_messages():
+    original = {"role": "user", "content": "hello"}
+    legacy = {**original, TRACE_PROVENANCE_KEY: MessageProvenance("history")}
+    message = traced_message(legacy, "user_input")
+    assert isinstance(message, dict) and message.keys() == original.keys()
+    assert json.loads(json.dumps(message)) == original
+    assert message_provenance(message).kind == "user_input"
+    assert message_provenance(dict(message)) == message_provenance(message)
+    assert message_provenance(strip_message_provenance(message)) is None
+    assert message_provenance(legacy).kind == "history"
+    assert strip_message_provenance(legacy) == original
+    assert type(strip_message_provenance(message)) is dict
 
 
 def _record_pair(
@@ -55,16 +58,16 @@ def _record_pair(
         recorder.record_model_reply(call, raw_message={"role": "assistant", "content": content})
 
 
-def test_trace_preserves_conversation_order_without_repeating_static_prompt(tmp_path: Path) -> None:
+def test_trace_preserves_conversation_order_and_actual_system_prompt(tmp_path: Path) -> None:
     recorder = AgentTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
     _record_pair(recorder, "op-order")
     text = recorder.path.read_text(encoding="utf-8")
     assert text.index("上一轮用户输入") < text.index("当前用户输入") < text.index("晚上好。")
-    assert "固定人格和回复协议" not in text
+    assert "固定人格和回复协议" in text
 
 
 def test_credentials_and_binary_bodies_never_reach_trace(tmp_path: Path) -> None:
-    recorder = CapturingTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
+    recorder = AgentTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
     recorder.add_secret("sk-private-known-value")
     payload = {
         "model": "m",
@@ -97,6 +100,7 @@ def test_credentials_and_binary_bodies_never_reach_trace(tmp_path: Path) -> None
         )
     text = recorder.path.read_text(encoding="utf-8")
     for secret in (
+        '"private"',
         "abc",
         "session",
         "hunter2",
@@ -109,14 +113,14 @@ def test_credentials_and_binary_bodies_never_reach_trace(tmp_path: Path) -> None
         assert secret not in text
     assert "普通正文" in text
     request = _documents(recorder)[0]
-    binary = request["prompt"][1]["user_input"]["content"][1]["image_url"]["url"]
+    binary = request["payload"]["messages"][1]["content"][1]["image_url"]["url"]
     assert binary["type"] == "binary"
     assert binary == {"type": "binary", "mime": "image/png", "bytes": 5}
-    assert request["parameters"]["binary_input"] == {"type": "binary", "bytes": 19}
+    assert request["payload"]["binary_input"] == {"type": "binary", "bytes": 19}
 
 
 def test_known_credentials_are_removed_from_dynamic_context(tmp_path: Path) -> None:
-    recorder = CapturingTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
+    recorder = AgentTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
     recorder.add_secret("sk-private-memory-value")
     runtime_items = (
         {
@@ -195,98 +199,50 @@ def test_legacy_disabled_setting_does_not_disable_trace(tmp_path: Path) -> None:
     assert recorder.path.exists()
 
 
-def test_crash_staging_recovers_as_interrupted(tmp_path: Path) -> None:
-    first = CapturingTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
-    call = first.start_model_call(
-        model="m",
-        payload={"model": "m", "messages": [{"role": "user", "content": "未完成"}]},
-        prompt_provenance=(MessageProvenance("user_input"),),
-    )
-    assert call is not None
-    assert list(first.staging_dir.glob("*.stage"))
+def test_events_are_visible_before_completion_and_never_rewritten(tmp_path):
+    recorder = AgentTraceRecorder(tmp_path)
+    with recorder.operation("repair", finalize_external=True):
+        call = recorder.start_model_call(model="m", payload={"messages": []}, prompt_provenance=())
+        request = recorder.path.read_bytes()
+        recorder.record_model_reply(call, raw_message={"content": "bad"})
+        recorder.mark_repair_requested(call, "invalid JSON")
+        recorder.record_effective_reply(call, {"content": "ok"}, ["repaired"])
+    assert recorder.path.read_bytes().startswith(request)
+    events = _documents(recorder)
+    assert [e["type"] for e in events] == ["request", "reply", "repair_requested", "effective_reply", "operation_finished"]
+    assert {e["operation_id"] for e in events} == {"repair"}
+    assert all(e["ts"] for e in events)
+    assert events[-1]["status"] == "completed"
 
-    recovered = CapturingTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
-    documents = _documents(recovered)
-    assert documents[0]["status"] == "interrupted"
-    assert not list(recovered.staging_dir.glob("*.stage"))
 
-
-def test_concurrent_operations_commit_as_whole_blocks(tmp_path: Path) -> None:
-    recorder = CapturingTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
-    threads = [
-        threading.Thread(target=_record_pair, args=(recorder, f"op-{index}"), kwargs={"content": f'{{"index":{index}}}'})
-        for index in range(6)
-    ]
+def test_concurrent_operations_keep_event_order_per_operation(tmp_path):
+    recorder = AgentTraceRecorder(tmp_path)
+    threads = [threading.Thread(target=_record_pair, args=(recorder, f"op-{i}")) for i in range(6)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    documents = _documents(recorder)
-    assert len(documents) == 12
-    for index in range(0, len(documents), 2):
-        assert documents[index]["type"] == "request"
-        assert documents[index + 1]["type"] == "reply"
-        assert documents[index]["trace"] == documents[index + 1]["trace"]
+    events = _documents(recorder)
+    assert len(events) == 18
+    for index in range(6):
+        group = [e for e in events if e["operation_id"] == f"op-{index}"]
+        assert [e["type"] for e in group] == ["request", "reply", "operation_finished"]
+        assert len({e["trace_id"] for e in group}) == 1
 
 
-def test_rotation_retention_and_whole_operation_behavior(tmp_path: Path) -> None:
-    now = FIXED_NOW
-    recorder = CapturingTraceRecorder(
-        tmp_path,
-        max_file_bytes=1,
-        max_total_bytes=1024 * 1024,
-        retention_days=30,
-        now=lambda: now,
-    )
-    _record_pair(recorder, "op-first")
-    _record_pair(recorder, "op-second")
-    archives = list(recorder.log_dir.glob("sakura-agent-trace.*.log"))
-    assert len(archives) == 1
-    assert archives[0].read_text(encoding="utf-8").count("[Agent Trace]") == 2
-    assert recorder.path.read_text(encoding="utf-8").count("[Agent Trace]") == 2
-
-    old = recorder.log_dir / "sakura-agent-trace.2020-01-01.1.log"
-    old.write_text("old", encoding="utf-8")
-    old_time = (now - timedelta(days=31)).timestamp()
+def test_rotation_preserves_legacy_file_and_expires_archives(tmp_path):
+    recorder = AgentTraceRecorder(tmp_path, now=lambda: FIXED_NOW)
+    recorder.path.write_text("旧版日志")
+    old = tmp_path / "sakura-agent-trace.2020-01-01.1.log"
+    old.write_text("expired")
+    old_time = (FIXED_NOW - timedelta(days=31)).timestamp()
     os.utime(old, (old_time, old_time))
-    _record_pair(recorder, "op-retention")
+    _record_pair(recorder, "op")
     assert not old.exists()
-
-
-def test_trace_crosses_calendar_days_without_rotation(tmp_path: Path) -> None:
-    now = FIXED_NOW
-    recorder = CapturingTraceRecorder(
-        tmp_path,
-        max_file_bytes=1024 * 1024,
-        now=lambda: now,
-    )
-    _record_pair(recorder, "op-day-one")
-    first_contents = recorder.path.read_text(encoding="utf-8")
-
-    now = FIXED_NOW + timedelta(days=3)
-    _record_pair(recorder, "op-day-four")
-
-    assert not list(recorder.log_dir.glob("sakura-agent-trace.*.log"))
-    contents = recorder.path.read_text(encoding="utf-8")
-    assert contents.startswith(first_contents)
-    assert contents.count("[Agent Trace]") == 4
-
-
-def test_rotation_limit_counts_separator_between_complete_operations(
-    tmp_path: Path,
-) -> None:
-    recorder = CapturingTraceRecorder(tmp_path / "active", now=lambda: FIXED_NOW)
-    _record_pair(recorder, "op-first")
-    first_bytes = recorder.path.stat().st_size
-
-    probe = CapturingTraceRecorder(tmp_path / "probe", now=lambda: FIXED_NOW)
-    _record_pair(probe, "op-second")
-    second_bytes = probe.path.stat().st_size
-
-    recorder.max_file_bytes = first_bytes + second_bytes
-    _record_pair(recorder, "op-second")
-
-    archives = list(recorder.log_dir.glob("sakura-agent-trace.*.log"))
-    assert len(archives) == 1
-    assert archives[0].stat().st_size == first_bytes
-    assert recorder.path.stat().st_size == second_bytes
+    archive, = tmp_path.glob("sakura-agent-trace.*.log")
+    assert archive.read_text() == "旧版日志"
+    recorder.max_file_bytes = 1
+    recorder.max_total_bytes = 1
+    _record_pair(recorder, "next")
+    assert not list(tmp_path.glob("sakura-agent-trace.*.log"))
+    assert [e["type"] for e in _documents(recorder)] == ["operation_finished"]

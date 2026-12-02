@@ -14,6 +14,7 @@ try:
         OperationCancelled,
         atomic_write_text,
         check_cancelled,
+        error_message,
         log_event,
     )
     from .domain_types import ChatHistoryEntry, PromptTraceMetadata
@@ -31,6 +32,7 @@ except ImportError:
         OperationCancelled,
         atomic_write_text,
         check_cancelled,
+        error_message,
         log_event,
     )
     from domain_types import ChatHistoryEntry, PromptTraceMetadata
@@ -51,19 +53,16 @@ MAX_CURATION_CHUNK_CHARS = 12000
 CURATION_MEMORY_SNAPSHOT_LIMIT = 500
 # 现有记忆清单注入的字符预算，超出后截断以保护 token 开销。
 CURATION_MEMORY_SNAPSHOT_CHAR_BUDGET = 20000
-# 单次整理允许写回的操作数量上限，避免异常输出放大写入。
-MAX_CURATION_OPERATIONS = 50
 MIN_AUTO_WRITE_CONFIDENCE = 0.55
 CURATION_DUPLICATE_SIMILARITY = 0.92
 CURATION_MERGE_SIMILARITY = 0.78
-MAX_CURATION_OPERATIONS_PER_LAYER = 20
 
 
 class MemoryCurationError(RuntimeError):
-    """Stable, content-free failure code for curation lifecycle boundaries."""
+    """Preserve the failed operation and the underlying storage diagnostic."""
 
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
+    def __init__(self, code: str, error: Exception) -> None:
+        super().__init__(f"{code}: {error_message(error)}")
         self.code = code
 
 
@@ -306,7 +305,7 @@ class MemoryCurator:
                 },
                 severity="error",
             )
-            raise MemoryCurationError("MEMORY_CURATION_SNAPSHOT_FAILED") from exc
+            raise MemoryCurationError("MEMORY_CURATION_SNAPSHOT_FAILED", exc) from exc
 
     def _build_self_curation_system_prompt(self) -> str:
         if not self.system_prompt:
@@ -402,14 +401,13 @@ class MemoryCurator:
             for memory in existing
             if str(memory.get("id", "")).strip()
         }
-        operations_per_layer: dict[str, int] = {}
         created = 0
         updated = 0
         archived = 0
         ignored = 0
         write_failure: Exception | None = None
         event_counts: dict[str, int] = {}
-        for operation in operations[:MAX_CURATION_OPERATIONS]:
+        for operation in operations:
             action = operation["op"]
             memory_id = operation.get("id", "")
             content = operation.get("content", "")
@@ -428,10 +426,6 @@ class MemoryCurator:
                     continue
                 if looks_like_sensitive_memory(content):
                     log_event("Memory", "跳过疑似敏感记忆候选", {"op": action, "layer": layer})
-                    ignored += 1
-                    continue
-                if operations_per_layer.get(layer, 0) >= MAX_CURATION_OPERATIONS_PER_LAYER:
-                    log_event("Memory", "跳过超出单层写入上限的记忆候选", {"layer": layer})
                     ignored += 1
                     continue
             try:
@@ -486,7 +480,6 @@ class MemoryCurator:
                             matched["layer"] = layer
                             matched["category"] = category
                             updated += 1
-                            operations_per_layer[layer] = operations_per_layer.get(layer, 0) + 1
                             event_counts["MERGE_UPDATE"] = event_counts.get("MERGE_UPDATE", 0) + 1
                             continue
                     self.memory_store.create_memory(
@@ -502,7 +495,6 @@ class MemoryCurator:
                         allow_sensitive=True,
                     )
                     created += 1
-                    operations_per_layer[layer] = operations_per_layer.get(layer, 0) + 1
                     event_counts["ADD"] = event_counts.get("ADD", 0) + 1
                 elif action == "update":
                     if memory_id not in existing_ids:
@@ -528,7 +520,6 @@ class MemoryCurator:
                         allow_sensitive=True,
                     )
                     updated += 1
-                    operations_per_layer[layer] = operations_per_layer.get(layer, 0) + 1
                     event_counts["UPDATE"] = event_counts.get("UPDATE", 0) + 1
                 elif action == "delete":
                     if memory_id not in existing_ids:
@@ -558,7 +549,7 @@ class MemoryCurator:
                     write_failure = exc
                 continue
         if write_failure is not None:
-            raise MemoryCurationError("MEMORY_CURATION_WRITE_FAILED") from write_failure
+            raise MemoryCurationError("MEMORY_CURATION_WRITE_FAILED", write_failure) from write_failure
         return {
             "created": created,
             "updated": updated,
@@ -692,7 +683,9 @@ def _format_existing_memories(memories: list[dict[str, Any]]) -> str:
         category = str(memory.get("category") or "").strip()
         tag = layer if not category else f"{layer}/{category}"
         line = f"- [{memory_id}] ({tag}) {content}"
-        if used + len(line) > CURATION_MEMORY_SNAPSHOT_CHAR_BUDGET and lines:
+        if used + len(line) > CURATION_MEMORY_SNAPSHOT_CHAR_BUDGET:
+            if remaining := max(0, CURATION_MEMORY_SNAPSHOT_CHAR_BUDGET - used):
+                lines.append(line[:remaining])
             truncated = True
             break
         lines.append(line)
@@ -842,10 +835,10 @@ def _load_json_object(raw: str) -> dict[str, Any]:
 def _normalize_state(raw_data: Any) -> dict[str, Any]:
     data = raw_data if isinstance(raw_data, dict) else {}
     sync_cursor = data.get("timeline_sync_cursor", "")
-    if not isinstance(sync_cursor, str) or len(sync_cursor) > 512:
+    if not isinstance(sync_cursor, str):
         sync_cursor = ""
     curation_cursor = data.get("curation_cursor", "")
-    if not isinstance(curation_cursor, str) or len(curation_cursor) > 512:
+    if not isinstance(curation_cursor, str):
         curation_cursor = ""
     return {
         "processed_history_count": max(0, _int_value(data.get("processed_history_count"), default=0)),

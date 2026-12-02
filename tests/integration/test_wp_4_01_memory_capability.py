@@ -135,7 +135,10 @@ def test_real_core_runs_mem0_as_generic_plugin_without_mutating_owned_config_or_
         path.parent.mkdir(parents=True, exist_ok=True)
     protected[0].write_bytes(b"existing-qdrant-bytes")
     protected[1].write_bytes(b"existing-sqlite-bytes")
-    protected[2].write_text("{}", encoding="utf-8")
+    protected[2].write_text(json.dumps({"sakura": {
+        "id": "core_profile:sakura", "content": "旧档案" * 6000,
+        "metadata": {"scope": "sakura", "layer": "core_profile", "futureField": True},
+    }}, ensure_ascii=False), encoding="utf-8")
     protected[3].write_bytes(b"existing-onnx-cache")
     protected[4].write_bytes(b"existing-pytorch-cache")
     protected_before = _file_contents(protected)
