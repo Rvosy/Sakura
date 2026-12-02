@@ -104,7 +104,6 @@ def test_composer_tools_boundary_keeps_generation_identity_and_opaque_ids() -> N
     application = _Application()
     boundary = ComposerToolsBoundary(
         "generation-a",
-        "credential-a",
         application_provider=lambda: application,
     )
 

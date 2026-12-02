@@ -12,7 +12,7 @@ from app.plugins.runtime_v4 import PluginRuntimeError
 
 def _application(tmp_path):
     session = SimpleNamespace(character=SimpleNamespace(id="character", display_name="测试角色"))
-    boundary = RealChatBoundary("generation", "credential", tmp_path,
+    boundary = RealChatBoundary("generation", tmp_path,
         session_provider=lambda: session, timeline_store=object())
     application = object.__new__(PluginRuntimeApplication)
     application._chat_boundary = boundary

@@ -101,6 +101,7 @@ class _Job:
         self.output_path = Path(self._allocation["path"])
         self._lock = threading.RLock()
         self._done = threading.Event()
+        self._writer_done = threading.Event()
         self._cancelled = threading.Event()
         self._started = False
         self._request: _TTSRequest | None = None
@@ -117,6 +118,7 @@ class _Job:
         with self._lock:
             if self._state != "running" or self._cancelled.is_set():
                 self._state = "cancelled"
+                self._writer_done.set()
                 self._done.set()
                 return False
             self._started = True
@@ -131,6 +133,7 @@ class _Job:
     def succeed(self) -> None:
         with self._lock:
             self._state = "cancelled" if self._cancelled.is_set() else "succeeded"
+            self._writer_done.set()
             self._done.set()
             cancelled = self._state == "cancelled"
         if cancelled:
@@ -141,19 +144,22 @@ class _Job:
             self._error_code = _stable_error_code(error_code)
             self._diagnostics = provider_failure(self._error_code, error_code)["diagnostics"]
             self._state = "cancelled" if self._cancelled.is_set() else "failed"
+            self._writer_done.set()
             self._done.set()
         self._disposer()
 
     def cancel(self) -> bool:
         with self._lock:
-            accepted = self._state == "running"
+            accepted = self._state == "running" and not self._cancelled.is_set()
             self._cancelled.set()
             if self._request is not None:
                 self._request.cancelled = True
             finished = accepted and not self._started
+            if accepted:
+                self._done.set()
             if finished:
                 self._state = "cancelled"
-                self._done.set()
+                self._writer_done.set()
         if finished:
             self._disposer()
         return accepted
@@ -166,6 +172,13 @@ class _Job:
         if self._cancelled.wait(max(0.0, seconds)):
             self.check_cancelled()
 
+    def wait(self) -> dict[str, Any]:
+        self._done.wait()
+        with self._lock:
+            if self._state == "running" and self.cancelled:
+                return {"state": "cancelled"}
+        return self.poll()
+
     def poll(self) -> dict[str, Any]:
         with self._lock:
             state = self._state
@@ -173,6 +186,8 @@ class _Job:
         if state == "running":
             return {"state": "running"}
         try:
+            if state == "cancelled":
+                return {"state": state}
             if state == "succeeded":
                 try:
                     artifact = self._artifacts.commit(self._allocation["artifactId"])
@@ -180,15 +195,13 @@ class _Job:
                     self._context.get("sakura.host.logging").error("语音产物提交失败", fields={"reason_code": "TTS_ARTIFACT_INVALID"})
                     return {"state": "failed", **provider_failure("TTS_ARTIFACT_INVALID", error)}
                 return {"state": "succeeded", "artifact": artifact}
-            if state == "cancelled":
-                return {"state": "cancelled"}
             return {"state": "failed", "errorCode": error_code, "diagnostics": self._diagnostics}
         finally:
             self._disposer()
 
     def close(self) -> None:
         self.cancel()
-        self._done.wait()
+        self._writer_done.wait()
         self._artifacts.release(self._allocation["artifactId"])
 
 
@@ -855,12 +868,18 @@ class GenieProvider:
             self._jobs[job_id] = job
         return job_id
 
+    def wait(self, job_id: str) -> dict[str, Any]:
+        return self._result(job_id, wait=True)
+
     def poll(self, job_id: str) -> dict[str, Any]:
+        return self._result(job_id, wait=False)
+
+    def _result(self, job_id: str, *, wait: bool) -> dict[str, Any]:
         with self._jobs_lock:
             job = self._jobs.get(job_id)
         if job is None:
             return {"state": "failed", "errorCode": "TTS_JOB_NOT_FOUND"}
-        result = job.poll()
+        result = job.wait() if wait else job.poll()
         if result.get("state") != "running":
             with self._jobs_lock:
                 if self._jobs.get(job_id) is job:
@@ -973,7 +992,7 @@ class GeniePlugin:
         context.provide(
             SERVICE_KEY,
             provider,
-            exports=("status", "warmup", "begin", "poll", "cancel"),
+            exports=("status", "warmup", "begin", "poll", "wait", "cancel"),
         )
         hub.registerProvider(
             {

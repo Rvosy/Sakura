@@ -20,7 +20,7 @@ def entry(identity, date, *, turn=None, kind=TimelineKind.HUMAN):
 def history(root):
     store = TimelineStore(StoragePaths(root).timeline_database())
     store.initialize()
-    boundary = HistoryBoundary("gen", "credential", root,
+    boundary = HistoryBoundary("gen", root,
         character_provider=lambda: "sakura")
     return store, boundary
 

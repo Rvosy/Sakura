@@ -20,24 +20,7 @@ pub struct RuntimeLogViewerBootstrap {
     pub snapshot: RuntimeLogViewerSnapshot,
 }
 
-pub fn fallback_theme_tokens() -> BTreeMap<String, String> {
-    [
-        ("primary", "#4b9ac4"),
-        ("primaryHover", "#3b83aa"),
-        ("accent", "#e36c96"),
-        ("text", "#27445a"),
-        ("secondaryText", "#54768b"),
-        ("mutedText", "#7d99a9"),
-        ("pageBackground", "#f8fcfe"),
-        ("panelBackground", "#eaf5fa"),
-        ("inputBackground", "#ffffff"),
-        ("bubbleBackground", "#e3f1f7"),
-        ("border", "#accfde"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_string(), value.to_string()))
-    .collect()
-}
+pub use crate::character_appearance::fallback_theme_tokens;
 
 pub fn validate_runtime_log_window(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != RUNTIME_LOG_WINDOW_LABEL {
@@ -48,11 +31,6 @@ pub fn validate_runtime_log_window(window: &WebviewWindow) -> Result<(), String>
 
 pub fn show_or_focus(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(RUNTIME_LOG_WINDOW_LABEL) {
-        // Keep an initializing window hidden until its character theme is the
-        // first WebView frame, including when the user opens it twice quickly.
-        if !window.is_visible().map_err(|error| error.to_string())? {
-            return Ok(());
-        }
         if window.is_minimized().map_err(|error| error.to_string())? {
             window.unminimize().map_err(|error| error.to_string())?;
         }
@@ -122,6 +100,17 @@ pub(crate) fn runtime_log_viewer_snapshot(
     runtime_log
         .viewer_snapshot(after_sequence)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn open_runtime_log_directory(
+    window: WebviewWindow,
+    runtime_log: State<'_, RuntimeLogService>,
+) -> Result<(), String> {
+    validate_runtime_log_window(&window)?;
+    let directory = runtime_log.directory();
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    crate::open_directory(directory)
 }
 
 #[tauri::command]

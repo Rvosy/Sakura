@@ -39,7 +39,7 @@ from app.core_host.server import HostConfig, ReadinessController
 from app.core_host.provider_settings import ProviderSettingsBoundary
 from app.core_host.plugin_settings import PluginSettingsBoundary
 from app.storage.runtime_roots import RuntimeRoots
-config = HostConfig(RuntimeRoots(Path(sys.argv[2]), Path(sys.argv[3])), 'no-model', 'a' * 32)
+config = HostConfig(RuntimeRoots(Path(sys.argv[2]), Path(sys.argv[3])), 'no-model')
 controller = ReadinessController(config)
 try:
     controller.begin({})
@@ -50,10 +50,10 @@ try:
     assert snapshot['characterPresentation']['characterId'] == 'sakura', snapshot
     assert controller.published_session() is None
     application = controller.published_plugin_application()
-    plugins = PluginSettingsBoundary(config.generation_id, config.generation_credential, config.roots,
+    plugins = PluginSettingsBoundary(config.generation_id, config.roots,
         application_provider=lambda: application).snapshot()
     assert any(item['pluginId'] == 'sakura.assistant.default' and item['state'] == 'active' for item in plugins['plugins'])
-    settings = ProviderSettingsBoundary(config.generation_id, config.generation_credential, config.user_root,
+    settings = ProviderSettingsBoundary(config.generation_id, config.user_root,
         plugin_application_provider=lambda: application)
     settings.enable()
     models = settings._snapshot()

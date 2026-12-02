@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createBubbleAutoHideSettingsController } from "../settings/bubble-auto-hide-runtime.js";
+import { createBubbleAutoHideSettingsController, validateBubbleAutoHideSnapshot } from "../settings/bubble-auto-hide-runtime.js";
 
 function control() {
   const listeners = {};
@@ -89,3 +89,9 @@ for (const value of ["", "121", "5.5"]) {
     assert.equal(controller.isDirty(), false);
   });
 }
+
+test("extended and incomplete settings snapshots remain usable", () => {
+  const result = validateBubbleAutoHideSnapshot({ ...snapshot(), values: { autoHideDelaySeconds: 180, extension: 42 } });
+  assert.equal(result.values.autoHideDelaySeconds, 120);
+  assert.equal(result.values.autoHideEnabled, true);
+});

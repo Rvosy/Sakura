@@ -1,29 +1,15 @@
-const SNAPSHOT_KEYS = Object.freeze([
-  "schemaVersion",
-  "runtimeLimits",
-  "windowGeneration",
-  "coreGenerationId",
-]);
+import { clampSetting } from "../core/setting-values.js";
+
 const LIMIT_KEYS = Object.freeze([
   "maxAgentStepsPerTurn",
   "maxToolCallsPerStep",
   "maxToolCallsPerTurn",
 ]);
 const LIMITS = Object.freeze({
-  maxAgentStepsPerTurn: [1, 12],
-  maxToolCallsPerStep: [1, 10],
-  maxToolCallsPerTurn: [1, 30],
+  maxAgentStepsPerTurn: [1, 12, 4],
+  maxToolCallsPerStep: [1, 10, 3],
+  maxToolCallsPerTurn: [1, 30, 8],
 });
-
-function exactKeys(value, keys) {
-  return Boolean(
-    value
-    && typeof value === "object"
-    && !Array.isArray(value)
-    && Object.keys(value).length === keys.length
-    && keys.every((key) => Object.hasOwn(value, key)),
-  );
-}
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -34,7 +20,6 @@ function stable(value) {
 }
 
 function validateValues(input) {
-  if (!exactKeys(input.runtimeLimits, LIMIT_KEYS)) throw new Error("invalid Tools runtime limits");
   for (const key of LIMIT_KEYS) {
     const value = input.runtimeLimits[key];
     const [minimum, maximum] = LIMITS[key];
@@ -48,7 +33,7 @@ function validateValues(input) {
 }
 
 export function validateToolsSnapshot(input) {
-  if (!exactKeys(input, SNAPSHOT_KEYS) || input.schemaVersion !== 1) {
+  if (input?.schemaVersion !== 1) {
     throw new Error("invalid Tools settings snapshot");
   }
   if (!Number.isSafeInteger(input.windowGeneration) || input.windowGeneration < 1) {
@@ -57,15 +42,16 @@ export function validateToolsSnapshot(input) {
   if (typeof input.coreGenerationId !== "string" || !input.coreGenerationId) {
     throw new Error("invalid Tools Core generation");
   }
-  validateValues(input);
+  const runtimeLimits = Object.fromEntries(LIMIT_KEYS.map(key => [key, clampSetting(input.runtimeLimits?.[key], LIMITS[key])]));
+  runtimeLimits.maxToolCallsPerTurn = Math.max(runtimeLimits.maxToolCallsPerStep, runtimeLimits.maxToolCallsPerTurn);
   return Object.freeze({
     ...input,
-    runtimeLimits: Object.freeze({ ...input.runtimeLimits }),
+    runtimeLimits: Object.freeze(runtimeLimits),
   });
 }
 
 function transitionError(error) {
-  const message = String(error?.message || error || "");
+  const message = String(error?.code || error?.message || error || "");
   return [
     "SETTINGS_CORE_GENERATION_MISMATCH",
     "SETTINGS_CORE_UNAVAILABLE",

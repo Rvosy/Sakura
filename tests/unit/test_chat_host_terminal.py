@@ -85,7 +85,7 @@ def setup_turn(tmp_path, monkeypatch, gate_at, *, started_gate=None, with_screen
                               visual_binding=None, descriptor=lambda: {"character": {"id": "character"}})
     timeline = TimelineStore(tmp_path / "timeline.sqlite3")
     timeline.initialize()
-    boundary = RealChatBoundary("generation", "credential", tmp_path,
+    boundary = RealChatBoundary("generation", tmp_path,
         session_provider=lambda: session, timeline_store=timeline)
     events, cancellations, outcomes, errors = [], [], [], []
     finished = threading.Event()

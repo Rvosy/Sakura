@@ -22,7 +22,7 @@ def test_import_failure_keeps_original_cause_in_response(tmp_path, monkeypatch, 
         def denied(*args):
             raise PermissionError(13, "Permission denied", str(archive))
         monkeypatch.setattr("app.core_host.character_settings.import_character_archive", denied)
-    response = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path).handle(
+    response = CharacterSettingsBoundary(GENERATION, tmp_path).handle(
         _request("characters.settings.import", {"path": str(archive)})
     )
     assert response["error"]["code"] == "CHARACTER_IMPORT_FAILED"
@@ -71,7 +71,7 @@ def test_failed_switch_can_reapply_saved_target(tmp_path, failure_stage):
         if failure_stage == "apply" and len(calls) == 1:
             raise RuntimeError("session initialization failed")
 
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path,
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path,
                                          prepare_switch=prepare, apply_switch=apply)
     for role in ("alpha", "beta"):
         boundary.import_archive(str(_archive(tmp_path / f"{role}.char", role)))
@@ -140,7 +140,7 @@ def _voice_archive(path: Path, *, complete: bool = True) -> Path:
 
 
 def test_empty_snapshot_and_first_import_auto_select(tmp_path: Path) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
 
     empty = boundary.handle(_request("characters.settings.get", {}))
     assert empty["payload"] == {
@@ -175,7 +175,7 @@ def test_empty_snapshot_and_first_import_auto_select(tmp_path: Path) -> None:
 def test_select_same_character_is_unchanged_without_rewriting_config(
     tmp_path: Path,
 ) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     boundary.handle(
         _request(
             "characters.settings.import",
@@ -202,7 +202,7 @@ def test_voice_import_reports_committed_files_when_runtime_restore_fails(tmp_pat
         errors = []
         yield errors
         errors.append(RuntimeError("voice start failed"))
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path, prepare_voice_update=prepare)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path, prepare_voice_update=prepare)
     boundary.import_archive(str(_archive(tmp_path / "fixture.char")))
     result = boundary.handle(_request("characters.settings.import_voice", {
         "path": str(_voice_archive(tmp_path / "fixture.voice")), "characterId": "fixture",
@@ -215,7 +215,7 @@ def test_voice_import_reports_committed_files_when_runtime_restore_fails(tmp_pat
 def test_voice_import_refreshes_current_character_and_exports_all_package_kinds(
     tmp_path: Path,
 ) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     boundary.handle(
         _request(
             "characters.settings.import",
@@ -273,7 +273,7 @@ def test_voice_import_refreshes_current_character_and_exports_all_package_kinds(
 
 
 def test_voice_import_for_inactive_character_does_not_restart(tmp_path: Path) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     boundary.handle(
         _request(
             "characters.settings.import",
@@ -305,7 +305,7 @@ def test_voice_import_for_inactive_character_does_not_restart(tmp_path: Path) ->
 def test_incomplete_voice_cannot_be_exported_as_full_or_voice_package(
     tmp_path: Path,
 ) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     boundary.handle(
         _request(
             "characters.settings.import",
@@ -341,7 +341,7 @@ def test_incomplete_voice_cannot_be_exported_as_full_or_voice_package(
 def test_select_rejects_unknown_character_without_changing_config(
     tmp_path: Path,
 ) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     result = boundary.handle(
         _request("characters.settings.select", {"characterId": "missing"})
     )
@@ -353,7 +353,7 @@ def test_select_rejects_unknown_character_without_changing_config(
 def test_select_save_failure_keeps_existing_character_config(
     tmp_path: Path, monkeypatch
 ) -> None:  # type: ignore[no-untyped-def]
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     boundary.handle(
         _request(
             "characters.settings.import",
@@ -387,7 +387,7 @@ def test_select_save_failure_keeps_existing_character_config(
 
 
 def test_delete_inactive_character_keeps_current_selection(tmp_path: Path) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     boundary.handle(
         _request(
             "characters.settings.import",
@@ -443,7 +443,7 @@ def test_delete_inactive_character_keeps_current_selection(tmp_path: Path) -> No
 
 
 def test_delete_current_character_restarts_to_remaining_or_empty(tmp_path: Path) -> None:
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path)
     boundary.handle(
         _request(
             "characters.settings.import",
@@ -494,7 +494,7 @@ def test_import_responses_report_missing_plugins_and_genie_compatibility(tmp_pat
     shutil.copy2(Path(__file__).resolve().parents[2] / "VERSION", tmp_path / "VERSION")
     inventory = PluginInventory(tmp_path)
     application = SimpleNamespace(inventory=inventory.scan)
-    boundary = CharacterSettingsBoundary(GENERATION, CREDENTIAL, tmp_path, plugin_application_provider=lambda: application)
+    boundary = CharacterSettingsBoundary(GENERATION, tmp_path, plugin_application_provider=lambda: application)
     imported = boundary.import_archive(str(_archive(tmp_path / "fixture.char")))
     assert imported["pluginRequirements"][0]["reasonCode"] == "PLUGIN_MISSING"
     voice = _voice_archive(tmp_path / "fixture.voice")

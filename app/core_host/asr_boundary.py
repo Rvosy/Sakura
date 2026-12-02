@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import re
 import threading
 from collections import OrderedDict
@@ -48,10 +47,9 @@ class _Input:
 
 
 class ASRBoundary:
-    def __init__(self, generation_id: str, generation_credential: str, *,
+    def __init__(self, generation_id: str, *,
                  user_root: Path, plugin_application_provider: Callable, character_presentation_provider: Callable) -> None:
         self._generation = generation_id
-        self._credential = generation_credential
         self._application = plugin_application_provider
         self._character = character_presentation_provider
         self._lock = threading.RLock()
@@ -62,9 +60,7 @@ class ASRBoundary:
 
     def handle(self, request: dict) -> dict:
         try:
-            credential = request.get("generationCredential")
-            if (request.get("generationId") != self._generation or not isinstance(credential, str)
-                    or not hmac.compare_digest(credential, self._credential) or self._closed):
+            if request.get("generationId") != self._generation or self._closed:
                 raise AudioInputError("STALE_GENERATION")
             payload = request.get("payload")
             if not isinstance(payload, Mapping):
@@ -362,5 +358,5 @@ class ASRBoundary:
         return value
 
     def _response(self, request: dict, **kwargs) -> dict:
-        return response(request, generation_id=self._generation, generation_credential=self._credential,
+        return response(request, generation_id=self._generation,
                         protocol_minor=int(request.get("protocolMinor", 2)), **kwargs)

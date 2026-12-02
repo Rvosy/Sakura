@@ -120,7 +120,7 @@ test("model test sends one warning toast and opens the original diagnostic from 
   const { document, window } = browserFixture();
   const cases = [
     [new Error("denied", { cause: { diagnostics: { http_status: 401 } } }), "测试失败 401"],
-    [new Error("MODEL_PROBE_FAILED|API HTTP 404: model retired"), "测试失败 404"],
+    [new Error("MODEL_PROBE_FAILED: API HTTP 404: model retired"), "测试失败 404"],
     [new Error("request expired", { cause: { code: "MODEL_READ_TIMEOUT" } }), "测试超时"],
     [new Error("model-429 is unavailable"), "测试失败"],
     [new Error("DNS lookup for timeout.example failed"), "测试失败"],

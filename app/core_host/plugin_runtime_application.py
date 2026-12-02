@@ -204,7 +204,7 @@ class PluginRuntimeApplication:
             commit_scope=commit_scope,
         )
         self._manager.install_host_service(HOST_SPEECH_SERVICE, self.speech,
-            exports=("begin", "poll", "cancel", "cache_status", "cache_page"))
+            exports=("begin", "poll", "wait", "cancel", "cache_status", "cache_page"))
         self.conversation = ConversationHostService(
             chat_boundary_provider=lambda: self._chat_boundary,
             artifact_resolver=self._host_services.resolve_committed_artifact,

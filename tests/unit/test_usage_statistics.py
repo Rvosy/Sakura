@@ -222,7 +222,7 @@ def test_statistics_counts_human_turns_across_characters_without_counting_reply_
     ]
     for identity, turn, character, kind, payload in rows:
         timeline.append(NewTimelineEntry(identity, turn, character, kind, "chat", now.isoformat(), payload))
-    boundary = UsageStatisticsBoundary("generation", "credential", tmp_path)
+    boundary = UsageStatisticsBoundary("generation", tmp_path)
     request = {"generationId": "generation", "generationCredential": "credential", "name": "usage.statistics.get", "id": "1", "payload": {"period": "today"}}
     result = boundary.handle(request)
     assert result["ok"]
@@ -236,7 +236,7 @@ def test_statistics_counts_human_turns_across_characters_without_counting_reply_
     assert all_turns["daily"] == [{"day": yesterday.date().isoformat(), "turns": 1}, {"day": now.date().isoformat(), "turns": 1}]
     assert boundary.handle({**request, "payload": {"period": "bad"}})["ok"] is False
     with pytest.raises(RuntimeError, match="GENERATION_IDENTITY_MISMATCH"):
-        boundary.handle({**request, "generationCredential": "expired"})
+        boundary.handle({**request, "generationId": "expired"})
 
 
 def test_single_day_groups_actual_usage_and_human_turns_by_hour(tmp_path):
@@ -257,7 +257,7 @@ def test_single_day_groups_actual_usage_and_human_turns_by_hour(tmp_path):
     ]:
         timeline.append(NewTimelineEntry(identity, turn, character, TimelineKind.HUMAN, "chat",
                                          datetime.fromisoformat("2026-10-28T" + hour).astimezone().isoformat(), {"text": "hello"}))
-    boundary = UsageStatisticsBoundary("g", "c", tmp_path)
+    boundary = UsageStatisticsBoundary("g", tmp_path)
     result = boundary.handle({"generationId": "g", "generationCredential": "c", "id": "hours",
         "name": "usage.statistics.get", "payload": {"period": "custom", "startDate": "2026-10-28", "endDate": "2026-10-28"}})["payload"]
     assert result["granularity"] == "hour"

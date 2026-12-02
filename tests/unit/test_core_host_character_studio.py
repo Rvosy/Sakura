@@ -54,7 +54,7 @@ def test_bootstrap_preserves_order_and_hides_filesystem_paths(tmp_path: Path) ->
     (tmp_path / "config" / "characters.yaml").write_text(
         yaml.safe_dump({"current_character_id": "beta"}), encoding="utf-8"
     )
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
 
     result = boundary.handle(_request("studio.bootstrap", {"initialCharacterId": "alpha"}))
 
@@ -75,7 +75,7 @@ def test_open_uses_real_current_character_in_catalog(tmp_path: Path) -> None:
     (tmp_path / "config" / "characters.yaml").write_text(
         yaml.safe_dump({"current_character_id": "beta"}), encoding="utf-8"
     )
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
 
     result = boundary.handle(
         _request("studio.character.open", {"characterId": "alpha"})
@@ -88,7 +88,7 @@ def test_open_uses_real_current_character_in_catalog(tmp_path: Path) -> None:
 
 def test_initial_message_translation_survives_draft_and_publish(tmp_path: Path) -> None:
     _write_character(tmp_path, "alpha")
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     opened = boundary.handle(_request("studio.character.open", {"characterId": "alpha"}))["payload"]
     doc = opened["doc"]
     doc["initialMessageTranslation"] = "\u3053\u3093\u306b\u3061\u306f"
@@ -139,7 +139,7 @@ def test_model_inventory_is_visible_independently_of_voice_configuration(
             },
         }
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     opened = boundary.handle(_request("studio.character.open", {"characterId": "alpha"}))["payload"]
     expected = [{"relativePath": path, "byteLength": len(content)}
                 for path, content in resources.items()]
@@ -168,7 +168,7 @@ def test_model_inventory_is_visible_independently_of_voice_configuration(
 
 
 def test_model_inventory_updates_after_import_and_draft_asset_removal(tmp_path: Path) -> None:
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     opened = boundary.handle(_request("studio.character.create", {
         "doc": {"id": "alpha", "displayName": "Alpha"},
     }))["payload"]
@@ -201,7 +201,6 @@ def test_publish_refreshes_only_changed_current_character(tmp_path: Path) -> Non
     refreshed: list[str] = []
     boundary = CharacterStudioBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         apply_current=lambda: refreshed.append("alpha"),
     )
@@ -250,7 +249,7 @@ def test_publish_failure_keeps_generation_available(tmp_path: Path, monkeypatch)
     _write_character(tmp_path, "alpha")
     (tmp_path / "config").mkdir()
     (tmp_path / "config/characters.yaml").write_text(yaml.safe_dump({"current_character_id": "alpha"}), encoding="utf-8")
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     opened = boundary.handle(_request("studio.character.open", {"characterId": "alpha"}))["payload"]
     def fail(*args, **kwargs):
         raise OSError("simulated publish failure")
@@ -262,7 +261,7 @@ def test_publish_failure_keeps_generation_available(tmp_path: Path, monkeypatch)
 
 
 def test_boundary_rejects_unknown_dto_fields_and_generation(tmp_path: Path) -> None:
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     invalid = boundary.handle(
         _request(
             "studio.character.create",
@@ -284,7 +283,7 @@ def test_operation_cancel_reaches_active_copy_and_has_stable_terminal_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     created = boundary.handle(
         _request(
             "studio.character.create",
@@ -348,7 +347,7 @@ def test_cancel_between_last_checkpoint_and_commit_prevents_import(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     created = boundary.handle(
         _request(
             "studio.character.create",

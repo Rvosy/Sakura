@@ -11,22 +11,24 @@ use std::{
 };
 
 pub const CHARACTER_PROTOCOL: &str = "sakura-character";
-const THEME_KEYS: [&str; 11] = [
-    "primary",
-    "primaryHover",
-    "accent",
-    "text",
-    "secondaryText",
-    "mutedText",
-    "pageBackground",
-    "panelBackground",
-    "inputBackground",
-    "bubbleBackground",
-    "border",
-];
+fn read_theme<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let supplied = Value::deserialize(input)?;
+    let mut theme = crate::character_appearance::fallback_theme_tokens();
+    for (key, color) in &mut theme {
+        if let Some(value) = supplied[key]
+            .as_str()
+            .filter(|v| crate::character_appearance::is_hex_color(v))
+        {
+            *color = value.to_ascii_lowercase();
+        }
+    }
+    Ok(theme)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct VisualPresentation {
     pub binding_id: String,
     pub resource_id: String,
@@ -40,7 +42,7 @@ pub struct VisualPresentation {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CharacterPresentation {
     pub schema_version: u32,
     pub generation_id: String,
@@ -49,6 +51,10 @@ pub struct CharacterPresentation {
     pub initial_message: String,
     #[serde(default)]
     pub initial_message_translation: String,
+    #[serde(
+        default = "crate::character_appearance::fallback_theme_tokens",
+        deserialize_with = "read_theme"
+    )]
     pub theme_tokens: BTreeMap<String, String>,
     pub visual: Option<VisualPresentation>,
     pub visual_reason_code: String,
@@ -110,18 +116,6 @@ impl CharacterPresentation {
         }
         if !identifier(&self.character_id) || self.display_name.is_empty() {
             return Err("CHARACTER_PRESENTATION_INVALID".into());
-        }
-        if self.theme_tokens.len() != 11
-            || THEME_KEYS
-                .iter()
-                .any(|key| !self.theme_tokens.contains_key(*key))
-            || self.theme_tokens.values().any(|s| {
-                s.len() != 7
-                    || !s.starts_with('#')
-                    || !s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-            })
-        {
-            return Err("CHARACTER_PRESENTATION_THEME_INVALID".into());
         }
         if let Some(visual) = &self.visual {
             if !hex_id(&visual.binding_id) || !identifier(&visual.resource_id) {
@@ -913,10 +907,7 @@ mod tests {
             display_name: "模型".into(),
             initial_message: "你好".into(),
             initial_message_translation: String::new(),
-            theme_tokens: THEME_KEYS
-                .iter()
-                .map(|key| (key.to_string(), "#123456".into()))
-                .collect(),
+            theme_tokens: crate::character_appearance::fallback_theme_tokens(),
             visual_reason_code: "READY".into(),
             visual: Some(VisualPresentation {
                 binding_id: "a".repeat(32),
@@ -931,6 +922,18 @@ mod tests {
             }),
         }
     }
+    #[test]
+    fn older_character_themes_fill_missing_colors_and_ignore_extensions() {
+        let dir = Fixture::new();
+        let mut wire = serde_json::to_value(fixture(dir.path())).unwrap();
+        wire["themeTokens"] =
+            serde_json::json!({"accent": "#ABCDEF", "primary": 7, "future": false});
+        let result = CharacterPresentation::from_value(&wire, "g").unwrap();
+        assert_eq!(result.theme_tokens.len(), 11);
+        assert_eq!(result.theme_tokens["primary"], "#4b9ac4");
+        assert_eq!(result.theme_tokens["accent"], "#abcdef");
+    }
+
     #[test]
     fn protocol_reads_unicode_and_space_module_paths_from_real_files() {
         let dir = Fixture::new();

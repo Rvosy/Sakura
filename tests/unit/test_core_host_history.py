@@ -30,7 +30,6 @@ def _request(payload: dict[str, object]) -> dict[str, object]:
 def _boundary(tmp_path, current: list[str]) -> HistoryBoundary:  # type: ignore[no-untyped-def]
     return HistoryBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         character_provider=lambda: current[0],
     )
@@ -424,3 +423,14 @@ def test_history_search_pages_and_opens_the_exact_record_with_unfiltered_context
     inaccessible = boundary.handle(_request({**request, "fromEntryId": "other"}))
     assert inaccessible["ok"] is False
     assert inaccessible["error"]["code"] == "TIMELINE_ENTRY_NOT_FOUND"
+
+
+def test_history_restarts_at_latest_page_when_a_cursor_expires(tmp_path):
+    store = TimelineStore(StoragePaths(tmp_path).timeline_database())
+    store.initialize()
+    result = _boundary(tmp_path, ["sakura"]).handle(_request({
+        "expectedCharacterId": "sakura", "beforeCursor": "old-format", "limit": 50,
+    }))
+    assert result["ok"]
+    assert result["payload"]["cursorReset"] is True
+    assert result["payload"]["beforeCursor"] is None

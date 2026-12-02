@@ -135,16 +135,16 @@ def test_unhandled_error_bridge_preserves_original_error_and_stack() -> None:
     assert SENTINELS["absolute_path"] not in encoded
 
 
-def test_invalid_sdk_model_metric_never_falls_back_to_free_form_logging() -> None:
+def test_extended_model_metric_reaches_the_internal_bridge() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
+    candidate = {"schema": 2, "modelFamily": "future", "purpose": "new-purpose",
+                 "usage": {"cacheWriteTokens": 7}, "extension": True}
     try:
-        diagnostics.submit_telemetry_model_call({"schema": 2, "prompt": SENTINELS["prompt"], "apiKey": SENTINELS["api_key"]})
+        diagnostics.submit_telemetry_model_call(candidate)
     finally:
         bridge.close()
-    assert not _telemetry_payloads(stream)
-    assert SENTINELS["prompt"].encode() not in stream.getvalue()
-    assert SENTINELS["api_key"].encode() not in stream.getvalue()
+    assert _telemetry_payloads(stream) == [{"kind": "modelCall", "modelCall": candidate}]
 
 
 def test_failed_model_metric_keeps_estimate_and_unknown_usage(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -338,7 +338,7 @@ def test_plugin_source_and_deadline_survive_host_and_core_bridge():
     assert len(records) == 1
     record = records[0]
     assert record["plugin_id"] == "third.party.voice"
-    assert record["custom"] is True
+    assert record["event"] == "voice.render.failed"
     assert record["attributes"]["event"] == "voice.render.failed"
     assert record["attributes"]["source_file"] == "voice/engine.py"
     assert record["attributes"]["timeout_ms"] == 60000
@@ -380,8 +380,8 @@ def test_mem0_logs_once_through_the_same_plugin_pipeline():
                if line.startswith(runtime_logging.CORE_BRIDGE_PREFIX)]
     assert len(records) == 1
     assert records[0]["plugin_id"] == "sakura.memory.mem0"
-    assert records[0]["custom"] is True
+    assert records[0]["message"] == "记忆检索完成"
     assert records[0]["attributes"]["event"] == "memory.recall.finished"
     assert records[0]["attributes"]["selected"] == 2
-    assert "PRIVATE_CHAT_BODY" not in json.dumps(records)
+    assert records[0]["attributes"]["content"] == "PRIVATE_CHAT_BODY"
     assert _telemetry_payloads(stream) == []

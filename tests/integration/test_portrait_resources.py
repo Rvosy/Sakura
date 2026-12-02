@@ -91,7 +91,7 @@ def test_portrait_editor_and_component_preserve_target_identity_and_voice(tmp_pa
     application = PluginApplicationHost(RuntimeRoots(distribution, user), "g", ToolRegistry())
     application.start()
     try:
-        boundary = CharacterStudioBoundary("g", "c", user, plugin_application_provider=lambda: application)
+        boundary = CharacterStudioBoundary("g", user, plugin_application_provider=lambda: application)
         request = boundary._dispatch
         a = request("studio.character.open", {"characterId": "a"})
         previews = request("studio.visual.previews", {"workspaceId": "a"})
@@ -150,7 +150,7 @@ def test_v110_unpublished_portrait_draft_survives_editor_and_save(tmp_path, auto
     application = PluginApplicationHost(RuntimeRoots(distribution, user), "g", ToolRegistry())
     application.start()
     try:
-        boundary = CharacterStudioBoundary("g", "c", user, plugin_application_provider=lambda: application)
+        boundary = CharacterStudioBoundary("g", user, plugin_application_provider=lambda: application)
         request = boundary._dispatch
         doc = request("studio.character.open", {"characterId": "demo"})["doc"]
         if autosave:
@@ -202,7 +202,7 @@ def test_portrait_resource_error_logs_target_and_original_cause(tmp_path, failur
         application.start()
         application.bind_visual_character(CharacterRegistry(user).get("demo"))
         assert application.visual_presentation()["visualReasonCode"] == "VISUAL_RESOURCE_INVALID"
-        boundary = CharacterStudioBoundary("g", "c", user, plugin_application_provider=lambda: application)
+        boundary = CharacterStudioBoundary("g", user, plugin_application_provider=lambda: application)
         doc = boundary._dispatch("studio.character.open", {"characterId": "demo"})["doc"]
         cause = {"json": "Expecting property name", "png": "PNG/IHDR", "missing": "happy.png"}[failure]
         for method, params in [
@@ -270,7 +270,7 @@ def test_unopened_portrait_draft_reports_resource_and_field_without_losing_rows(
     application = PluginApplicationHost(RuntimeRoots(distribution, user), "g", ToolRegistry())
     application.start()
     try:
-        boundary = CharacterStudioBoundary("g", "c", user, plugin_application_provider=lambda: application)
+        boundary = CharacterStudioBoundary("g", user, plugin_application_provider=lambda: application)
         request = boundary._dispatch
         doc = request("studio.character.open", {"characterId": "demo"})["doc"]
         unfinished = {**config, "expressionRows": [{"label": "平静", "path": "default.png", "selected": True}, {"label": "", "path": "default.png", "selected": False}]}
@@ -308,7 +308,7 @@ def test_large_portrait_collection_publishes_and_binds_without_truncation(tmp_pa
     application = PluginApplicationHost(RuntimeRoots(distribution, user), "large-portraits", ToolRegistry())
     application.start()
     try:
-        boundary = CharacterStudioBoundary("g", "c", user, plugin_application_provider=lambda: application)
+        boundary = CharacterStudioBoundary("g", user, plugin_application_provider=lambda: application)
         opened = boundary._dispatch("studio.character.open", {"characterId": "demo"})
         boundary._dispatch("studio.character.publish", {"workspaceId": "demo", "doc": opened["doc"]})
         profile = CharacterRegistry(user).get("demo")

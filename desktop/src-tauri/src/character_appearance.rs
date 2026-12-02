@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{character_presentation::CharacterPresentation, ui_config::UiConfigRepository};
+use crate::{
+    character_presentation::CharacterPresentation,
+    ui_config::{setting_integer, UiConfigRepository},
+};
 
 pub const APPEARANCE_CHANGED_EVENT: &str = "sakura://character-appearance-changed";
 const SCHEMA_VERSION: u64 = 1;
@@ -47,19 +50,8 @@ pub enum InputVisualEffectMode {
     LiquidGlass,
 }
 
-impl InputVisualEffectMode {
-    fn from_disk(value: &str) -> Result<Self, String> {
-        match value {
-            "solid" => Ok(Self::Solid),
-            "gaussian_blur" => Ok(Self::GaussianBlur),
-            "liquid_glass" => Ok(Self::LiquidGlass),
-            _ => Err("APPEARANCE_FIELD_INVALID:visual_effect_mode".to_string()),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AppearanceValues {
     pub portrait_scale_percent: u16,
     pub control_panel_width: u16,
@@ -495,14 +487,8 @@ impl AppearanceRepository {
         Self { config }
     }
 
-    fn load_document(&self) -> Result<Value, String> {
-        let document = self.config.load("APPEARANCE")?;
-        validate_document(&document)?;
-        Ok(document)
-    }
-
     fn load_for(&self, presentation: &CharacterPresentation) -> Result<AppearanceValues, String> {
-        let document = self.load_document()?;
+        let document = self.config.load("APPEARANCE")?;
         values_from_document(&document, presentation)
     }
 
@@ -569,35 +555,8 @@ fn validate_document(document: &Value) -> Result<(), String> {
     if root.get("domain").and_then(Value::as_str) != Some(DOMAIN) {
         return Err("APPEARANCE_DOMAIN_INVALID".to_string());
     }
-    let settings = root
-        .get("settings")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "APPEARANCE_DOCUMENT_INVALID".to_string())?;
-    validate_optional_number(settings, "portrait_scale_percent", 50, 150)?;
-    validate_optional_number(settings, "control_panel_width", 420, 860)?;
-    validate_optional_number(settings, "bubble_height", 96, 400)?;
-    validate_optional_bool(settings, "bubble_auto_expand")?;
-    validate_optional_signed_number(settings, "control_panel_vertical_offset", -400, 400)?;
-    validate_optional_number(settings, "input_bar_offset", 0, 400)?;
-    validate_optional_number(settings, "speech_font_size", 10, 24)?;
-    validate_optional_number(settings, "name_font_size", 10, 20)?;
-    validate_optional_number(settings, "input_font_size", 12, 20)?;
-    if let Some(value) = settings.get("visual_effect_mode") {
-        let mode = value
-            .as_str()
-            .ok_or_else(|| "APPEARANCE_FIELD_INVALID:visual_effect_mode".to_string())?;
-        InputVisualEffectMode::from_disk(mode)?;
-    }
-    if let Some(value) = settings.get("character_theme_overrides") {
-        let overrides = value
-            .as_object()
-            .ok_or_else(|| "APPEARANCE_THEME_OVERRIDES_INVALID".to_string())?;
-        for (character_id, theme) in overrides {
-            if !safe_character_id(character_id) {
-                return Err("APPEARANCE_CHARACTER_ID_INVALID".to_string());
-            }
-            public_theme(theme)?;
-        }
+    if !root.get("settings").is_some_and(Value::is_object) {
+        return Err("APPEARANCE_DOCUMENT_INVALID".into());
     }
     Ok(())
 }
@@ -607,143 +566,43 @@ fn values_from_document(
     presentation: &CharacterPresentation,
 ) -> Result<AppearanceValues, String> {
     validate_document(document)?;
-    let settings = document["settings"]
-        .as_object()
-        .ok_or_else(|| "APPEARANCE_DOCUMENT_INVALID".to_string())?;
+    let settings = &document["settings"];
     let mut values = AppearanceValues::defaults(presentation);
-    values.portrait_scale_percent =
-        optional_u16(settings, "portrait_scale_percent")?.unwrap_or(values.portrait_scale_percent);
+    let limits = AppearanceLimits::default();
+    values.portrait_scale_percent = setting_integer(
+        &settings["portrait_scale_percent"],
+        limits.portrait_scale_percent,
+    );
     values.control_panel_width =
-        optional_u16(settings, "control_panel_width")?.unwrap_or(values.control_panel_width);
+        setting_integer(&settings["control_panel_width"], limits.control_panel_width);
     values.bubble_max_height =
-        optional_u16(settings, "bubble_height")?.unwrap_or(values.bubble_max_height);
-    values.bubble_auto_expand =
-        optional_bool(settings, "bubble_auto_expand")?.unwrap_or(values.bubble_auto_expand);
-    values.control_panel_vertical_offset = optional_i16(settings, "control_panel_vertical_offset")?
-        .unwrap_or(values.control_panel_vertical_offset);
+        setting_integer(&settings["bubble_height"], limits.bubble_max_height);
+    values.control_panel_vertical_offset = setting_integer(
+        &settings["control_panel_vertical_offset"],
+        limits.control_panel_vertical_offset,
+    );
     values.input_bar_offset =
-        optional_u16(settings, "input_bar_offset")?.unwrap_or(values.input_bar_offset);
+        setting_integer(&settings["input_bar_offset"], limits.input_bar_offset);
     values.speech_font_size =
-        optional_u16(settings, "speech_font_size")?.unwrap_or(values.speech_font_size);
-    values.name_font_size =
-        optional_u16(settings, "name_font_size")?.unwrap_or(values.name_font_size);
-    values.input_font_size =
-        optional_u16(settings, "input_font_size")?.unwrap_or(values.input_font_size);
-    values.visual_effect_mode = settings
-        .get("visual_effect_mode")
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| "APPEARANCE_FIELD_INVALID:visual_effect_mode".to_string())
-                .and_then(InputVisualEffectMode::from_disk)
-        })
-        .transpose()?
-        .unwrap_or(DEFAULT_VISUAL_EFFECT_MODE);
-    if let Some(theme) = settings
-        .get("character_theme_overrides")
-        .and_then(Value::as_object)
-        .and_then(|overrides| overrides.get(&presentation.character_id))
-    {
-        values.theme_tokens = public_theme(theme)?;
+        setting_integer(&settings["speech_font_size"], limits.speech_font_size);
+    values.name_font_size = setting_integer(&settings["name_font_size"], limits.name_font_size);
+    values.input_font_size = setting_integer(&settings["input_font_size"], limits.input_font_size);
+    values.bubble_auto_expand = settings["bubble_auto_expand"].as_bool().unwrap_or(false);
+    values.visual_effect_mode = match settings.get("visual_effect_mode").and_then(Value::as_str) {
+        None => DEFAULT_VISUAL_EFFECT_MODE,
+        Some("liquid_glass") => InputVisualEffectMode::LiquidGlass,
+        Some("gaussian_blur") => InputVisualEffectMode::GaussianBlur,
+        _ => InputVisualEffectMode::Solid,
+    };
+    let overrides = &settings["character_theme_overrides"][&presentation.character_id];
+    for (public, stored) in THEME_TOKENS {
+        if let Some(color) = overrides[stored].as_str().filter(|c| is_hex_color(c)) {
+            values
+                .theme_tokens
+                .insert(public.into(), color.to_ascii_lowercase());
+        }
     }
-    values.validate()?;
     Ok(values)
-}
-
-fn validate_optional_number(
-    settings: &Map<String, Value>,
-    name: &str,
-    minimum: u64,
-    maximum: u64,
-) -> Result<(), String> {
-    if let Some(value) = settings.get(name) {
-        let Some(number) = value.as_u64() else {
-            return Err(format!("APPEARANCE_FIELD_INVALID:{name}"));
-        };
-        if number < minimum || number > maximum {
-            return Err(format!("APPEARANCE_FIELD_INVALID:{name}"));
-        }
-    }
-    Ok(())
-}
-
-fn validate_optional_bool(settings: &Map<String, Value>, name: &str) -> Result<(), String> {
-    if settings.get(name).is_some_and(|value| !value.is_boolean()) {
-        return Err(format!("APPEARANCE_FIELD_INVALID:{name}"));
-    }
-    Ok(())
-}
-
-fn optional_bool(settings: &Map<String, Value>, name: &str) -> Result<Option<bool>, String> {
-    settings
-        .get(name)
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| format!("APPEARANCE_FIELD_INVALID:{name}"))
-        })
-        .transpose()
-}
-
-fn validate_optional_signed_number(
-    settings: &Map<String, Value>,
-    name: &str,
-    minimum: i64,
-    maximum: i64,
-) -> Result<(), String> {
-    if let Some(value) = settings.get(name) {
-        let Some(number) = value.as_i64() else {
-            return Err(format!("APPEARANCE_FIELD_INVALID:{name}"));
-        };
-        if number < minimum || number > maximum {
-            return Err(format!("APPEARANCE_FIELD_INVALID:{name}"));
-        }
-    }
-    Ok(())
-}
-
-fn optional_u16(settings: &Map<String, Value>, name: &str) -> Result<Option<u16>, String> {
-    settings
-        .get(name)
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|number| u16::try_from(number).ok())
-                .ok_or_else(|| format!("APPEARANCE_FIELD_INVALID:{name}"))
-        })
-        .transpose()
-}
-
-fn optional_i16(settings: &Map<String, Value>, name: &str) -> Result<Option<i16>, String> {
-    settings
-        .get(name)
-        .map(|value| {
-            value
-                .as_i64()
-                .and_then(|number| i16::try_from(number).ok())
-                .ok_or_else(|| format!("APPEARANCE_FIELD_INVALID:{name}"))
-        })
-        .transpose()
-}
-
-fn public_theme(value: &Value) -> Result<BTreeMap<String, String>, String> {
-    let disk = value
-        .as_object()
-        .ok_or_else(|| "APPEARANCE_THEME_INVALID".to_string())?;
-    if disk.len() != THEME_TOKENS.len() {
-        return Err("APPEARANCE_THEME_INVALID".to_string());
-    }
-    THEME_TOKENS
-        .iter()
-        .map(|(public, stored)| {
-            let color = disk
-                .get(*stored)
-                .and_then(Value::as_str)
-                .filter(|color| is_hex_color(color))
-                .ok_or_else(|| "APPEARANCE_THEME_INVALID".to_string())?;
-            Ok(((*public).to_string(), color.to_ascii_lowercase()))
-        })
-        .collect()
 }
 
 fn disk_theme(theme: &BTreeMap<String, String>) -> Result<Value, String> {
@@ -765,16 +624,26 @@ fn bounded(value: u16, minimum: u16, maximum: u16) -> bool {
     value >= minimum && value <= maximum
 }
 
-fn safe_character_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
-        })
-        && !matches!(value, "." | "..")
+pub fn fallback_theme_tokens() -> BTreeMap<String, String> {
+    [
+        ("primary", "#4b9ac4"),
+        ("primaryHover", "#3b83aa"),
+        ("accent", "#e36c96"),
+        ("text", "#27445a"),
+        ("secondaryText", "#54768b"),
+        ("mutedText", "#7d99a9"),
+        ("pageBackground", "#f8fcfe"),
+        ("panelBackground", "#eaf5fa"),
+        ("inputBackground", "#ffffff"),
+        ("bubbleBackground", "#e3f1f7"),
+        ("border", "#accfde"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect()
 }
 
-fn is_hex_color(value: &str) -> bool {
+pub(crate) fn is_hex_color(value: &str) -> bool {
     value.len() == 7
         && value.starts_with('#')
         && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
@@ -897,11 +766,15 @@ mod tests {
 
         let mut invalid = document;
         invalid["settings"]["visual_effect_mode"] = Value::from("blur");
+        invalid["settings"]["bubble_height"] = Value::from(450);
+        invalid["settings"]["character_theme_overrides"] = serde_json::json!({
+            "Sakura": {"accent_color": "#abcdef", "future_color": 2}, "other": false
+        });
         fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-        assert_eq!(
-            repository.load_for(&presentation).unwrap_err(),
-            "APPEARANCE_FIELD_INVALID:visual_effect_mode"
-        );
+        let upgraded = repository.load_for(&presentation).unwrap();
+        assert_eq!(upgraded.bubble_max_height, 400);
+        assert_eq!(upgraded.theme_tokens["accent"], "#abcdef");
+        assert_eq!(upgraded.visual_effect_mode, InputVisualEffectMode::Solid);
     }
 
     #[test]

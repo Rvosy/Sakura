@@ -13,15 +13,13 @@ def read_exact(length: int) -> bytes:
     return value
 
 
-read_exact(16)
 length = struct.unpack(">I", read_exact(4))[0]
 request = json.loads(read_exact(length).decode("utf-8"))
 response = {
     "protocolMajor": 2,
     "protocolMinor": 1,
     "kind": "response",
-    "generationId": request["generationId"],
-    "generationCredential": "00" * 16,
+    "generationId": "stale-generation",
     "id": request["id"],
     "name": request["name"],
     "payload": {},

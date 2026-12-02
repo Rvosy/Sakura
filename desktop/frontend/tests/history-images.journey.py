@@ -72,7 +72,7 @@ def run():
                 store.append(NewTimelineEntry(id, id, "sakura", TimelineKind.OBSERVATION, origin, now,
                                                {"text": text, **payload}))
             current = ["sakura"]
-            boundary = HistoryBoundary("generation", "credential", root, character_provider=lambda: current[0])
+            boundary = HistoryBoundary("generation", root, character_provider=lambda: current[0])
             reads = []
             def invoke(_source, command, args=None):
                 if command == "history_bootstrap":

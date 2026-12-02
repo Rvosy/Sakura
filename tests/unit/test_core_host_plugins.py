@@ -93,7 +93,7 @@ def test_assistant_failure_keeps_plugin_application_manageable(tmp_path: Path) -
 
     root = _assistant_root(tmp_path)
     controller = ReadinessController(
-        HostConfig(RuntimeRoots(root, root), "generation-plugin-application", "a" * 32),
+        HostConfig(RuntimeRoots(root, root), "generation-plugin-application"),
         initializer_factory=lambda _root, _tools: FailingInitializer(),
     )
     controller.enable_plugins()
@@ -189,7 +189,7 @@ def test_session_is_published_only_after_application_binding(
     application = Application()
     monkeypatch.setattr(plugin_application, "PluginApplicationHost", lambda *_, **_kwargs: application)
     controller = ReadinessController(
-        HostConfig(RuntimeRoots(tmp_path, tmp_path), "session-binding-test", "a" * 32),
+        HostConfig(RuntimeRoots(tmp_path, tmp_path), "session-binding-test"),
         initializer_factory=lambda *_: Initializer(),
     )
     controller.set_session_published_callback(lambda: published.append(controller.published_session()))
@@ -247,7 +247,7 @@ def test_plugin_start_failure_closes_unpublished_application_resources(
 
     monkeypatch.setattr(plugin_application, "PluginApplicationHost", PluginApplication)
     controller = ReadinessController(
-        HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation-failed-start", "a" * 32),
+        HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation-failed-start"),
     )
     controller.enable_plugins()
     controller.begin({})
@@ -313,7 +313,7 @@ def test_shutdown_stops_starting_plugin_application_before_joining_initializer(
         )
     monkeypatch.setattr(plugin_application, "PluginApplicationHost", lambda *_, **_kwargs: application)
     controller = ReadinessController(
-        HostConfig(RuntimeRoots(tmp_path, tmp_path), "shutdown-starting-plugin", "a" * 32),
+        HostConfig(RuntimeRoots(tmp_path, tmp_path), "shutdown-starting-plugin"),
         initializer_factory=create_initializer,
     )
     controller.enable_plugins()

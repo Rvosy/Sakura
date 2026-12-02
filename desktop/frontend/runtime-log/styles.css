@@ -75,7 +75,12 @@ input:focus-visible,
 
 .log-toolbar,
 .log-actions { justify-content: space-between; }
-.log-heading { min-width: 0; }
+.log-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#log-search {
+  width: min(260px, 48%); padding: 6px 10px; border: 1px solid var(--hairline);
+  border-radius: 8px; color: var(--text); background: var(--input-background);
+}
+#log-search:focus { border-color: var(--primary); }
 .log-kicker {
   margin: 0 0 1px;
   color: var(--primary);

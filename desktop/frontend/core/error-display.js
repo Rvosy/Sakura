@@ -14,30 +14,23 @@ export function errorText(error) {
     if (value == null || seen.has(value)) return;
     seen.add(value);
     if (typeof value === 'string') {
-      // shell_lifecycle::settings_response_payload keeps these routing fields
-      // separate from the diagnostic, which may itself contain pipes/newlines.
-      const envelope = value.match(/^([A-Z][A-Z0-9_]{0,63})\|([^|\r\n]*)\|([^|\r\n]*)\|([\s\S]*)$/);
-      if (envelope) {
-        add(envelope[4]);
-        add(envelope[2], '功能');
-        add(envelope[3], '字段');
-      } else {
-        const coded = value.match(/^[A-Z][A-Z0-9_]{0,63}:\s*([\s\S]+)$/);
-        add(coded ? coded[1] : value);
-      }
+      const coded = value.match(/^[A-Z][A-Z0-9_]{0,63}:\s*([\s\S]+)$/);
+      add(coded ? coded[1] : value);
       return;
     }
     visit(value.details?.diagnostics);
     visit(value.diagnostics);
     add(value.diagnostic);
     visit(value.message);
+    add(value.feature ?? value.details?.feature, '功能');
+    add(value.field ?? value.details?.field, '字段');
     add(value.exception_chain, '异常链');
     add(value.exception_stack, '调用栈');
     add(value.stack, '调用栈');
     add(value.recovery_diagnostic, '回滚报错');
     add(value.error_type || value.name, '类型');
     for (const [key, label] of [
-      ['cause_type', '根因类型'],
+      ['cause_type', '根因类型'], ['cause_code', '根因错误码'], ['reason_code', '错误码'],
       ['exception_site', '代码位置'], ['stage', '阶段'], ['validation_field', '校验字段'],
       ['errno', '系统错误码'], ['winerror', 'Windows 错误码'],
       ['exit_code', '退出码'], ['http_status', 'HTTP 状态码'],

@@ -15,7 +15,6 @@ IDLE_FILL_PAGE_LIMIT = 40
 IDLE_FILL_HEADROOM_BYTES = 2 * 1024 * 1024
 IDLE_FILL_BACKOFF_SECONDS = 120.0
 IDLE_FILL_INTERVAL_SECONDS = 15.0
-JOB_POLL_SECONDS = 0.05
 
 
 class IdleFill:
@@ -76,13 +75,10 @@ class IdleFill:
             job = self.speech.begin(character, *missing, {"background": True, "exportAudio": False})["jobId"]
             with self._lock:
                 self._job = job
-            while not self._stop.is_set():
-                result = self.speech.poll(job)
-                if result["status"] == "completed":
-                    completed = True
-                    return True
-                self._stop.wait(JOB_POLL_SECONDS)
-            return False
+            if self._stop.is_set():
+                return False
+            completed = self.speech.wait(job)["status"] == "completed"
+            return completed
         except Exception as error:
             code = getattr(error, "code", "TTS_SYNTHESIS_FAILED")
             if code in {"TTS_BACKGROUND_DEFERRED", "TTS_SERVICE_UNAVAILABLE", "TTS_SYNTHESIS_FAILED", "TTS_SYNTHESIS_TIMEOUT"}:

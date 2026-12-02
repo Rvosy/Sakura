@@ -36,7 +36,6 @@ def respond(request: dict[str, object], payload: dict[str, object]) -> None:
         "protocolMinor": 1,
         "kind": "response",
         "generationId": request["generationId"],
-        "generationCredential": request["generationCredential"],
         "id": request["id"],
         "name": request["name"],
         "payload": payload,
@@ -47,7 +46,6 @@ def respond(request: dict[str, object], payload: dict[str, object]) -> None:
     sys.stdout.buffer.flush()
 
 
-read_exact(16)
 hello = read_frame()
 respond(
     hello,

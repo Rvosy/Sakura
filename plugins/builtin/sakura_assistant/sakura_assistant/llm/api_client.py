@@ -325,6 +325,7 @@ class AssistantModelClient:
                         reason_code="SYSTEM_CONTEXT_ROLE_UNSUPPORTED",
                         stage="compatibility_fallback",
                     ),
+                    severity="warning",
                 )
                 data = self._call_model_with_trace(
                     payload,
@@ -455,6 +456,7 @@ class AssistantModelClient:
                         reason_code="SYSTEM_CONTEXT_ROLE_UNSUPPORTED",
                         stage="compatibility_fallback",
                     ),
+                    severity="warning",
                 )
                 data = self._call_model_with_trace(
                     payload,

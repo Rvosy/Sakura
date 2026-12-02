@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hmac
 import json
 import queue
 import threading
@@ -78,7 +77,6 @@ _PRESENTATION_KEYS = (
 class HostConfig:
     roots: RuntimeRoots
     generation_id: str
-    generation_credential: str = field(repr=False)
     generation_number: int = 1
 
     def __post_init__(self) -> None:
@@ -86,10 +84,6 @@ class HostConfig:
             raise TypeError("roots must be RuntimeRoots")
         if not self.generation_id.strip():
             raise ValueError("generation_id must not be empty")
-        if len(self.generation_credential) != 32 or any(
-            character not in "0123456789abcdef" for character in self.generation_credential
-        ):
-            raise ValueError("generation_credential must be a 128-bit lowercase hex value")
         if (
             isinstance(self.generation_number, bool)
             or not isinstance(self.generation_number, int)
@@ -1260,20 +1254,11 @@ class ControlDispatcher:
             raise primary
 
     def dispatch(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        supplied_credential = request.get("generationCredential")
-        if not isinstance(supplied_credential, str) or not hmac.compare_digest(
-            supplied_credential, self._config.generation_credential
-        ):
-            raise TransportFailure(
-                "GENERATION_CREDENTIAL_MISMATCH",
-                "request credential does not match the active generation",
-            )
         if request["generationId"] != self._config.generation_id:
             return (
                 response(
                     request,
                     generation_id=self._config.generation_id,
-                    generation_credential=self._config.generation_credential,
                     protocol_minor=self._protocol_minor,
                     error=error_payload("GENERATION_MISMATCH", "request belongs to another generation"),
                 ),
@@ -1284,7 +1269,6 @@ class ControlDispatcher:
                 response(
                     request,
                     generation_id=self._config.generation_id,
-                    generation_credential=self._config.generation_credential,
                     protocol_minor=self._protocol_minor,
                     error=error_payload("INVALID_CONTROL", "control plane accepts requests only"),
                 ),
@@ -1327,7 +1311,6 @@ class ControlDispatcher:
                     response(
                         request,
                         generation_id=self._config.generation_id,
-                        generation_credential=self._config.generation_credential,
                         protocol_minor=self._protocol_minor,
                         error=error_payload("INVALID_INITIALIZE", str(error)),
                     ),
@@ -1379,7 +1362,6 @@ class ControlDispatcher:
                     response(
                         request,
                         generation_id=self._config.generation_id,
-                        generation_credential=self._config.generation_credential,
                         protocol_minor=self._protocol_minor,
                     error=error_payload("UNKNOWN_CONTROL", "unsupported control request"),
                 ),
@@ -1389,7 +1371,6 @@ class ControlDispatcher:
             response(
                 request,
                 generation_id=self._config.generation_id,
-                generation_credential=self._config.generation_credential,
                 protocol_minor=self._protocol_minor,
                 payload=payload,
             ),
@@ -1402,7 +1383,6 @@ class ControlDispatcher:
         return response(
             request,
             generation_id=self._config.generation_id,
-            generation_credential=self._config.generation_credential,
             protocol_minor=self._protocol_minor,
             error=error_payload(code, message),
         )
@@ -1553,7 +1533,7 @@ def run_host(
         import_seed_characters(config.distribution_root, config.user_root)
         dispatcher = ControlDispatcher(config)
         asr_boundary = ASRBoundary(
-            config.generation_id, config.generation_credential,
+            config.generation_id,
             user_root=config.user_root,
             plugin_application_provider=getattr(dispatcher, "published_plugin_application", lambda: None),
             character_presentation_provider=getattr(dispatcher, "published_character_presentation", lambda: None),
@@ -1563,7 +1543,6 @@ def run_host(
             attach_asr(asr_boundary)
         tts_boundary = TTSBoundary(
             config.generation_id,
-            config.generation_credential,
             config.user_root,
             session_provider=getattr(dispatcher, "published_session", lambda: None),
             character_presentation_provider=getattr(
@@ -1578,7 +1557,6 @@ def run_host(
             if chat_boundary_factory is not None
             else RealChatBoundary(
                 config.generation_id,
-                config.generation_credential,
                 config.user_root,
                 session_provider=getattr(dispatcher, "published_session", lambda: None),
                 plugin_application_provider=getattr(
@@ -1595,7 +1573,6 @@ def run_host(
             attach_tts_boundary(tts_boundary)
         provider_settings = ProviderSettingsBoundary(
             config.generation_id,
-            config.generation_credential,
             config.user_root,
             plugin_application_provider=getattr(
                 dispatcher, "published_plugin_application", lambda: None
@@ -1606,7 +1583,6 @@ def run_host(
         )
         tool_settings = ToolSettingsBoundary(
             config.generation_id,
-            config.generation_credential,
             config.user_root,
             runtime_apply=lambda settings: chat_boundary.apply_runtime_update(
                 lambda: getattr(
@@ -1616,7 +1592,6 @@ def run_host(
         )
         plugin_settings = PluginSettingsBoundary(
             config.generation_id,
-            config.generation_credential,
             config.roots,
             application_provider=getattr(
                 dispatcher, "published_plugin_application", lambda: None
@@ -1625,14 +1600,12 @@ def run_host(
         )
         composer_tools = ComposerToolsBoundary(
             config.generation_id,
-            config.generation_credential,
             application_provider=getattr(
                 dispatcher, "published_plugin_application", lambda: None
             ),
         )
         character_settings = CharacterSettingsBoundary(
             config.generation_id,
-            config.generation_credential,
             config.user_root,
             prepare_voice_update=getattr(dispatcher, "prepare_voice_resource_update", None),
             apply_current=getattr(dispatcher, "apply_character_configuration", None),
@@ -1641,7 +1614,7 @@ def run_host(
             plugin_application_provider=getattr(dispatcher, "published_plugin_application", lambda: None),
         )
         theme_generation = ThemeGenerationBoundary(
-            config.generation_id, config.generation_credential, config.user_root,
+            config.generation_id, config.user_root,
             application_provider=getattr(dispatcher, "published_plugin_application", lambda: None),
         )
         bind_visual_selector = getattr(dispatcher, "bind_visual_selector", None)
@@ -1649,7 +1622,6 @@ def run_host(
             bind_visual_selector(character_settings.select_visual_resource)
         character_studio = CharacterStudioBoundary(
             config.generation_id,
-            config.generation_credential,
             config.user_root,
             plugin_application_provider=getattr(dispatcher, "published_plugin_application", lambda: None),
             prepare_current=getattr(dispatcher, "prepare_character_publish", None),
@@ -1657,13 +1629,11 @@ def run_host(
         )
         storage_settings = StorageSettingsBoundary(
             config.generation_id,
-            config.generation_credential,
             config.user_root,
         )
-        usage_statistics = UsageStatisticsBoundary(config.generation_id, config.generation_credential, config.user_root)
+        usage_statistics = UsageStatisticsBoundary(config.generation_id, config.user_root)
         history = HistoryBoundary(
             config.generation_id,
-            config.generation_credential,
             config.user_root,
             character_provider=lambda: (dispatcher.published_character_presentation() or {}).get("characterId"),
             application_provider=getattr(dispatcher, "published_plugin_application", lambda: None),
@@ -1679,9 +1649,6 @@ def run_host(
         class RequestBoundary:
             def handle(self, request: dict[str, Any]) -> object:
                 if request.get("name") in HOST_DESKTOP_REQUESTS:
-                    credential = request.get("generationCredential")
-                    if not isinstance(credential, str) or not hmac.compare_digest(credential, config.generation_credential):
-                        raise TransportFailure("GENERATION_CREDENTIAL_MISMATCH", "request credential does not match the active generation")
                     if request.get("kind") != "request":
                         raise TransportFailure("INVALID_CONTROL", "host interaction accepts requests only")
                     try:
@@ -1719,29 +1686,26 @@ def run_host(
                         else:
                             result = application.visual_controls.complete(payload)
                         return response(request, generation_id=config.generation_id,
-                            generation_credential=config.generation_credential, protocol_minor=PROTOCOL_MINOR,
+                            protocol_minor=PROTOCOL_MINOR,
                             payload=result if isinstance(result, Mapping) else {"accepted": True})
                     except Exception as error:
                         code = getattr(error, "code", str(error) if isinstance(error, ValueError) else "HOST_INTERACTION_FAILED")
                         if not isinstance(code, str) or len(code) > 80 or not code.replace("_", "").isalnum():
                             code = "HOST_INTERACTION_FAILED"
                         return response(request, generation_id=config.generation_id,
-                            generation_credential=config.generation_credential, protocol_minor=PROTOCOL_MINOR,
+                            protocol_minor=PROTOCOL_MINOR,
                             error=error_payload(code, "宿主操作未完成。"))
                 if request.get("name") == "visual.control.parse":
-                    credential = request.get("generationCredential")
-                    if not isinstance(credential, str) or not hmac.compare_digest(credential, config.generation_credential):
-                        raise TransportFailure("GENERATION_CREDENTIAL_MISMATCH", "request credential does not match the active generation")
                     if request.get("kind") != "request":
                         raise TransportFailure("INVALID_CONTROL", "visual control accepts requests only")
                     if request.get("generationId") != config.generation_id:
                         return response(request, generation_id=config.generation_id,
-                            generation_credential=config.generation_credential, protocol_minor=PROTOCOL_MINOR,
+                            protocol_minor=PROTOCOL_MINOR,
                             error=error_payload("GENERATION_MISMATCH", "request belongs to another generation"))
                     application = dispatcher.published_plugin_application()
                     parsed = application.visuals.resolve_control(request.get("payload")) if application is not None else None
                     return response(request, generation_id=config.generation_id,
-                        generation_credential=config.generation_credential, protocol_minor=PROTOCOL_MINOR,
+                        protocol_minor=PROTOCOL_MINOR,
                         payload={"control": parsed.control if parsed is not None else None,
                             "reasonCode": parsed.reason_code if parsed is not None else "VISUAL_BINDING_EXPIRED"})
                 if request.get("name") in ASR_REQUEST_NAMES:
@@ -1756,7 +1720,6 @@ def run_host(
                         return response(
                             request,
                             generation_id=config.generation_id,
-                            generation_credential=config.generation_credential,
                             protocol_minor=PROTOCOL_MINOR,
                             error=error_payload(
                                 "CAPABILITY_NEGOTIATION_FAILED",
@@ -1769,7 +1732,6 @@ def run_host(
                         return response(
                             request,
                             generation_id=config.generation_id,
-                            generation_credential=config.generation_credential,
                             protocol_minor=PROTOCOL_MINOR,
                             error=error_payload(
                                 "CAPABILITY_NEGOTIATION_FAILED",
@@ -1794,7 +1756,6 @@ def run_host(
                         return response(
                             request,
                             generation_id=config.generation_id,
-                            generation_credential=config.generation_credential,
                             protocol_minor=PROTOCOL_MINOR,
                             error=error_payload(
                                 "CAPABILITY_NEGOTIATION_FAILED",
@@ -1807,7 +1768,6 @@ def run_host(
                         return response(
                             request,
                             generation_id=config.generation_id,
-                            generation_credential=config.generation_credential,
                             protocol_minor=PROTOCOL_MINOR,
                             error=error_payload(
                                 "CAPABILITY_NEGOTIATION_FAILED",

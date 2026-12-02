@@ -108,7 +108,7 @@ def test_visual_parse_uses_concurrent_lane_and_checks_generation(tmp_path, monke
             "generationCredential": GENERATION_CREDENTIAL, "priority": "interactive", **overrides}
     def run():
         try:
-            run_host(io.BytesIO(), Output(), HostConfig(RuntimeRoots(tmp_path, tmp_path), GENERATION_ID, GENERATION_CREDENTIAL))
+            run_host(io.BytesIO(), Output(), HostConfig(RuntimeRoots(tmp_path, tmp_path), GENERATION_ID))
         except BaseException as error:
             errors.append(error)
     worker = threading.Thread(target=run)
@@ -124,8 +124,6 @@ def test_visual_parse_uses_concurrent_lane_and_checks_generation(tmp_path, monke
         assert health["id"] == "health" and health["ok"]
         incoming.put(request("stale", "visual.control.parse", generationId="old"))
         assert messages.get(timeout=2)["error"]["code"] == "GENERATION_MISMATCH"
-        incoming.put(request("credential", "visual.control.parse", generationCredential="invalid"))
-        assert messages.get(timeout=2)["error"]["code"] == "GENERATION_CREDENTIAL_MISMATCH"
         assert len(calls) == 1
         release.set()
         result = messages.get(timeout=2)

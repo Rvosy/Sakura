@@ -105,7 +105,6 @@ def _boundary(
     store.initialize()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=store,
@@ -226,7 +225,6 @@ def test_update_event_creates_only_one_proactive_assistant_entry(tmp_path: Path,
     store.initialize()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=store,
@@ -268,7 +266,6 @@ def test_empty_update_reply_fails_without_marking_a_visible_announcement(tmp_pat
     store.initialize()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=store,
@@ -375,7 +372,7 @@ def test_retired_assistant_cannot_commit_or_complete_its_old_result(
     store = TimelineStore(tmp_path / "timeline.sqlite3")
     store.initialize()
     boundary = RealChatBoundary(
-        GENERATION_ID, GENERATION_CREDENTIAL, tmp_path,
+        GENERATION_ID, tmp_path,
         session_provider=lambda: session, timeline_store=store,
     )
     try:
@@ -419,7 +416,6 @@ def test_cancel_waiting_on_assistant_commit_is_rejected_after_completion_claim(
     store.initialize()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=store,
@@ -758,7 +754,6 @@ def test_activated_timeline_failure_does_not_fork_writes_back_to_legacy_jsonl(
     events: list[dict[str, object]] = []
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         event_publisher=events.append,
@@ -804,7 +799,6 @@ def test_timeline_initialization_failure_never_falls_back_to_legacy_history(
     worker = Worker()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,

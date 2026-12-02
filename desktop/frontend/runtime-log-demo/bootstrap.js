@@ -18,7 +18,11 @@ window.__TAURI__ = {
   event: { listen:async () => () => {} },
 };
 
-if (mode === 'current') document.querySelector('link[rel="stylesheet"]').href = './baseline.css';
+document.querySelector('#open-directory').hidden = true; // Browser fixtures have no log directory.
+if (mode === 'current') {
+  document.querySelector('link[rel="stylesheet"]').href = './baseline.css';
+  document.querySelector('#log-search').hidden = true;
+}
 
 // Preview the exact copy payload without requiring clipboard access in the iframe.
 document.querySelector('#copy').addEventListener('click', event => {

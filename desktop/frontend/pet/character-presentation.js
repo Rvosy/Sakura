@@ -27,7 +27,7 @@ export async function loadCurrentCharacterPresentation({
       // Core 先发布角色身份，再由插件完成表现资源绑定。
       if (presentation.visual || presentation.visualReasonCode !== "VISUAL_NOT_BOUND") return presentation;
     } catch (error) {
-      const code = String(error?.message || error).split(":", 1)[0];
+      const code = String(error?.code || error?.message || error).split(":", 1)[0];
       if (code === "CHARACTER_REQUIRED") return null;
       if (!["CHARACTER_PRESENTATION_NOT_READY", "CHARACTER_PRESENTATION_UNAVAILABLE",
         "CHARACTER_PRESENTATION_GENERATION_STALE", "CHARACTER_RESOURCE_GENERATION_STALE"].includes(code)) throw error;

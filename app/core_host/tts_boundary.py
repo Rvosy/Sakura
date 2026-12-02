@@ -1,14 +1,12 @@
-"""Generation-scoped Runtime v2 TTS authorization and persistence boundary."""
+"""Generation-scoped Runtime v2 TTS synthesis and recording boundary."""
 
 from __future__ import annotations
 
-import hmac
 import threading
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic
 from typing import Any, Callable, Mapping
 
 from app.core_host.protocol import error_payload, event, response
@@ -20,7 +18,7 @@ from app.storage.paths import StoragePaths
 from app.storage.timeline import TimelineDataError, TimelineKind, TimelineStore
 from app.voice.cache_settings import VoiceCacheSettings, load_voice_cache_settings
 
-from app.voice.recording_store import VoiceRecordingError, VoiceRecordingStore
+from app.voice.recording_store import VoiceRecording, VoiceRecordingError, VoiceRecordingStore
 
 
 TTS_CAPABILITY = "assistant.tts-v1"
@@ -35,11 +33,7 @@ TTS_REQUEST_NAMES = frozenset(
         "tts.playback.observe",
     }
 )
-AUTHORIZATION_TTL_SECONDS = 300
-PLAYBACK_TTL_SECONDS = 300
-MAX_AUTHORIZATIONS = 32
 MAX_ACTIVE_SYNTHESIS = 2
-PLUGIN_JOB_POLL_INTERVAL_SECONDS = 0.05
 
 
 class TTSBoundaryError(RuntimeError):
@@ -66,7 +60,7 @@ class TTSBoundaryError(RuntimeError):
 
 
 @dataclass
-class _Authorization:
+class _Segment:
     operation_id: str
     segment_index: int
     text: str
@@ -74,15 +68,15 @@ class _Authorization:
     portrait: str
     character_id: str
     history_entry_id: str
-    expires_at: float
     segment_count: int | None = None
     background: bool = False
-    state: str = "authorized"
+    state: str = "pending"
     request_id: str = ""
+    recording: VoiceRecording | None = None
 
 
 class _PluginSynthesisHandle:
-    """Core-side waiter for one short-call Hub job."""
+    """Wait for a Hub synthesis job."""
 
     def __init__(self, application: object, request_id: str, provider_id: str) -> None:
         self._application = application
@@ -90,39 +84,36 @@ class _PluginSynthesisHandle:
         self.provider_id = provider_id
 
     def result(self) -> Mapping[str, Any]:
-        while True:
-            try:
-                result = getattr(self._application, "call_service")(
-                    "sakura.tts",
-                    "poll",
-                    self.request_id,
-                )
-            except Exception as error:
-                raise TTSBoundaryError(
-                    "TTS_SERVICE_UNAVAILABLE",
-                    "TTS Hub job is unavailable",
-                    retryable=True,
-                ) from error
-            if not isinstance(result, Mapping):
-                raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Hub job result is invalid")
-            state = result.get("state")
-            if result.get("requestId") != self.request_id:
-                raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Hub job identity changed")
-            if state == "failed":
-                self._raise_failed(result.get("errorCode"), result.get("diagnostics"))
-            if result.get("providerId") != self.provider_id:
-                raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Provider identity changed")
-            if state == "running":
-                sleep(PLUGIN_JOB_POLL_INTERVAL_SECONDS)
-                continue
-            if state == "cancelled":
-                raise TTSBoundaryError(
-                    "TTS_SYNTHESIS_CANCELLED",
-                    "TTS synthesis was cancelled",
-                )
-            if state == "succeeded" and isinstance(result.get("artifact"), Mapping):
-                return result
+        try:
+            result = getattr(self._application, "call_service")(
+                "sakura.tts",
+                "wait",
+                self.request_id,
+            )
+        except Exception as error:
+            raise TTSBoundaryError(
+                "TTS_SERVICE_UNAVAILABLE",
+                "TTS Hub job is unavailable",
+                retryable=True,
+            ) from error
+        if not isinstance(result, Mapping):
             raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Hub job result is invalid")
+        state = result.get("state")
+        if result.get("requestId") != self.request_id:
+            raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Hub job identity changed")
+        if state == "failed":
+            self._raise_failed(result.get("errorCode"), result.get("diagnostics"))
+        if result.get("providerId") != self.provider_id:
+            raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Provider identity changed")
+        if state == "cancelled":
+            raise TTSBoundaryError(
+                "TTS_SYNTHESIS_CANCELLED",
+                "TTS synthesis was cancelled",
+            )
+        if state == "succeeded" and isinstance(result.get("artifact"), Mapping):
+            return result
+        raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Hub job result is invalid")
+
 
     def cancel(self) -> bool:
         try:
@@ -175,7 +166,6 @@ class TTSBoundary:
     def __init__(
         self,
         generation_id: str,
-        generation_credential: str,
         user_root: Path,
         *,
         session_provider: Callable[[], object | None],
@@ -185,7 +175,6 @@ class TTSBoundary:
         recording_store: VoiceRecordingStore | None = None,
     ) -> None:
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._user_root = Path(user_root)
         self._tts_storage = TtsStorage(self._user_root)
         self._session_provider = session_provider
@@ -195,7 +184,7 @@ class TTSBoundary:
         self._recordings = recording_store or VoiceRecordingStore(self._user_root)
         self._timeline = TimelineStore(StoragePaths(self._user_root).timeline_database())
         self._lock = threading.RLock()
-        self._authorizations: dict[tuple[str, int], _Authorization] = {}
+        self._segments: dict[tuple[str, int], _Segment] = {}
         self._cancelled_history: set[str] = set()
         self._handles: dict[str, object] = {}
         self._closed = False
@@ -308,9 +297,8 @@ class TTSBoundary:
         with self._lock:
             if self._closed:
                 return False
-            self._expire_locked()
             key = (operation_id, segment_index)
-            self._authorizations[key] = _Authorization(
+            self._segments[key] = _Segment(
                 operation_id=operation_id,
                 segment_index=segment_index,
                 text=text,
@@ -320,20 +308,7 @@ class TTSBoundary:
                 history_entry_id=history_entry_id,
                 segment_count=segment_count,
                 background=background,
-                expires_at=monotonic() + AUTHORIZATION_TTL_SECONDS,
             )
-            while len(self._authorizations) > MAX_AUTHORIZATIONS:
-                removable = next(
-                    (
-                        item_key
-                        for item_key, item in self._authorizations.items()
-                        if item.state != "synthesizing"
-                    ),
-                    None,
-                )
-                if removable is None:
-                    break
-                self._authorizations.pop(removable, None)
         return True
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -360,7 +335,6 @@ class TTSBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=int(request.get("protocolMinor", 2)),
                 payload=payload,
             )
@@ -368,7 +342,6 @@ class TTSBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=int(request.get("protocolMinor", 2)),
                 error=error.public_error(),
             )
@@ -377,7 +350,6 @@ class TTSBoundary:
         settings = self._refresh_cache_settings()
         with self._lock:
             self._ensure_open_locked()
-            self._expire_locked()
             identity = self._voice_character_identity()
             if identity is None:
                 raise TTSBoundaryError("SPEECH_CHARACTER_NOT_CURRENT", "当前角色不可用")
@@ -414,17 +386,17 @@ class TTSBoundary:
     def _user_voice_busy_locked(self, operation_id: str) -> bool:
         return any(
             item.operation_id != operation_id
-            and item.state in {"authorized", "synthesizing", "committing", "cancelling"}
-            for item in self._authorizations.values()
+            and item.state in {"pending", "synthesizing", "committing", "cancelling"}
+            for item in self._segments.values()
         )
 
     def _preempt_background(self) -> None:
         with self._lock:
             request_ids: list[str] = []
-            for item in self._authorizations.values():
+            for item in self._segments.values():
                 if not item.background:
                     continue
-                if item.state not in {"authorized", "synthesizing", "committing"}:
+                if item.state not in {"pending", "synthesizing", "committing"}:
                     continue
                 if item.request_id:
                     item.state = "cancelling"
@@ -441,25 +413,26 @@ class TTSBoundary:
                 return
             self._closed = True
             self._handles.clear()
-            self._authorizations.clear()
+            self._segments.clear()
             self._cancelled_history.clear()
         self._recordings.cleanup_generation(self._generation_id)
 
     def reset_character(self) -> None:
         self.cancel_all()
         with self._lock:
-            for authorization in self._authorizations.values():
-                authorization.state = "cancelling"
-            self._authorizations.clear()
+            for segment in self._segments.values():
+                segment.state = "cancelling"
+            self._segments.clear()
+            self._cancelled_history.clear()
 
     def cancel_all(self) -> None:
         """Signal every in-flight synthesis before Router/generation teardown waits."""
 
         with self._lock:
             handles = tuple(self._handles.values())
-            for authorization in self._authorizations.values():
-                if authorization.state in {"synthesizing", "cancelling"}:
-                    authorization.state = "cancelling"
+            for segment in self._segments.values():
+                if segment.state in {"synthesizing", "cancelling"}:
+                    segment.state = "cancelling"
         for handle in handles:
             cancel = getattr(handle, "cancel", None)
             if callable(cancel):
@@ -469,133 +442,104 @@ class TTSBoundary:
                     pass
 
     def _handle_history_prepare(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        payload = request.get("payload")
-        if not isinstance(payload, Mapping) or set(payload) != {"operationId", "historyEntryId", "segmentIndex"}:
-            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "朗读请求无效")
-        operation_id = payload.get("operationId")
-        entry_id = payload.get("historyEntryId")
-        index = payload.get("segmentIndex")
-        if (not isinstance(operation_id, str) or not operation_id.startswith("history-")
-                or not 8 < len(operation_id) <= 128
-                or not isinstance(entry_id, str) or not entry_id.strip() or len(entry_id) > 128
-                or type(index) is not int or index < 0):
-            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "朗读段落标识无效")
-        self.authorize_history_segment(operation_id, entry_id, index)
-        return self._handle_start(
-            {**request, "payload": {"operationId": operation_id, "segmentIndex": index}},
-            reuse_recording=True,
-        )
+        return self._handle_start(request, reuse_recording=True)
 
-    def authorize_history_segment(self, operation_id: str, entry_id: str, index: int,
-                                  *, character_id: str | None = None, background: bool = False) -> str:
-        """Reserve saved text for desktop playback or a plugin audio export."""
-        if (not isinstance(entry_id, str) or not entry_id.strip() or len(entry_id) > 128
-                or type(index) is not int or index < 0):
-            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "朗读段落标识无效")
-        if not background:
-            self._preempt_background()
+    def speech_character(self, character_id: str | None, *, background: bool) -> str:
         with self._lock:
             self._ensure_open_locked()
-            self._expire_locked()
-            if background and (not self._refresh_cache_settings().idle_fill or self._user_voice_busy_locked(operation_id)):
-                raise TTSBoundaryError("TTS_BACKGROUND_DEFERRED", "后台语音暂不可用", retryable=True)
-            if operation_id in self._cancelled_history:
-                raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "朗读已取消")
             identity = self._voice_character_identity()
-            if identity is None:
-                raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "当前角色不可用")
-            if character_id is not None and character_id != identity[0]:
-                raise TTSBoundaryError("SPEECH_CHARACTER_NOT_CURRENT", "角色已切换")
-            try:
-                entry = self._timeline.get_entry(identity[0], entry_id)
-            except TimelineDataError as error:
-                raise TTSBoundaryError("TIMELINE_READ_FAILED", "聊天记录读取失败") from error
-            segments = entry.payload.get("segments", []) if entry is not None else []
-            if (entry is None or entry.kind is not TimelineKind.ASSISTANT
-                    or index >= len(segments)):
-                raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "聊天记录中没有该语音段落")
-            segment = segments[index]
-            if not segment.get("text", "").strip() or segment.get("suppressTts") is True:
-                raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "该段落不支持朗读")
-            if any(key[0] == operation_id for key in self._authorizations):
-                raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "朗读请求标识已使用")
-            self.authorize_segment(
-                operation_id=operation_id, segment_index=index,
-                text=segment["text"], tone=segment.get("tone", ""), portrait=segment.get("portrait", ""),
-                character_id=identity[0], history_entry_id=entry_id,
-                segment_count=len(segments), background=background,
-            )
-            return identity[0]
+            if background and (not self._refresh_cache_settings().idle_fill or self._user_voice_busy_locked("")):
+                raise TTSBoundaryError("TTS_BACKGROUND_DEFERRED", "后台语音暂不可用", retryable=True)
+        if identity is None or (character_id and identity[0] != character_id):
+            raise TTSBoundaryError("SPEECH_CHARACTER_NOT_CURRENT", "角色已切换")
+        return identity[0]
 
-    def prepare_speech(self, operation_id: str, segment_index: int):
-        """Prepare a recording without acquiring or publishing desktop playback."""
+    def _read_segment_text(self, segment: _Segment) -> None:
         try:
-            self._refresh_cache_settings()
-            return self._handle_start(
-                {"payload": {"operationId": operation_id, "segmentIndex": segment_index}},
-                reuse_recording=True, recording_only=True,
-            )
-        finally:
-            self.discard_speech(operation_id, segment_index)
+            entry = self._timeline.get_entry(segment.character_id, segment.history_entry_id)
+        except TimelineDataError as error:
+            raise TTSBoundaryError("TIMELINE_READ_FAILED", "聊天记录读取失败") from error
+        segments = entry.payload.get("segments", []) if entry is not None else []
+        if entry is None or entry.kind is not TimelineKind.ASSISTANT or segment.segment_index >= len(segments):
+            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "聊天记录中没有该语音段落")
+        saved = segments[segment.segment_index]
+        if not saved.get("text", "").strip() or saved.get("suppressTts") is True:
+            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "该段落不支持朗读")
+        segment.text = saved["text"]
+        segment.tone = saved.get("tone", "")
+        segment.portrait = saved.get("portrait", "")
+        segment.segment_count = len(segments)
+
+    def history_segment(
+        self, operation_id: str, character_id: str | None, entry_id: str,
+        index: int, background: bool = False,
+    ) -> _Segment:
+        self._refresh_cache_settings()
+        if type(index) is not int or index < 0 or not isinstance(entry_id, str) or not entry_id.strip():
+            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "朗读段落标识无效")
+        character = self.speech_character(character_id, background=background)
+        segment = _Segment(operation_id, index, "", "", "", character, entry_id, background=background)
+        segment.recording = self._recordings.for_segment(character, entry_id, index)
+        if segment.recording is None:
+            self._read_segment_text(segment)
+        return segment
+
+    def prepare_speech(self, segment: _Segment) -> VoiceRecording:
+        return self._handle_start({"payload": {
+            "operationId": segment.operation_id, "segmentIndex": segment.segment_index,
+        }}, prepared=segment, recording_only=True)
 
     def cancel_speech(self, operation_id: str) -> bool:
         return self._handle_cancel({"payload": {"operationId": operation_id}})["accepted"]
 
-    def discard_speech(self, operation_id: str, segment_index: int) -> None:
-        with self._lock:
-            self._authorizations.pop((operation_id, segment_index), None)
-
     def _handle_start(self, request: Mapping[str, Any], *, reuse_recording: bool = False,
-                      recording_only: bool = False):
+                      recording_only: bool = False, prepared: _Segment | None = None):
         payload = request.get("payload")
-        if not isinstance(payload, Mapping) or set(payload) != {"operationId", "segmentIndex"}:
-            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "invalid segment identity")
-        operation_id = payload.get("operationId")
-        segment_index = payload.get("segmentIndex")
-        if (
-            not isinstance(operation_id, str)
-            or not operation_id.strip()
-            or isinstance(segment_index, bool)
-            or not isinstance(segment_index, int)
-            or segment_index < 0
-        ):
-            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "invalid segment identity")
-        with self._lock:
-            pending = self._authorizations.get((operation_id, segment_index))
-            background = pending is not None and pending.background
-        if not background:
+        if not isinstance(payload, Mapping):
+            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "朗读请求无效")
+        operation_id = payload.get("operationId") or request.get("id") or uuid.uuid4().hex
+        segment_index = payload.get("segmentIndex", 0)
+        if not isinstance(operation_id, str) or type(segment_index) is not int or segment_index < 0:
+            raise TTSBoundaryError("TTS_SEGMENT_NOT_AUTHORIZED", "朗读段落标识无效")
+        key = (operation_id, segment_index)
+        if prepared is None or not prepared.background:
             self._preempt_background()
         with self._lock:
             self._ensure_open_locked()
-            self._expire_locked()
-            authorization = self._authorizations.get((operation_id, segment_index))
-            if authorization is None or authorization.state != "authorized":
-                raise TTSBoundaryError(
-                    "TTS_SEGMENT_NOT_AUTHORIZED", "segment is not authorized for synthesis"
-                )
-            if authorization.background and self._user_voice_busy_locked(operation_id):
-                authorization.state = "cancelled"
-                raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "空闲补齐已让出")
-            try:
-                recording = self._recordings.for_segment(
-                    authorization.character_id, authorization.history_entry_id, segment_index,
-                ) if reuse_recording else None
-            except (OSError, ValueError, VoiceRecordingError) as error:
-                raise TTSBoundaryError("AUDIO_RECORDING_INVALID", "保留语音读取失败") from error
-            if recording is None and sum(item.state == "synthesizing" for item in self._authorizations.values()) >= MAX_ACTIVE_SYNTHESIS:
+            if operation_id in self._cancelled_history:
+                raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "朗读已取消")
+            segment = prepared or self._segments.get(key)
+            if segment is None or reuse_recording or "text" in payload:
+                text = payload.get("text")
+                entry_id = payload.get("historyEntryId")
+                character_id = payload.get("characterId")
+                if not reuse_recording and isinstance(text, str) and text.strip():
+                    character = character_id or self.speech_character(None, background=False)
+                    segment = _Segment(operation_id, segment_index, text, payload.get("tone", ""),
+                        payload.get("portrait", ""), character, entry_id or operation_id,
+                        payload.get("segmentCount"))
+                else:
+                    segment = self.history_segment(operation_id, character_id, entry_id, segment_index)
+            if segment.background:
+                self.speech_character(segment.character_id, background=True)
+            if key in self._segments and self._segments[key].state != "pending":
+                raise TTSBoundaryError("TTS_SERVICE_UNAVAILABLE", "该段落正在合成")
+            recording = segment.recording
+            if recording is None and sum(item.state == "synthesizing" for item in self._segments.values()) >= MAX_ACTIVE_SYNTHESIS:
                 raise TTSBoundaryError(
                     "TTS_SERVICE_UNAVAILABLE", "TTS synthesis capacity is full", retryable=True
                 )
             request_id = f"tts-{uuid.uuid4().hex}"
-            authorization.state = "synthesizing"
-            authorization.request_id = request_id
+            self._segments[key] = segment
+            segment.state = "synthesizing"
+            segment.request_id = request_id
 
         started_at = monotonic()
         reused = recording is not None
         try:
             if recording is not None:
                 try:
-                    descriptor = {} if recording_only else self._recording_descriptor(recording.recording_id)
+                    descriptor = {} if recording_only else self._recording_descriptor(recording)
                 except TTSBoundaryError as error:
                     # A concurrent commit may prune this recording after lookup.
                     # Only an actually missing/invalid record can fall back to synthesis.
@@ -607,11 +551,13 @@ class TTSBoundary:
                     provider_id = recording.provider
             if recording is None:
                 with self._lock:
-                    if sum(item.state == "synthesizing" for item in self._authorizations.values()) > MAX_ACTIVE_SYNTHESIS:
+                    if sum(item.state == "synthesizing" for item in self._segments.values()) > MAX_ACTIVE_SYNTHESIS:
                         raise TTSBoundaryError("TTS_SERVICE_UNAVAILABLE", "TTS synthesis capacity is full", retryable=True)
+                if not segment.text:
+                    self._read_segment_text(segment)
                 self._require_storage_root()
                 descriptor, recording, provider_id = self._synthesize_with_plugin(
-                    authorization,
+                    segment,
                     request_id,
                     recording_only=recording_only,
                 )
@@ -621,7 +567,7 @@ class TTSBoundary:
                     "provider": provider_id,
                     "operation_id": operation_id,
                     "segment_index": segment_index,
-                    "segment_count": authorization.segment_count,
+                    "segment_count": segment.segment_count,
                     "request_id": request_id,
                     "recording_id": recording.recording_id,
                     "bytes": recording.byte_length,
@@ -629,16 +575,16 @@ class TTSBoundary:
                 event="tts.recording.reused" if reused else "tts.recording.committed",
             )
             with self._lock:
-                if authorization.state == "cancelling" or self._authorizations.get((operation_id, segment_index)) is not authorization:
+                if segment.state == "cancelling" or self._segments.get((operation_id, segment_index)) is not segment:
                     raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "角色语音任务已失效")
-                authorization.state = "ready"
+                segment.state = "ready"
             log_event(
                 "TTS", "TTS synthesis ready",
                 {
                     "provider": provider_id,
                     "operation_id": operation_id,
                     "segment_index": segment_index,
-                    "segment_count": authorization.segment_count,
+                    "segment_count": segment.segment_count,
                     "request_id": request_id,
                     "recording_id": recording.recording_id,
                     "bytes": recording.byte_length,
@@ -647,23 +593,22 @@ class TTSBoundary:
                 event="tts.synthesis.ready",
             )
             with self._lock:
-                if authorization.state == "cancelling":
+                if segment.state == "cancelling":
                     raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "角色语音任务已失效")
                 if not recording_only:
                     descriptor["segmentIndex"] = segment_index
-                    if authorization.segment_count is not None:
-                        descriptor["segmentCount"] = authorization.segment_count
+                    if segment.segment_count is not None:
+                        descriptor["segmentCount"] = segment.segment_count
                     self._publish(request, "tts.synthesis.ready", {**descriptor, "operationId": operation_id, "segmentIndex": segment_index})
             return recording if recording_only else descriptor
         except TTSBoundaryError as error:
-            self._mark_failed(authorization)
             if error.code in {"TTS_DISABLED", "TTS_BACKGROUND_DEFERRED"}:
                 self._log_synthesis_terminal(
-                    authorization, error.code, started_at, "skipped",
+                    segment, error.code, started_at, "skipped",
                 )
             elif error.code == "TTS_SYNTHESIS_CANCELLED":
                 self._log_synthesis_terminal(
-                    authorization,
+                    segment,
                     error.code,
                     started_at,
                     "cancelled",
@@ -672,29 +617,28 @@ class TTSBoundary:
                     self._publish(
                         request,
                         "tts.synthesis.cancelled",
-                        self._segment_payload(authorization),
+                        self._segment_payload(segment),
                     )
             else:
                 self._log_synthesis_terminal(
-                    authorization,
+                    segment,
                     error.code,
                     started_at,
                     "failed",
                     provider_error_code=error.provider_error_code,
                 )
                 if not recording_only:
-                    self._publish_failure(request, authorization, error)
+                    self._publish_failure(request, segment, error)
             raise
         finally:
             with self._lock:
                 self._handles.pop(request_id, None)
+                if self._segments.get(key) is segment:
+                    del self._segments[key]
 
     def _handle_cancel(self, request: Mapping[str, Any]) -> dict[str, Any]:
         payload = request.get("payload")
-        if not isinstance(payload, Mapping) or set(payload) not in (
-            {"requestId"},
-            {"operationId"},
-        ):
+        if not isinstance(payload, Mapping):
             raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "invalid cancellation identity")
         if "operationId" in payload:
             operation_id = payload.get("operationId")
@@ -704,26 +648,25 @@ class TTSBoundary:
                     "invalid cancellation identity",
                 )
             with self._lock:
-                self._expire_locked()
-                if operation_id.startswith("history-"):
-                    # Cancel may reach the concurrent router before history.prepare.
-                    self._cancelled_history.add(operation_id)
-                authorizations = [
+                # Cancellation can arrive before preparation on the concurrent router.
+                self._cancelled_history.add(operation_id)
+                segments = [
                     item
-                    for item in self._authorizations.values()
+                    for item in self._segments.values()
                     if item.operation_id == operation_id
-                    and item.state in {"authorized", "synthesizing", "cancelling"}
+                    and item.state in {"pending", "synthesizing", "cancelling"}
                 ]
                 request_ids = [
                     item.request_id
-                    for item in authorizations
+                    for item in segments
                     if item.request_id
                 ]
-                for authorization in authorizations:
-                    authorization.state = (
-                        "cancelling" if authorization.request_id else "cancelled"
-                    )
-            accepted = bool(authorizations) or operation_id.startswith("history-")
+                for segment in segments:
+                    if segment.request_id:
+                        segment.state = "cancelling"
+                    else:
+                        self._segments.pop((operation_id, segment.segment_index), None)
+                accepted = bool(segments) or not any(item.operation_id == operation_id for item in self._segments.values())
             for request_id in request_ids:
                 accepted = self._cancel_request_id(request_id) or accepted
             return {"accepted": accepted, "operationId": operation_id}
@@ -734,40 +677,37 @@ class TTSBoundary:
 
     def _cancel_request_id(self, request_id: str) -> bool:
         with self._lock:
-            authorization = next(
+            segment = next(
                 (
                     item
-                    for item in self._authorizations.values()
+                    for item in self._segments.values()
                     if item.request_id == request_id and item.state in {"synthesizing", "cancelling"}
                 ),
                 None,
             )
-            if authorization is None:
+            if segment is None:
                 return False
-            authorization.state = "cancelling"
+            segment.state = "cancelling"
             handle = self._handles.get(request_id)
-        accepted = True
-        accepted = bool(handle is not None and getattr(handle, "cancel")()) or accepted
-        if handle is None:
+        if handle is not None:
+            handle.cancel()
+        else:
             application = self._plugin_application()
             if application is not None:
                 try:
-                    result = getattr(application, "call_service")(
+                    getattr(application, "call_service")(
                         "sakura.tts",
                         "cancel",
                         request_id,
                         timeout=CLOSE_TIMEOUT_SECONDS,
                     )
-                    accepted = bool(
-                        isinstance(result, Mapping) and result.get("accepted")
-                    ) or accepted
                 except Exception:
                     pass
-        return accepted
+        return True
 
     def _synthesize_with_plugin(
         self,
-        authorization: _Authorization,
+        segment: _Segment,
         request_id: str,
         *,
         recording_only: bool = False,
@@ -780,7 +720,7 @@ class TTSBoundary:
                 retryable=True,
             )
         with self._lock:
-            if authorization.state == "cancelling":
+            if segment.state == "cancelling":
                 raise TTSBoundaryError(
                     "TTS_SYNTHESIS_CANCELLED",
                     "TTS synthesis was cancelled",
@@ -791,12 +731,12 @@ class TTSBoundary:
                 "begin",
                 {
                     "requestId": request_id,
-                    "characterId": authorization.character_id,
-                    "text": authorization.text,
+                    "characterId": segment.character_id,
+                    "text": segment.text,
                     "options": {
-                        "tone": authorization.tone,
-                        "portrait": authorization.portrait,
-                        **({"background": True} if authorization.background else {}),
+                        "tone": segment.tone,
+                        "portrait": segment.portrait,
+                        **({"background": True} if segment.background else {}),
                     },
                 },
             )
@@ -827,15 +767,15 @@ class TTSBoundary:
         ):
             raise TTSBoundaryError("TTS_SYNTHESIS_FAILED", "TTS Provider identity is invalid")
         log_event("TTS", "TTS synthesis started", {
-            "operation_id": authorization.operation_id, "segment_index": authorization.segment_index,
-            "request_id": request_id, "segment_count": authorization.segment_count,
+            "operation_id": segment.operation_id, "segment_index": segment.segment_index,
+            "request_id": request_id, "segment_count": segment.segment_count,
         }, event="tts.synthesis.started")
         handle = _PluginSynthesisHandle(application, request_id, provider_id)
         with self._lock:
             if self._closed:
                 closed = True
                 cancelled = False
-            elif authorization.state == "cancelling":
+            elif segment.state == "cancelling":
                 closed = False
                 cancelled = True
                 self._handles[request_id] = handle
@@ -856,11 +796,11 @@ class TTSBoundary:
             if self._closed:
                 closed = True
                 cancelled = False
-            elif authorization.state == "cancelling":
+            elif segment.state == "cancelling":
                 closed = False
                 cancelled = True
-            elif authorization.state == "synthesizing":
-                authorization.state = "committing"
+            elif segment.state == "synthesizing":
+                segment.state = "committing"
                 closed = False
                 cancelled = False
             else:
@@ -884,7 +824,7 @@ class TTSBoundary:
             )
         descriptor, recording = self._consume_plugin_audio_artifact(
             artifact,
-            authorization,
+            segment,
             provider=provider_id,
             recording_only=recording_only,
         )
@@ -893,12 +833,12 @@ class TTSBoundary:
     def _consume_plugin_audio_artifact(
         self,
         descriptor: Mapping[str, Any],
-        authorization: _Authorization,
+        segment: _Segment,
         *,
         provider: str,
         recording_only: bool = False,
     ) -> tuple[dict[str, Any], object]:
-        """Commit an authorized plugin result without delegating recording/playback ownership."""
+        """Commit a plugin result without delegating recording/playback ownership."""
 
         artifact_id = descriptor.get("artifactId")
         media_type = descriptor.get("mediaType")
@@ -927,14 +867,14 @@ class TTSBoundary:
                 )
             recording = self._recordings.commit(
                 Path(getattr(artifact, "path")),
-                character_id=authorization.character_id,
-                history_entry_id=authorization.history_entry_id,
-                segment_index=authorization.segment_index,
-                tone=authorization.tone,
-                portrait=authorization.portrait,
+                character_id=segment.character_id,
+                history_entry_id=segment.history_entry_id,
+                segment_index=segment.segment_index,
+                tone=segment.tone,
+                portrait=segment.portrait,
                 provider=provider,
             )
-            return ({} if recording_only else self._recording_descriptor(recording.recording_id)), recording
+            return ({} if recording_only else self._recording_descriptor(recording)), recording
         except TTSBoundaryError:
             raise
         except (OSError, ValueError, VoiceRecordingError) as error:
@@ -950,19 +890,16 @@ class TTSBoundary:
         finally:
             self._release_plugin_artifact(application, artifact_id)
 
-    def _recording_descriptor(self, recording_id: str) -> dict[str, Any]:
-        expires = datetime.now(timezone.utc) + timedelta(seconds=PLAYBACK_TTL_SECONDS)
+    def _recording_descriptor(self, recording: VoiceRecording) -> dict[str, Any]:
         try:
             playback = self._recordings.create_playback_copy(
-                recording_id, generation_id=self._generation_id,
-                expires_at=expires.isoformat(timespec="seconds"),
+                recording, generation_id=self._generation_id,
             )
         except (OSError, ValueError, VoiceRecordingError) as error:
             raise TTSBoundaryError("AUDIO_RECORDING_INVALID", "保留语音无法播放") from error
         return {
-            "opaqueId": playback.opaque_id, "recordingId": recording_id,
+            "opaqueId": playback.opaque_id, "recordingId": playback.recording_id,
             "mediaType": playback.media_type, "byteLength": playback.byte_length,
-            "expiresAt": playback.expires_at,
         }
 
     @staticmethod
@@ -980,14 +917,10 @@ class TTSBoundary:
 
     def _handle_settings_save(self, request: Mapping[str, Any]) -> dict[str, Any]:
         payload = request.get("payload")
-        if not isinstance(payload, Mapping) or set(payload) != {"settings"}:
+        if not isinstance(payload, Mapping):
             raise TTSBoundaryError("INVALID_TTS_SETTINGS", "settings save payload is invalid")
         draft = payload.get("settings")
-        if not isinstance(draft, Mapping) or set(draft) != {
-            "characterId",
-            "enabled",
-            "providerId",
-        }:
+        if not isinstance(draft, Mapping) or not {"characterId", "enabled", "providerId"}.issubset(draft):
             raise TTSBoundaryError("INVALID_TTS_SETTINGS", "settings draft is invalid")
         character_id = draft.get("characterId")
         enabled = draft.get("enabled")
@@ -1176,11 +1109,7 @@ class TTSBoundary:
 
     def _handle_playback_observe(self, request: Mapping[str, Any]) -> dict[str, Any]:
         payload = request.get("payload")
-        if (
-            not isinstance(payload, Mapping)
-            or not {"playbackId", "recordingId", "state"}.issubset(payload)
-            or not set(payload).issubset({"playbackId", "recordingId", "state", "errorCode"})
-        ):
+        if not isinstance(payload, Mapping):
             raise TTSBoundaryError("AUDIO_PLAYBACK_FAILED", "invalid playback observation")
         playback_id = payload.get("playbackId")
         recording_id = payload.get("recordingId")
@@ -1250,9 +1179,6 @@ class TTSBoundary:
     def _validate_generation(self, request: Mapping[str, Any]) -> None:
         if request.get("generationId") != self._generation_id:
             raise TTSBoundaryError("STALE_GENERATION", "TTS request belongs to another generation")
-        supplied = request.get("generationCredential")
-        if not isinstance(supplied, str) or not hmac.compare_digest(supplied, self._generation_credential):
-            raise TTSBoundaryError("STALE_GENERATION", "TTS generation credential is invalid")
         with self._lock:
             self._ensure_open_locked()
 
@@ -1260,23 +1186,9 @@ class TTSBoundary:
         if self._closed:
             raise TTSBoundaryError("STALE_GENERATION", "TTS generation is closed")
 
-    def _expire_locked(self) -> None:
-        now = monotonic()
-        for key, item in tuple(self._authorizations.items()):
-            if item.expires_at <= now and item.state not in {
-                "synthesizing",
-                "cancelling",
-                "committing",
-            }:
-                self._authorizations.pop(key, None)
-
-    def _mark_failed(self, authorization: _Authorization) -> None:
-        with self._lock:
-            authorization.state = "failed"
-
     def _log_synthesis_terminal(
         self,
-        authorization: _Authorization,
+        segment: _Segment,
         code: str,
         started_at: float,
         outcome: str,
@@ -1285,10 +1197,10 @@ class TTSBoundary:
     ) -> None:
         event_name = f"tts.synthesis.{outcome}"
         attributes: dict[str, object] = {
-            "operation_id": authorization.operation_id,
-            "segment_index": authorization.segment_index,
-            "segment_count": authorization.segment_count,
-            "request_id": authorization.request_id,
+            "operation_id": segment.operation_id,
+            "segment_index": segment.segment_index,
+            "segment_count": segment.segment_count,
+            "request_id": segment.request_id,
             "code": code,
             "elapsed_ms": round((monotonic() - started_at) * 1000),
         }
@@ -1308,7 +1220,6 @@ class TTSBoundary:
                 event(
                     request,
                     generation_id=self._generation_id,
-                    generation_credential=self._generation_credential,
                     protocol_minor=int(request.get("protocolMinor", 2)),
                     name=name,
                     payload=payload,
@@ -1316,7 +1227,7 @@ class TTSBoundary:
             )
 
     def _publish_failure(
-        self, request: Mapping[str, Any], authorization: _Authorization, error: TTSBoundaryError
+        self, request: Mapping[str, Any], segment: _Segment, error: TTSBoundaryError
     ) -> None:
         failure = error.public_error()
         failure["details"]["diagnostics"] = exception_diagnostics(
@@ -1325,15 +1236,15 @@ class TTSBoundary:
         self._publish(
             request,
             "tts.synthesis.failed",
-            {**self._segment_payload(authorization), "error": failure},
+            {**self._segment_payload(segment), "error": failure},
         )
 
     @staticmethod
-    def _segment_payload(authorization: _Authorization) -> dict[str, Any]:
+    def _segment_payload(segment: _Segment) -> dict[str, Any]:
         return {
-            "operationId": authorization.operation_id,
-            "segmentIndex": authorization.segment_index,
-            "requestId": authorization.request_id,
+            "operationId": segment.operation_id,
+            "segmentIndex": segment.segment_index,
+            "requestId": segment.request_id,
         }
 
 

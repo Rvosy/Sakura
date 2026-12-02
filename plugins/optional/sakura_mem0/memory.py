@@ -31,7 +31,6 @@ try:
         external_runtime_sink_active,
         log_event,
         rename_with_retry,
-        suppress_runtime_logs,
         validate_zip_resource_limits,
     )
 except ImportError:
@@ -43,7 +42,6 @@ except ImportError:
         external_runtime_sink_active,
         log_event,
         rename_with_retry,
-        suppress_runtime_logs,
         validate_zip_resource_limits,
     )
 
@@ -196,14 +194,13 @@ def append_memory_initialization_diagnostic(
                 attributes["child_pid"] = max(0, int(child_pid))
             if process_alive is not None:
                 attributes["process_alive"] = bool(process_alive)
-            with suppress_runtime_logs():
-                log_event(
-                    "Memory",
-                    {"memory_store_load_started": "长期记忆正在初始化", "memory_store_load_completed": "长期记忆已就绪", "memory_store_load_failed": "长期记忆初始化失败"}.get(event, "长期记忆初始化阶段"),
-                    attributes,
-                    event="memory.initialization.stage",
-                    severity=("error" if event == "memory_store_load_failed" else "warning" if outcome == "failed" else "info" if event in {"memory_store_load_started", "memory_store_load_completed"} else "debug"),
-                )
+            log_event(
+                "Memory",
+                {"memory_store_load_started": "长期记忆正在初始化", "memory_store_load_completed": "长期记忆已就绪", "memory_store_load_failed": "长期记忆初始化失败"}.get(event, "长期记忆初始化阶段"),
+                attributes,
+                event="memory.initialization.stage",
+                severity=("error" if event == "memory_store_load_failed" else "warning" if outcome == "failed" else "info" if event in {"memory_store_load_started", "memory_store_load_completed"} else "debug"),
+            )
             return
 
     except Exception:  # noqa: BLE001 - diagnostics must never affect Memory.

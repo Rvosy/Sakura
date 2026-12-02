@@ -27,7 +27,7 @@ def test_activity_is_saved_while_chat_busy_and_reopens_through_reloaded_plugin(t
     timeline = TimelineStore(StoragePaths(tmp_path).timeline_database())
     timeline.initialize()
     session = SimpleNamespace(character=SimpleNamespace(id="pet", display_name="伙伴"))
-    boundary = RealChatBoundary("generation", "credential", tmp_path,
+    boundary = RealChatBoundary("generation", tmp_path,
         session_provider=lambda: session, timeline_store=timeline)
     events, opened = [], []
     host = ChatHost(boundary_provider=lambda: boundary, screen_host=None,
@@ -42,7 +42,7 @@ def test_activity_is_saved_while_chat_busy_and_reopens_through_reloaded_plugin(t
     with caller():
         host.register_record_opener("old-handle")
         saved = host.record_activity(request)
-    history = HistoryBoundary("generation", "credential", tmp_path,
+    history = HistoryBoundary("generation", tmp_path,
         character_provider=lambda: session.character.id, application_provider=lambda: SimpleNamespace(chat=host))
     envelope = {"generationId": "generation", "generationCredential": "credential", "id": "history",
         "name": "ui.history.page", "payload": {"expectedCharacterId": "pet", "beforeCursor": None, "limit": 50}}

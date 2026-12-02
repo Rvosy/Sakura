@@ -48,7 +48,7 @@ Shell 使用当前 Core 返回的快照更新业务状态，通过 generation �
 
 Shell 与 Core 使用长度前缀 UTF-8 JSON 帧。当前协议主版本为 2，事件封套使用 2.2；stdout 专用于协议，诊断通过统一日志入口传递，不能把 print 输出混入协议流。
 
-请求、响应和事件共用 generationId、id、name、payload 等封套字段；响应与事件绑定当前 generation credential。请求优先级区分 control、interactive、background。credential 用于实例认证，不作为界面数据或日志关联字段。
+Shell 通过匿名管道向子进程直接发送首帧。请求、响应和事件共用 generationId、id、name、payload 等字段，generationId 标识当前 Core 实例。请求优先级分为 control、interactive、background。
 
 Router 持有通信读写端，调用方只登记等待与发送请求。它负责把响应交给对应请求、把事件交给当前消费者，不负责执行业务，也不以响应到达顺序推断业务先后。
 

@@ -72,7 +72,6 @@ struct SequencedEvent {
 
 struct Shared {
     generation_id: String,
-    generation_credential: String,
     requests: Mutex<RequestRegistry>,
     writer: SyncSender<WriterCommand>,
     events: SyncSender<SequencedEvent>,
@@ -106,11 +105,9 @@ impl CoreHostRouter {
         stdin: File,
         stdout: Box<dyn ManagedPipeReader>,
         generation_id: impl Into<String>,
-        generation_credential: impl Into<String>,
     ) -> Result<Self, String> {
         let generation_id = generation_id.into();
-        let generation_credential = generation_credential.into();
-        if generation_id.trim().is_empty() || generation_credential.trim().is_empty() {
+        if generation_id.trim().is_empty() {
             return Err("Core Host Router identity must not be empty".to_string());
         }
         let (writer, writer_rx) = mpsc::sync_channel(WRITER_QUEUE_LIMIT);
@@ -119,7 +116,6 @@ impl CoreHostRouter {
             mpsc::sync_channel(CRITICAL_EVENT_QUEUE_LIMIT);
         let shared = Arc::new(Shared {
             generation_id,
-            generation_credential,
             requests: Mutex::new(RequestRegistry::default()),
             writer,
             events,
@@ -338,11 +334,9 @@ impl CoreHostRouterHandle {
         }
         if object.get("generationId").and_then(Value::as_str)
             != Some(self.shared.generation_id.as_str())
-            || object.get("generationCredential").and_then(Value::as_str)
-                != Some(self.shared.generation_credential.as_str())
         {
             return Err(
-                "GENERATION_CREDENTIAL_MISMATCH: request identity is stale or invalid".to_string(),
+                "GENERATION_MISMATCH: request identity is stale or invalid".to_string(),
             );
         }
         let id = object
@@ -518,11 +512,9 @@ fn route_message(shared: &Arc<Shared>, message: Value) -> Result<(), String> {
         .as_object()
         .ok_or_else(|| "INVALID_ENVELOPE: message must be an object".to_string())?;
     if object.get("generationId").and_then(Value::as_str) != Some(shared.generation_id.as_str())
-        || object.get("generationCredential").and_then(Value::as_str)
-            != Some(shared.generation_credential.as_str())
     {
         return Err(
-            "GENERATION_CREDENTIAL_MISMATCH: response identity is stale or invalid".to_string(),
+            "GENERATION_MISMATCH: response identity is stale or invalid".to_string(),
         );
     }
     match object.get("kind").and_then(Value::as_str) {
@@ -816,7 +808,6 @@ mod tests {
     };
 
     const GENERATION: &str = "00000000-0000-4000-8000-000000002201";
-    const CREDENTIAL: &str = "22222222222222222222222222222222";
 
     struct ReleasedReader {
         released: Arc<AtomicBool>,
@@ -856,7 +847,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "request",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": id,
             "name": name,
             "payload": {},
@@ -870,7 +860,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "response",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": id,
             "name": name,
             "payload": {"id": id},
@@ -891,7 +880,6 @@ mod tests {
                 chunks: Arc::new(Mutex::new(VecDeque::from([bytes]))),
             }),
             GENERATION,
-            CREDENTIAL,
         )
         .expect("router");
         (router, released)
@@ -934,9 +922,6 @@ mod tests {
             .unwrap_err()
             .starts_with("CAPABILITY_NEGOTIATION_FAILED:"));
         router.enable_events(true);
-        let mut wrong_credential = capture.clone();
-        wrong_credential["generationCredential"] = json!("wrong");
-        assert!(super::route_message(&router.shared, wrong_credential).is_err());
         let mut stale = capture.clone();
         stale["generationId"] = json!("00000000-0000-4000-8000-000000002200");
         assert!(super::route_message(&router.shared, stale).is_err());
@@ -1134,7 +1119,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "event",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": "one",
             "name": "fixture.completed",
             "payload": {"state": "completed"}
@@ -1164,7 +1148,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "response",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": "chat-accepted",
             "name": "chat.send",
             "payload": {"accepted": true, "operationId": "chat-accepted"},
@@ -1175,7 +1158,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "event",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": "chat-accepted",
             "name": "chat.completed",
             "payload": {"operationId": "chat-accepted"}
@@ -1216,7 +1198,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "event",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": "chat-terminal-first",
             "name": "chat.completed",
             "payload": {"operationId": "chat-terminal-first"}
@@ -1226,7 +1207,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "response",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": "chat-terminal-first",
             "name": "chat.send",
             "payload": {"accepted": true, "operationId": "chat-terminal-first"},
@@ -1288,7 +1268,6 @@ mod tests {
                 "protocolMinor": 2,
                 "kind": "event",
                 "generationId": GENERATION,
-                "generationCredential": CREDENTIAL,
                 "id": "chat-fast",
                 "name": name,
                 "payload": {"operationId": "chat-fast"}
@@ -1351,7 +1330,6 @@ mod tests {
                 "protocolMinor": 2,
                 "kind": "event",
                 "generationId": GENERATION,
-                "generationCredential": CREDENTIAL,
                 "id": id,
                 "name": name,
                 "payload": {"operationId": id}
@@ -1411,12 +1389,12 @@ mod tests {
             .expect_err("duplicate id");
         assert!(duplicate.starts_with("DUPLICATE_REQUEST_ID:"));
         let mut stale = request("stale", "fixture.blocking");
-        stale["generationCredential"] = json!("33333333333333333333333333333333");
+        stale["generationId"] = json!("33333333333333333333333333333333");
         let stale = router
             .handle()
             .request(stale)
-            .expect_err("stale credential");
-        assert!(stale.starts_with("GENERATION_CREDENTIAL_MISMATCH:"));
+            .expect_err("stale generation");
+        assert!(stale.starts_with("GENERATION_MISMATCH:"));
         router.handle().cancel_requests();
         assert!(first
             .join()
@@ -1536,7 +1514,6 @@ mod tests {
             "protocolMinor": 2,
             "kind": "event",
             "generationId": GENERATION,
-            "generationCredential": CREDENTIAL,
             "id": "event-source",
             "name": "fixture.completed",
             "payload": {"state": "completed"}

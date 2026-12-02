@@ -280,7 +280,6 @@ def chat(tmp_path: Path, request: pytest.FixtureRequest, monkeypatch, assistant_
     events: list[dict[str, Any]] = []
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         user,
         session_provider=lambda: session,
         plugin_application_provider=lambda: application,

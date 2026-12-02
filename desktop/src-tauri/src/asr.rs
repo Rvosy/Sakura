@@ -1,4 +1,5 @@
 //! Window/lifecycle bridge to the built-in ASR plugin. PCM stays in its native crate.
+use crate::shell_lifecycle::CoreCommandError;
 use std::{
     collections::VecDeque,
     fs,
@@ -46,7 +47,7 @@ struct CaptureSession {
     failure: Mutex<Option<String>>,
     stop: AtomicBool,
     submitted: AtomicBool,
-    result: Mutex<Option<Result<Value, String>>>,
+    result: Mutex<Option<Result<Value, CoreCommandError>>>,
     completed: tokio::sync::Notify,
     worker: Mutex<Option<JoinHandle<()>>>,
     log: Mutex<Option<CaptureLog>>,
@@ -85,7 +86,7 @@ impl CaptureLog {
             ),
         };
         let reason_code = reason_code
-            .split(['|', ':'])
+            .split(':')
             .next()
             .filter(|code| {
                 !code.is_empty()
@@ -179,7 +180,7 @@ impl CaptureSession {
                 crate::runtime_log::diagnostic_error("ASR_ALREADY_SUBMITTED", source_error)
             })
     }
-    fn finish(&self, result: Result<Value, String>) {
+    fn finish(&self, result: Result<Value, CoreCommandError>) {
         if let Ok(mut log) = self.log.lock() {
             if let Some(log) = log.as_mut().filter(|log| !log.finished) {
                 log.finished = true;
@@ -191,10 +192,10 @@ impl CaptureSession {
                         ("finished", "ASR_CAPTURE_STOPPED")
                     }
                     Ok(_) => ("finished", "ASR_RECORDING_LIMIT"),
-                    Err(error) if error.split(['|', ':']).next() == Some("ASR_CANCELLED") => {
+                    Err(error) if error.code == "ASR_CANCELLED" => {
                         ("cancelled", "ASR_CANCELLED")
                     }
-                    Err(error) => ("failed", error.as_str()),
+                    Err(error) => ("failed", error.code.as_str()),
                 };
                 log.record(&self.id, state, reason);
             }
@@ -204,7 +205,7 @@ impl CaptureSession {
         }
         self.completed.notify_waiters();
     }
-    async fn wait(&self) -> Result<Value, String> {
+    async fn wait(&self) -> Result<Value, CoreCommandError> {
         loop {
             let notification = self.completed.notified();
             if let Some(result) = self
@@ -359,9 +360,10 @@ fn join_until(worker: JoinHandle<()>, timeout: Duration) -> bool {
     true
 }
 
-fn capture_failure(result: &Result<Value, String>, recording_only: bool) -> Option<String> {
+fn capture_failure(result: &Result<Value, CoreCommandError>, recording_only: bool) -> Option<String> {
     let code = match result {
-        Err(error) => crate::runtime_log::diagnostic_code(error),
+        Err(error) if !error.from_core && error.code == "COMMAND_FAILED" => "ASR_CORE_UNAVAILABLE",
+        Err(error) => error.code.as_str(),
         Ok(value) => match value.get("state").and_then(Value::as_str) {
             Some("failed") => value
                 .get("errorCode")
@@ -396,7 +398,7 @@ struct CaptureStatusWatch {
 impl CaptureStatusWatch {
     fn start(
         session: Arc<CaptureSession>,
-        query: impl Fn() -> Result<Value, String> + Send + 'static,
+        query: impl Fn() -> Result<Value, CoreCommandError> + Send + 'static,
     ) -> Result<Self, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = stopped.clone();
@@ -449,7 +451,7 @@ impl Drop for CaptureStatusWatch {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RecordingRequest {
     recording_id: String,
 }
@@ -496,14 +498,14 @@ fn validate_prepare_origin(window_label: &str, payload: &Value) -> Result<(), St
     }
     Ok(())
 }
-fn core_call(handle: &ShellLifecycleHandle, name: &str, payload: Value) -> Result<Value, String> {
+fn core_call(handle: &ShellLifecycleHandle, name: &str, payload: Value) -> Result<Value, CoreCommandError> {
     settings_response_payload(handle.settings_request(None, name, payload)?)
 }
 async fn proxy(
     lifecycle: &State<'_, ShellLifecycleState>,
     name: &'static str,
     payload: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     let handle = settings_core_handle(lifecycle)?;
     settings_response_payload(dispatch_settings_request(handle, None, name, payload).await?)
 }
@@ -514,7 +516,7 @@ pub(crate) async fn asr_prepare(
     payload: Value,
     lifecycle: State<'_, ShellLifecycleState>,
     state: State<'_, AsrState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     input_window(&window)?;
     validate_prepare_origin(window.label(), &payload)?;
     if state.closing.load(Ordering::SeqCst) {
@@ -564,7 +566,7 @@ pub(crate) async fn asr_poll(
     payload: RecordingRequest,
     lifecycle: State<'_, ShellLifecycleState>,
     state: State<'_, AsrState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     input_window(&window)?;
     validate_id(&payload.recording_id)?;
     state.assert_owner(&payload.recording_id, window.label())?;
@@ -596,7 +598,7 @@ pub(crate) async fn asr_capture_start(
     app_handle: tauri::AppHandle,
     lifecycle: State<'_, ShellLifecycleState>,
     state: State<'_, AsrState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     input_window(&window)?;
     validate_id(&payload.recording_id)?;
     state.assert_owner(&payload.recording_id, window.label())?;
@@ -680,7 +682,7 @@ pub(crate) async fn asr_capture_start(
                 let mut discarded = json!({"recordingId": worker_session.id});
                 if code != "ASR_CANCELLED" {
                     discarded["errorCode"] = json!(code);
-                    discarded["diagnostic"] = json!(result.as_ref().err());
+                    discarded["diagnostic"] = json!(result.as_ref().err().map(ToString::to_string));
                 }
                 // Publish a pollable failure before notifying the UI. A racing poll
                 // must not consume a silent cancellation and hide the device error.
@@ -691,7 +693,7 @@ pub(crate) async fn asr_capture_start(
                     &worker_session.window_label,
                     "sakura://asr-capture",
                     json!({
-                        "recordingId": worker_session.id, "state": "failed", "errorCode": code, "diagnostic": result.as_ref().err()
+                        "recordingId": worker_session.id, "state": "failed", "errorCode": code, "diagnostic": result.as_ref().err().map(ToString::to_string)
                     }),
                 );
             } else if !worker_session.submitted.load(Ordering::SeqCst) {
@@ -710,7 +712,7 @@ pub(crate) async fn asr_capture_start(
             })? = Some(worker);
         }
         Err(error) => {
-            let error = crate::runtime_log::diagnostic_error("ASR_CAPTURE_FAILED", error);
+            let error = CoreCommandError::from(crate::runtime_log::diagnostic_error("ASR_CAPTURE_FAILED", error));
             session.finish(Err(error.clone()));
             let _ = proxy(
                 &lifecycle,
@@ -737,7 +739,7 @@ pub(crate) async fn asr_capture_stop(
     window: WebviewWindow,
     payload: RecordingRequest,
     state: State<'_, AsrState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     input_window(&window)?;
     validate_id(&payload.recording_id)?;
     state.assert_owner(&payload.recording_id, window.label())?;
@@ -751,7 +753,7 @@ pub(crate) async fn asr_cancel(
     payload: RecordingRequest,
     lifecycle: State<'_, ShellLifecycleState>,
     state: State<'_, AsrState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     input_window(&window)?;
     validate_id(&payload.recording_id)?;
     state.assert_owner(&payload.recording_id, window.label())?;
@@ -770,7 +772,7 @@ pub(crate) async fn asr_cancel(
 pub(crate) async fn asr_availability(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     input_window(&window)?;
     proxy(&lifecycle, "asr.input.availability", json!({})).await
 }
@@ -779,7 +781,7 @@ pub(crate) async fn asr_availability(
 pub(crate) async fn settings_asr_devices(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     if proxy(&lifecycle, "asr.input.availability", json!({})).await?["enabled"] != true {
         return Err("ASR_SERVICE_UNAVAILABLE".into());
@@ -788,14 +790,14 @@ pub(crate) async fn settings_asr_devices(
         .await
         .map_err(|source_error| {
             crate::runtime_log::diagnostic_error("ASR_INPUT_DEVICES_UNAVAILABLE", source_error)
-        })?
+        })?.map_err(Into::into)
 }
 
 #[tauri::command]
 pub(crate) async fn settings_asr_get(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     proxy(&lifecycle, "asr.settings.get", json!({})).await
 }
@@ -804,7 +806,7 @@ pub(crate) async fn settings_asr_save(
     window: WebviewWindow,
     payload: Value,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     proxy(&lifecycle, "asr.settings.save", payload).await
 }
@@ -817,7 +819,7 @@ fn capture(
     input_device_id: &str,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
     mut playback_pause: InputPlaybackPause,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     struct ShellCapture<'a> {
         app: &'a tauri::AppHandle,
         handle: &'a ShellLifecycleHandle,
@@ -873,7 +875,7 @@ fn capture(
                 self.handle,
                 "asr.input.capture_ready",
                 json!({"recordingId":self.session.id}),
-            )?;
+            ).map_err(|e| e.to_string())?;
             self.check_active()?;
             let handle = self.handle.clone();
             let id = self.session.id.clone();
@@ -949,19 +951,19 @@ mod tests {
     use super::*;
     #[test]
     fn capture_logs_keep_bounded_stages_and_safe_correlated_diagnostics() {
-        use crate::runtime_log::{RuntimeLogConfig, Verbosity};
+        use crate::runtime_log::{RuntimeLogConfig, Severity};
         let root =
             std::env::temp_dir().join(format!("sakura-asr-capture-log-{}", uuid::Uuid::new_v4()));
         let path = root.join("runtime.log");
         let mut config = RuntimeLogConfig::production(path.clone());
-        config.level = Verbosity::Info;
+        config.level = Severity::Info;
         let log = RuntimeLogService::start_with_config(config);
         for (id, error) in [
             ("capture-stop", None),
-            ("capture-cancel", Some("ASR_CANCELLED|Cancelled by user")),
+            ("capture-cancel", Some("ASR_CANCELLED: Cancelled by user")),
             (
                 "capture-device-fault",
-                Some("ASR_MICROPHONE_DISCONNECTED|C:\\private\\device-id"),
+                Some("ASR_MICROPHONE_DISCONNECTED: C:\\private\\device-id"),
             ),
         ] {
             let session = CaptureSession::new(id.into());

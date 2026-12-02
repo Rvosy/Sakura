@@ -4,7 +4,7 @@ import re
 from sakura_provider_errors import provider_failure
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 try:
@@ -30,6 +30,8 @@ class _JobBinding:
     service_key: str
     job_id: str
     provider: object
+    done: threading.Event = field(default_factory=threading.Event)
+    waiting: bool = False
     terminal: dict[str, Any] | None = None
 
 
@@ -87,6 +89,7 @@ class SakuraTTSHub:
                 for binding in self._jobs.values():
                     if binding.provider_id == provider_id and binding.service_key == service_key:
                         binding.terminal = {"state": "cancelled"}
+                        binding.done.set()
         if removed:
             self._log("info", "语音提供方已移除", provider=provider_id)
         return {
@@ -126,7 +129,7 @@ class SakuraTTSHub:
     def configure(self, character_id: str, values: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(character_id, str) or not character_id:
             raise ValueError("TTS_CHARACTER_INVALID")
-        if not isinstance(values, Mapping) or set(values) != {"enabled", "provider"}:
+        if not isinstance(values, Mapping) or "provider" not in values:
             raise ValueError("TTS_SELECTION_INVALID")
         enabled = values.get("enabled")
         provider_id = values.get("provider")
@@ -216,12 +219,7 @@ class SakuraTTSHub:
         return result
 
     def _begin(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(request, Mapping) or set(request) != {
-            "requestId",
-            "characterId",
-            "text",
-            "options",
-        }:
+        if not isinstance(request, Mapping):
             return self._failed("", None, "TTS_REQUEST_INVALID")
         character_id = request.get("characterId")
         request_id = request.get("requestId")
@@ -297,36 +295,76 @@ class SakuraTTSHub:
             self._jobs[request_id] = binding
             if self._providers.get(provider_id) != descriptor:
                 binding.terminal = {"state": "cancelled"}
+                binding.done.set()
         return {
             "state": "running",
             "requestId": request_id,
             "providerId": provider_id,
         }
 
+    def wait(self, request_id: str) -> dict[str, Any]:
+        with self._lock:
+            binding = self._jobs.get(request_id)
+        if binding is None:
+            return self._failed(request_id, None, "TTS_JOB_NOT_FOUND")
+
+        def await_provider():
+            try:
+                try:
+                    result = binding.provider.wait(binding.job_id)
+                except Exception as error:
+                    if getattr(error, "code", "") != "SERVICE_METHOD_NOT_EXPORTED":
+                        raise
+                    while True:
+                        result = binding.provider.poll(binding.job_id)
+                        if not isinstance(result, Mapping) or result.get("state") != "running":
+                            break
+                        if binding.done.wait(0.2):
+                            result = {"state": "cancelled"}
+                            break
+            except Exception as error:
+                result = {"state": "failed", **provider_failure("TTS_PROVIDER_UNAVAILABLE", error)}
+            with self._lock:
+                if binding.terminal is None:
+                    binding.terminal = result
+                binding.done.set()
+
+        # A removed provider can still have a remote wait in flight.
+        with self._lock:
+            if binding.terminal is None and not binding.waiting:
+                binding.waiting = True
+                threading.Thread(target=await_provider, name="tts-provider-wait", daemon=True).start()
+        binding.done.wait()
+        with self._lock:
+            result = binding.terminal if binding.terminal is not None else {"state": "cancelled"}
+        return self._job_result(request_id, binding, result)
+
     def poll(self, request_id: str) -> dict[str, Any]:
         if not isinstance(request_id, str) or not request_id:
             return self._failed("", None, "TTS_REQUEST_INVALID")
         with self._lock:
             binding = self._jobs.get(request_id)
-            terminal = dict(binding.terminal) if binding and binding.terminal else None
+            terminal = binding.terminal if binding else None
+            if binding and binding.waiting and terminal is None:
+                return {"state": "running", "requestId": request_id, "providerId": binding.provider_id}
         if binding is None:
             return self._failed(request_id, None, "TTS_JOB_NOT_FOUND")
-        failure_reported = False
         if terminal is None:
             try:
                 result = binding.provider.poll(binding.job_id)
             except Exception as error:
-                self._log("error", "语音合成失败", request_id=request_id, provider=binding.provider_id, reason_code="TTS_PROVIDER_UNAVAILABLE")
-                failure_reported = True
                 result = {"state": "failed", **provider_failure("TTS_PROVIDER_UNAVAILABLE", error)}
         else:
             result = terminal
+        return self._job_result(request_id, binding, result)
+
+    def _job_result(self, request_id, binding, result):
         normalized = self._normalize_poll(request_id, binding.provider_id, result)
         if normalized["state"] != "running":
             with self._lock:
                 if self._jobs.get(request_id) is binding:
                     del self._jobs[request_id]
-                    if (normalized["state"] == "failed" and not failure_reported
+                    if (normalized["state"] == "failed"
                             and normalized["errorCode"] != "TTS_BACKGROUND_DEFERRED"):
                         self._log("error", "语音合成失败", request_id=request_id, provider=binding.provider_id, reason_code=normalized["errorCode"])
         return normalized
@@ -345,6 +383,8 @@ class SakuraTTSHub:
                 )
             except Exception:
                 accepted = False
+        if accepted:
+            binding.done.set()
         return {"accepted": accepted, "requestId": request_id}
 
     @classmethod
@@ -486,6 +526,7 @@ class SakuraTTSHubPlugin:
                 "warmup",
                 "begin",
                 "poll",
+                "wait",
                 "cancel",
             ),
         )

@@ -13,9 +13,6 @@ use std::{
 #[cfg(test)]
 use std::path::Path;
 
-#[cfg(unix)]
-use std::io::Read;
-
 use serde_json::{json, Value};
 
 use crate::{
@@ -37,7 +34,6 @@ use crate::{
 const CONTROL_PRIORITY: &str = "control";
 const DEADLINE_EXIT_CODE: u32 = 93;
 const MIN_PROTOCOL_MINOR: u64 = 0;
-const GENERATION_CREDENTIAL_BYTES: usize = 16;
 const STDERR_READ_CHUNK_SIZE: usize = 4 * 1024;
 const STDERR_READ_SLICE: Duration = Duration::from_millis(10);
 const STDERR_RECORD_LIMIT: usize = 32 * 1024;
@@ -502,14 +498,12 @@ struct StderrDrainState {
     records: VecDeque<String>,
     buffered_bytes: usize,
     stats: StderrDrainStats,
-    ordinary_warning_emitted: bool,
 }
 
 #[derive(Clone)]
 struct StderrLogSink {
     runtime_log: RuntimeLogService,
     context: CoreLogContext,
-    generation_credential: String,
 }
 
 struct StderrDrainer {
@@ -534,7 +528,6 @@ impl StderrDrainer {
         pipe: Box<dyn ManagedPipeReader>,
         generation_id: &str,
         core_pid: u32,
-        generation_credential: &str,
         log_sink: Option<StderrLogSink>,
     ) -> Self {
         if let Some(sink) = log_sink.as_ref() {
@@ -557,13 +550,12 @@ impl StderrDrainer {
                 eof: false,
                 read_failed: false,
             },
-            ordinary_warning_emitted: false,
         }));
         let reader_state = Arc::clone(&state);
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
         let (completion_sender, completion) = mpsc::sync_channel(1);
-        let redactor = StderrRedactor::new(generation_credential);
+        let redactor = StderrRedactor::new();
         let reader_log_sink = log_sink.clone();
         let reader = thread::Builder::new()
             .name(format!("sakura-core-stderr-{core_pid}"))
@@ -673,9 +665,8 @@ struct StderrRedactor {
 }
 
 impl StderrRedactor {
-    fn new(generation_credential: &str) -> Self {
-        let mut secrets = vec![generation_credential.to_string()];
-        secrets.extend(crate::runtime_log::environment_secrets());
+    fn new() -> Self {
+        let mut secrets = crate::runtime_log::environment_secrets();
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         Self { secrets }
     }
@@ -683,10 +674,6 @@ impl StderrRedactor {
     fn redact(&self, text: &str) -> String {
         crate::runtime_log::redact_diagnostic_credentials(text, &self.secrets)
     }
-}
-
-fn stderr_diagnostic_summary(text: &str) -> String {
-    crate::runtime_log::sanitize_diagnostic(text, &[], 4096)
 }
 
 fn drain_stderr(
@@ -932,6 +919,16 @@ fn drain_stderr_text(
                     .saturating_add(line_pending.len() as u64);
                 state.stats.dropped_records = state.stats.dropped_records.saturating_add(1);
             }
+            if let Some(sink) = log_sink {
+                if !line_pending.starts_with(TELEMETRY_CORE_BRIDGE_PREFIX) {
+                    let mut excerpt = redactor.redact(line_pending);
+                    let mut end = STDERR_RECORD_LIMIT.min(excerpt.len());
+                    while !excerpt.is_char_boundary(end) { end -= 1; }
+                    excerpt.truncate(end);
+                    excerpt.push('…');
+                    submit_stderr(sink, &excerpt);
+                }
+            }
             line_pending.clear();
             *dropping_long_line = !ends_line;
         } else if ends_line {
@@ -972,6 +969,13 @@ fn drain_valid_utf8(pending: &mut Vec<u8>, mut consume: impl FnMut(&str)) {
     }
 }
 
+fn submit_stderr(sink: &StderrLogSink, text: &str) {
+    let event = RuntimeLogEvent::rust(Severity::Warning, "core.stderr", "core.stderr.detected", text.trim_end())
+        .from_core(&sink.context)
+        .attributes(json!({"outcome": "detected"}));
+    sink.runtime_log.submit(event);
+}
+
 fn push_stderr_text(
     state: &Arc<Mutex<StderrDrainState>>,
     redactor: &StderrRedactor,
@@ -979,7 +983,6 @@ fn push_stderr_text(
     log_sink: Option<&StderrLogSink>,
 ) {
     let trimmed = text.trim_end_matches(['\r', '\n']);
-    let mut rejected_structured_record = false;
     if let Some(payload) = trimmed.strip_prefix(TELEMETRY_CORE_BRIDGE_PREFIX) {
         if let Some(sink) = log_sink {
             if sink
@@ -987,7 +990,7 @@ fn push_stderr_text(
                 .submit_core_telemetry_bridge(
                     payload,
                     &sink.context,
-                    Some(&sink.generation_credential),
+                    None,
                 )
                 .is_ok()
             {
@@ -1002,17 +1005,12 @@ fn push_stderr_text(
             state.stats.invalid_structured_records =
                 state.stats.invalid_structured_records.saturating_add(1);
         }
-        rejected_structured_record = true;
     }
     if let Some(payload) = trimmed.strip_prefix(CORE_BRIDGE_PREFIX) {
         if let Some(sink) = log_sink {
             if sink
                 .runtime_log
-                .submit_core_bridge_with_forbidden_secret(
-                    payload,
-                    &sink.context,
-                    Some(&sink.generation_credential),
-                )
+                .submit_core_bridge_with_secrets(payload, &sink.context, &redactor.secrets)
                 .is_ok()
             {
                 if let Ok(mut state) = state.lock() {
@@ -1026,7 +1024,6 @@ fn push_stderr_text(
             state.stats.invalid_structured_records =
                 state.stats.invalid_structured_records.saturating_add(1);
         }
-        rejected_structured_record = true;
     }
     let redacted = redactor.redact(text);
     let mut remaining = redacted.as_str();
@@ -1036,39 +1033,14 @@ fn push_stderr_text(
             end -= 1;
         }
         let record = remaining[..end].to_string();
+        if let Some(sink) = log_sink {
+            submit_stderr(sink, &record);
+        }
         remaining = &remaining[end..];
         let Ok(mut state) = state.lock() else {
             return;
         };
         state.stats.ordinary_records = state.stats.ordinary_records.saturating_add(1);
-        if !state.ordinary_warning_emitted || !rejected_structured_record {
-            state.ordinary_warning_emitted = true;
-            if let Some(sink) = log_sink {
-                let diagnostic = if rejected_structured_record {
-                    "Core 日志桥收到无法验证的结构化诊断记录".to_string()
-                } else {
-                    stderr_diagnostic_summary(record.trim())
-                };
-                let _ = sink.runtime_log.submit(
-                    RuntimeLogEvent::rust(
-                        Severity::Warning,
-                        "core.stderr",
-                        "core.stderr.detected",
-                        "Core wrote ordinary stderr output",
-                    )
-                    .correlation(Correlation {
-                        generation_id: Some(sink.context.generation_id.clone()),
-                        generation_number: Some(sink.context.generation_number),
-                        core_pid: Some(sink.context.core_pid),
-                        ..Correlation::default()
-                    })
-                    .attributes(json!({
-                        "outcome": "detected",
-                        "diagnostic": diagnostic,
-                    })),
-                );
-            }
-        }
         while state.buffered_bytes.saturating_add(record.len()) > STDERR_CACHE_LIMIT {
             let Some(dropped) = state.records.pop_front() else {
                 break;
@@ -1103,7 +1075,6 @@ pub struct CoreHostRuntime {
     generation_number: u64,
     core_pid: u32,
     runtime_log: Option<RuntimeLogService>,
-    generation_credential: String,
     handshake: HandshakeState,
     negotiation: Option<ProtocolNegotiation>,
     deadline_forced: bool,
@@ -1134,7 +1105,6 @@ pub struct ProtocolNegotiation {
 pub struct ConcurrentRequestHandle {
     router: CoreHostRouterHandle,
     generation_id: String,
-    generation_credential: String,
     protocol_minor: u64,
     generation_number: u64,
     core_pid: u32,
@@ -1157,7 +1127,7 @@ impl ConcurrentRequestHandle {
         self.log_request(
             Severity::Debug,
             "ipc.request.started",
-            "Core IPC request started",
+            "开始发送 Core 请求",
             request_id,
             name,
             "started",
@@ -1171,7 +1141,6 @@ impl ConcurrentRequestHandle {
             "protocolMinor": self.protocol_minor,
             "kind": "request",
             "generationId": self.generation_id,
-            "generationCredential": self.generation_credential,
             "id": request_id,
             "name": name,
             "payload": payload,
@@ -1217,9 +1186,9 @@ impl ConcurrentRequestHandle {
                         "ipc.request.failed"
                     },
                     if cancelled {
-                        "Core IPC request was cancelled"
+                        "Core 请求已取消"
                     } else {
-                        "Core IPC request was rejected"
+                        "Core 拒绝了请求"
                     },
                     request_id,
                     name,
@@ -1236,7 +1205,7 @@ impl ConcurrentRequestHandle {
             Ok(_) => self.log_request(
                 Severity::Info,
                 "ipc.request.completed",
-                "Core IPC request completed",
+                "Core 请求已完成",
                 request_id,
                 name,
                 "completed",
@@ -1260,9 +1229,9 @@ impl ConcurrentRequestHandle {
                         "ipc.request.failed"
                     },
                     if cancelled {
-                        "Core IPC request was cancelled"
+                        "Core 请求已取消"
                     } else {
-                        "Core IPC request failed"
+                        "Core 请求失败"
                     },
                     request_id,
                     name,
@@ -1343,30 +1312,7 @@ impl ConcurrentRequestHandle {
             "elapsed_ms": elapsed_ms,
         });
         if let Some(details) = failure_details.and_then(Value::as_object) {
-            for key in [
-                "diagnostic",
-                "error_type",
-                "cause_type",
-                "cause_code",
-                "validation_field",
-                "plugin_id",
-                "section_id",
-                "result_type",
-                "has_application_state",
-                "application_state_type",
-                "exception_site",
-                "exception_chain",
-                "exception_stack",
-                "recovery_diagnostic",
-                "errno",
-                "winerror",
-                "stage",
-                "reason_code",
-            ] {
-                if let Some(value) = details.get(key) {
-                    attributes[key] = value.clone();
-                }
-            }
+            attributes.as_object_mut().unwrap().extend(details.clone());
         }
         if let (Some(target), Some(code)) = (attributes.as_object_mut(), code) {
             target.insert("code".to_string(), Value::String(code.to_string()));
@@ -1378,7 +1324,7 @@ impl ConcurrentRequestHandle {
             );
         }
         let _ = runtime_log.submit(
-            RuntimeLogEvent::rust(severity, "core.ipc", event, message)
+            RuntimeLogEvent::rust(severity, "core.ipc", event, &format!("{message}（{name}）"))
                 .correlation(Correlation {
                     generation_id: Some(self.generation_id.clone()),
                     generation_number: Some(self.generation_number),
@@ -1489,8 +1435,6 @@ impl CoreHostRuntime {
                 "Core Host generation ID must not be empty",
             ));
         }
-        let (credential_bytes, generation_credential) =
-            create_generation_credential().map_err(CoreHostLifecycleFailure::without_recovery)?;
         let snapshot_cache = CoreSnapshotCache::new(generation_id)
             .map_err(CoreHostLifecycleFailure::without_recovery)?;
         let spawned = backend.spawn(&request).map_err(|error| {
@@ -1511,7 +1455,6 @@ impl CoreHostRuntime {
                 generation_number,
                 core_pid,
                 runtime_log,
-                generation_credential,
                 handshake: HandshakeState::Pending,
                 negotiation: None,
                 deadline_forced: false,
@@ -1531,7 +1474,6 @@ impl CoreHostRuntime {
             pipes.stderr,
             generation_id,
             core_pid,
-            &generation_credential,
             runtime_log.as_ref().map(|runtime_log| StderrLogSink {
                 runtime_log: runtime_log.clone(),
                 context: CoreLogContext {
@@ -1539,7 +1481,6 @@ impl CoreHostRuntime {
                     generation_number,
                     core_pid,
                 },
-                generation_credential: generation_credential.clone(),
             }),
         );
         let mut runtime = Self {
@@ -1553,7 +1494,6 @@ impl CoreHostRuntime {
             generation_number,
             core_pid,
             runtime_log,
-            generation_credential,
             handshake: HandshakeState::Pending,
             negotiation: None,
             deadline_forced: false,
@@ -1565,17 +1505,6 @@ impl CoreHostRuntime {
             #[cfg(test)]
             shutdown_written_at: None,
         };
-        let credential_written = runtime.stdin.as_mut().is_some_and(|stdin| {
-            stdin
-                .write_all(&credential_bytes)
-                .and_then(|_| stdin.flush())
-                .is_ok()
-        });
-        if !credential_written {
-            return Err(runtime.fail_after_spawn(
-                "TRANSPORT_WRITE_FAILED: Core Host credential bootstrap failed".to_string(),
-            ));
-        }
         if enable_router {
             let Some(stdin) = runtime.stdin.take() else {
                 return Err(
@@ -1588,7 +1517,7 @@ impl CoreHostRuntime {
                 );
             };
             let router =
-                CoreHostRouter::new(stdin, stdout, generation_id, &runtime.generation_credential);
+                CoreHostRouter::new(stdin, stdout, generation_id);
             runtime.router = match router {
                 Ok(router) => Some(router),
                 Err(error) => return Err(runtime.fail_after_spawn(error)),
@@ -1630,7 +1559,6 @@ impl CoreHostRuntime {
         stdout: Box<dyn ManagedPipeReader>,
         stderr_drain: StderrDrainer,
         generation_id: &str,
-        generation_credential: &str,
         cleanup_events: Arc<Mutex<Vec<&'static str>>>,
         shutdown_written_at: Arc<Mutex<Option<Instant>>>,
     ) -> Self {
@@ -1645,7 +1573,6 @@ impl CoreHostRuntime {
             generation_number: 1,
             core_pid: 42,
             runtime_log: None,
-            generation_credential: generation_credential.to_string(),
             handshake: HandshakeState::Complete,
             negotiation: Some(ProtocolNegotiation {
                 major: PROTOCOL_MAJOR,
@@ -1690,7 +1617,7 @@ impl CoreHostRuntime {
                 .request(request)
                 .map_err(|error| {
                     self.router_failure_observed = true;
-                    if error.starts_with("GENERATION_CREDENTIAL_MISMATCH:") {
+                    if error.starts_with("GENERATION_MISMATCH:") {
                         if let Some(tree) = self.tree.as_mut() {
                             let _ = tree.terminate_tree(DEADLINE_EXIT_CODE);
                         }
@@ -1791,7 +1718,6 @@ impl CoreHostRuntime {
             "protocolMinor": protocol_minor,
             "kind": "request",
             "generationId": self.generation_id,
-            "generationCredential": self.generation_credential,
             "id": request_id,
             "name": name,
             "payload": payload,
@@ -1816,8 +1742,6 @@ impl CoreHostRuntime {
         expectation: RequestExpectation,
     ) -> Result<Value, String> {
         if response.get("generationId").and_then(Value::as_str) != Some(self.generation_id.as_str())
-            || response.get("generationCredential").and_then(Value::as_str)
-                != Some(self.generation_credential.as_str())
             || response.get("id").and_then(Value::as_str) != Some(expectation.id.as_str())
             || response.get("name").and_then(Value::as_str) != Some(expectation.name.as_str())
         {
@@ -1826,7 +1750,7 @@ impl CoreHostRuntime {
             }
             self.deadline_forced = true;
             return Err(
-                "GENERATION_CREDENTIAL_MISMATCH: Core Host response identity was stale or invalid"
+                "GENERATION_MISMATCH: Core Host response identity was stale or invalid"
                     .to_string(),
             );
         }
@@ -1894,7 +1818,6 @@ impl CoreHostRuntime {
         Ok(ConcurrentRequestHandle {
             router: router.handle(),
             generation_id: self.generation_id.clone(),
-            generation_credential: self.generation_credential.clone(),
             protocol_minor: negotiation.minor,
             generation_number: self.generation_number,
             core_pid: self.core_pid,
@@ -2285,7 +2208,7 @@ fn aggregate_exit_or_retain_recovery(
     let router_owned_stdout = router_result.is_some();
     if let Some(router_result) = router_result.as_ref() {
         if let Err(error) = router_result {
-            if !(deadline_forced && error.starts_with("GENERATION_CREDENTIAL_MISMATCH:")) {
+            if !(deadline_forced && error.starts_with("GENERATION_MISMATCH:")) {
                 diagnostics.push(error.clone());
             }
         }
@@ -2494,49 +2417,6 @@ fn parse_negotiation(response: &Value) -> Result<ProtocolNegotiation, String> {
     })
 }
 
-fn create_generation_credential() -> Result<([u8; GENERATION_CREDENTIAL_BYTES], String), String> {
-    let mut bytes = [0_u8; GENERATION_CREDENTIAL_BYTES];
-    fill_os_random(&mut bytes)?;
-    let mut encoded = String::with_capacity(GENERATION_CREDENTIAL_BYTES * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    Ok((bytes, encoded))
-}
-
-#[cfg(unix)]
-fn fill_os_random(bytes: &mut [u8]) -> Result<(), String> {
-    File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(bytes))
-        .map_err(|source_error| {
-            crate::runtime_log::diagnostic_error(
-                "GENERATION_CREDENTIAL_UNAVAILABLE: OS random source failed",
-                source_error,
-            )
-        })
-}
-
-#[cfg(windows)]
-fn fill_os_random(bytes: &mut [u8]) -> Result<(), String> {
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        #[link_name = "SystemFunction036"]
-        fn rtl_gen_random(buffer: *mut std::ffi::c_void, length: u32) -> u8;
-    }
-    let generated = unsafe {
-        rtl_gen_random(
-            bytes.as_mut_ptr().cast(),
-            u32::try_from(bytes.len()).expect("credential length fits u32"),
-        )
-    };
-    if generated == 0 {
-        Err("GENERATION_CREDENTIAL_UNAVAILABLE: OS random source failed".to_string())
-    } else {
-        Ok(())
-    }
-}
-
 fn process_exit_code(status: ProcessExitStatus) -> u32 {
     match status {
         ProcessExitStatus::Code(code) => u32::try_from(code).unwrap_or(u32::MAX),
@@ -2589,7 +2469,7 @@ mod tests {
     };
 
     use super::{
-        core_host_process_request, drain_stderr, lifecycle_test_lock, stderr_diagnostic_summary,
+        core_host_process_request, drain_stderr, lifecycle_test_lock,
         CoreHostRuntime, CoreSnapshotCache, ShutdownPolicy, StderrDrainState, StderrDrainStats,
         StderrDrainer, StderrLogSink, StderrRedactor, MIN_PROTOCOL_MINOR, OPTIONAL_CAPABILITIES,
         PRODUCTION_SHUTDOWN_POLICY, PROTOCOL_MAJOR, PROTOCOL_MINOR, REQUIRED_CAPABILITIES,
@@ -2744,7 +2624,6 @@ mod tests {
                 eof: false,
                 read_failed: false,
             },
-            ordinary_warning_emitted: false,
         }))
     }
 
@@ -2942,16 +2821,6 @@ mod tests {
             .expect("Windows null device should open")
     }
 
-    #[cfg(unix)]
-    fn read_only_null_file() -> File {
-        File::open("/dev/null").expect("POSIX null device should open read-only")
-    }
-
-    #[cfg(windows)]
-    fn read_only_null_file() -> File {
-        File::open("NUL").expect("Windows null device should open read-only")
-    }
-
     fn runtime_with_stdout(stdout: Box<dyn ManagedPipeReader>) -> CoreHostRuntime {
         let backend = InjectedBackend {
             stdout: Mutex::new(Some(stdout)),
@@ -3086,7 +2955,6 @@ mod tests {
             "protocolMinor": 1,
             "kind": "response",
             "generationId": GENERATION_ID,
-            "generationCredential": "11111111111111111111111111111111",
             "id": "shutdown",
             "name": "system.shutdown",
             "payload": {"accepted": true},
@@ -3111,67 +2979,9 @@ mod tests {
             }),
             completed_stderr_drainer(),
             GENERATION_ID,
-            "11111111111111111111111111111111",
             events,
             shutdown_written_at,
         )
-    }
-
-    struct CredentialWriteFailureBackend {
-        tree: Mutex<Option<Box<dyn ManagedProcessTree>>>,
-    }
-
-    impl ManagedProcessTreeBackend for CredentialWriteFailureBackend {
-        fn spawn(&self, _request: &ManagedProcessRequest) -> PlatformResult<SpawnedProcessTree> {
-            Ok(SpawnedProcessTree {
-                tree: self
-                    .tree
-                    .lock()
-                    .expect("credential failure tree")
-                    .take()
-                    .expect("credential failure backend spawns once"),
-                pipes: Some(ManagedProcessPipes {
-                    stdin: read_only_null_file(),
-                    stdout: Box::new(EofPipeReader),
-                    stderr: Box::new(EofPipeReader),
-                }),
-            })
-        }
-    }
-
-    #[test]
-    fn credential_bootstrap_failure_uses_the_same_typed_consuming_cleanup_tail() {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let deadlines = Arc::new(Mutex::new(Vec::new()));
-        let finalize_calls = Arc::new(AtomicUsize::new(0));
-        let backend = CredentialWriteFailureBackend {
-            tree: Mutex::new(Some(Box::new(CleanupTree {
-                events,
-                deadlines,
-                finalize_calls: Arc::clone(&finalize_calls),
-                fail_first: false,
-                forced: false,
-            }))),
-        };
-
-        let failure = CoreHostRuntime::launch_with_backend(
-            &backend,
-            ManagedProcessRequest {
-                program: PathBuf::from("injected-core-host"),
-                args: Vec::new(),
-                current_directory: None,
-                environment_overrides: Vec::new(),
-                stdio: ProcessStdio::Piped,
-            },
-            GENERATION_ID,
-        )
-        .expect_err("read-only stdin must fail credential bootstrap");
-
-        assert!(failure
-            .diagnostic()
-            .starts_with("TRANSPORT_WRITE_FAILED: Core Host credential bootstrap failed"));
-        assert_eq!(finalize_calls.load(Ordering::SeqCst), 1);
-        assert!(failure.into_recovery().is_none());
     }
 
     #[test]
@@ -3333,7 +3143,6 @@ mod tests {
             "protocolMinor": 1,
             "kind": "response",
             "generationId": GENERATION_ID,
-            "generationCredential": "11111111111111111111111111111111",
             "id": id,
             "name": "system.health",
             "payload": {},
@@ -3437,7 +3246,6 @@ mod tests {
             }),
             GENERATION_ID,
             42,
-            "11111111111111111111111111111111",
             None,
         );
         let active_deadline = Instant::now() + Duration::from_millis(500);
@@ -3471,7 +3279,6 @@ mod tests {
             }),
             GENERATION_ID,
             42,
-            "11111111111111111111111111111111",
             None,
         );
         let active_deadline = Instant::now() + Duration::from_millis(500);
@@ -3954,12 +3761,11 @@ mod tests {
                 generation_number: 3,
                 core_pid: 4242,
             },
-            generation_credential: credential.to_string(),
         };
         let structured = format!(
             "{CORE_BRIDGE_PREFIX}{{\"severity\":\"info\",\"verbosity\":\"info\",\"channel\":\"agent\",\"event\":\"agent.turn.started\",\"message\":\"fixed\",\"operation_id\":\"operation-old\"}}\n"
         );
-        let bytes = format!("ordinary one\n{structured}ordinary two\n").into_bytes();
+        let bytes = format!("ordinary one\n{structured}ordinary two\n{CORE_BRIDGE_PREFIX}broken one\n{CORE_BRIDGE_PREFIX}broken two\n").into_bytes();
         let state = stderr_state();
         drain_stderr(
             Box::new(TestPipeReader {
@@ -3969,7 +3775,7 @@ mod tests {
                 },
             }),
             &state,
-            &StderrRedactor::new(credential),
+            &StderrRedactor::new(),
             &AtomicBool::new(false),
             Some(&sink),
         );
@@ -3985,28 +3791,28 @@ mod tests {
 
         let state = state.lock().expect("stderr state");
         assert_eq!(state.stats.structured_records, 1);
-        assert_eq!(state.stats.ordinary_records, 2);
-        assert_eq!(state.stats.invalid_structured_records, 0);
+        assert_eq!(state.stats.ordinary_records, 4);
+        assert_eq!(state.stats.invalid_structured_records, 2);
         let tail = state.records.iter().cloned().collect::<String>();
-        assert!(!tail.contains(CORE_BRIDGE_PREFIX));
+        assert!(tail.contains("broken two"));
         drop(state);
 
         let contents = fs::read_to_string(&path).unwrap();
         let lines = contents.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 5);
         assert!(lines[0].contains("[CORE]"));
         assert!(lines[0].contains("outcome=detected"));
-        assert!(lines[0].contains("diagnostic=ordinary one"));
+        assert!(lines[0].contains("ordinary one"));
         assert!(lines[1].contains("[AGENT]"));
-        assert!(lines[2].contains("diagnostic=ordinary two"));
-        assert!(!contents.contains(CORE_BRIDGE_PREFIX));
+        assert!(lines[2].contains("ordinary two"));
+        assert!(lines[3].contains("broken one") && lines[4].contains("broken two"));
         assert!(!contents.contains(credential));
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn stderr_summary_preserves_paths_and_urls_with_only_credentials_replaced() {
-        let summary = stderr_diagnostic_summary(
+        let summary = StderrRedactor::new().redact(
             "File C:\\private\\bridge.py failed while requesting https://user:pass@example.test/path",
         );
         assert_eq!(
@@ -4015,53 +3821,6 @@ mod tests {
         );
         assert!(summary.contains("private"));
         assert!(!summary.contains("user:pass"));
-    }
-
-    #[test]
-    fn structured_stderr_replaces_generation_credential_before_persistence() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "sakura-wp-4l-01-credential-{}-{nonce}",
-            std::process::id()
-        ));
-        let path = root.join("sakura-runtime.log");
-        let runtime_log = RuntimeLogService::start(path.clone());
-        let credential = "92929292929292929292929292929292";
-        let sink = StderrLogSink {
-            runtime_log: runtime_log.clone(),
-            context: CoreLogContext {
-                generation_id: "generation-private".to_string(),
-                generation_number: 4,
-                core_pid: 4343,
-            },
-            generation_credential: credential.to_string(),
-        };
-        let line = format!(
-            "{CORE_BRIDGE_PREFIX}{{\"severity\":\"info\",\"verbosity\":\"info\",\"channel\":\"agent\",\"event\":\"agent.turn.started\",\"message\":\"fixed\",\"attributes\":{{\"status\":\"{credential}\"}}}}\n"
-        );
-        let state = stderr_state();
-        drain_stderr(
-            Box::new(TestPipeReader {
-                inner: Cursor::new(line.into_bytes()),
-            }),
-            &state,
-            &StderrRedactor::new(credential),
-            &AtomicBool::new(false),
-            Some(&sink),
-        );
-        runtime_log.drain_and_shutdown_for_test();
-
-        let stats = &state.lock().expect("stderr state").stats;
-        assert_eq!(stats.structured_records, 1);
-        assert_eq!(stats.invalid_structured_records, 0);
-        let contents = fs::read_to_string(path).unwrap();
-        assert!(!contents.contains(credential));
-        assert!(contents.contains("[AGENT]"));
-        assert!(contents.contains("[REDACTED]"));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4146,7 +3905,6 @@ mod tests {
         let mut host =
             CoreHostRuntime::launch_script_for_test(&python, &root, &fixture, GENERATION_ID)
                 .expect("stderr flood fixture launches");
-        let credential = host.generation_credential.clone();
         request_predecessor_hello(&mut host, "hello-flood")
             .expect("stderr flood must not block hello");
         let exit = host.shutdown().expect("stderr flood fixture stops cleanly");
@@ -4157,7 +3915,7 @@ mod tests {
         assert!(exit.stderr_stats.dropped_records > 0);
         assert!(exit.stderr_stats.truncated_records > 0);
         assert!(exit.stderr.len() <= STDERR_CACHE_LIMIT);
-        assert!(!exit.stderr.contains(&credential));
+        assert!(!exit.stderr.contains("fixture-secret"));
         for secret in ["private", "session"] {
             assert!(!exit.stderr.contains(secret));
         }
@@ -4371,11 +4129,11 @@ mod tests {
     #[test]
     fn routine_requests_are_debug_while_rejections_and_transport_failures_remain_visible() {
         use super::{ConcurrentRequestHandle, CoreHostRouter};
-        use crate::runtime_log::{RuntimeLogConfig, Severity, Verbosity};
+        use crate::runtime_log::{RuntimeLogConfig, Severity};
         let root =
             std::env::temp_dir().join(format!("sakura-asr-ipc-log-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        for level in [Verbosity::Info, Verbosity::Debug] {
+        for level in [Severity::Info, Severity::Debug] {
             let path = root.join(format!("{level:?}.log"));
             let mut config = RuntimeLogConfig::production(path.clone());
             config.level = level;
@@ -4385,13 +4143,11 @@ mod tests {
                 null_file(),
                 Box::new(EofPipeReader),
                 GENERATION_ID,
-                "log-test-credential",
             )
             .unwrap();
             let handle = ConcurrentRequestHandle {
                 router: router.handle(),
                 generation_id: GENERATION_ID.into(),
-                generation_credential: "log-test-credential".into(),
                 protocol_minor: 2,
                 generation_number: 1,
                 core_pid: 0,
@@ -4432,7 +4188,7 @@ mod tests {
                 handle.log_request(
                     Severity::Info,
                     "ipc.request.completed",
-                    "Core IPC request completed",
+                    "Core 请求已完成",
                     "asr-log-normal-query",
                     command,
                     "completed",
@@ -4481,14 +4237,15 @@ mod tests {
                 );
             }
             let records = log.viewer_snapshot(None).unwrap().records;
+            assert!(records.iter().filter(|r| r.event_code == "ipc.request.completed").all(|r| r.severity == "debug" && level == Severity::Debug));
             let ipc: Vec<_> = records
                 .iter()
-                .filter(|record| record.event_code.starts_with("ipc.request."))
+                .filter(|record| record.event_code.starts_with("ipc.request.") && record.event_code != "ipc.request.completed")
                 .collect();
             assert_eq!(
                 ipc.len(),
                 13,
-                "successful polling must not consume viewer history"
+                "unexpected terminal requests"
             );
             assert!(ipc[..11]
                 .iter()
@@ -4582,7 +4339,7 @@ mod tests {
             log.drain_and_shutdown_for_test();
             let text = fs::read_to_string(&path).unwrap();
             assert_eq!(text.lines().filter(|line| line.contains("outcome=completed") && line.contains("asr.input.")).count(),
-                if level == Verbosity::Debug { 3 } else { 0 });
+                if level == Severity::Debug { 3 } else { 0 });
             assert!(text.contains("TRANSPORT_UNAVAILABLE"));
             assert!(text.contains("ASR_RECORDING_NOT_FOUND"));
             for command in [
@@ -4597,14 +4354,14 @@ mod tests {
                     text.lines()
                         .filter(|line| line.contains(command) && line.contains("outcome=completed"))
                         .count(),
-                    if level == Verbosity::Debug { 1 } else { 0 }
+                    if level == Severity::Debug { 1 } else { 0 }
                 );
             }
             assert_eq!(
                 text.lines()
                     .filter(|line| line.contains("studio.visual.catalog"))
                     .count(),
-                if level == Verbosity::Debug { 1 } else { 0 }
+                if level == Severity::Debug { 1 } else { 0 }
             );
             assert!(text.contains("File is not a zip file"));
             assert!(!text.contains("private-fixture-key"));
@@ -4834,31 +4591,6 @@ mod tests {
     }
 
     #[test]
-    fn generation_credentials_are_unique_and_never_enter_debug_or_snapshot() {
-        let _test_lock = lifecycle_test_lock();
-        let layout = development_layout();
-        let mut first =
-            CoreHostRuntime::launch(&layout, GENERATION_ID).expect("first Host launches");
-        let first_credential = first.generation_credential.clone();
-        assert!(!format!("{first:?}").contains(&first_credential));
-        request_predecessor_hello(&mut first, "hello-first").expect("first hello");
-        let snapshot = first
-            .refresh_snapshot("snapshot-first")
-            .expect("first snapshot");
-        assert!(!snapshot.to_string().contains(&first_credential));
-        first.shutdown().expect("first Host stops");
-
-        let second = CoreHostRuntime::launch(&layout, GENERATION_ID).expect("second Host launches");
-        let second_credential = second.generation_credential.clone();
-        assert!(
-            first_credential != second_credential,
-            "each generation must receive a unique credential"
-        );
-        assert!(!format!("{second:?}").contains(&second_credential));
-        second.close_stdin_and_wait().expect("second Host stops");
-    }
-
-    #[test]
     fn stale_generation_response_is_rejected_and_force_reclaimed_without_secret_echo() {
         let _test_lock = lifecycle_test_lock();
         let root = repo_root();
@@ -4867,11 +4599,9 @@ mod tests {
         let mut host =
             CoreHostRuntime::launch_script_for_test(&python, &root, &fixture, GENERATION_ID)
                 .expect("stale response fixture launches");
-        let credential = host.generation_credential.clone();
         let error = request_predecessor_hello(&mut host, "hello-stale")
-            .expect_err("stale credential response must fail");
-        assert!(error.starts_with("GENERATION_CREDENTIAL_MISMATCH:"));
-        assert!(!error.contains(&credential));
+            .expect_err("stale generation response must fail");
+        assert!(error.starts_with("GENERATION_MISMATCH:"));
         let exit = host
             .close_stdin_and_wait()
             .expect("stale generation tree is reclaimed");
@@ -4906,10 +4636,9 @@ mod tests {
     fn complete_assistant_lifecycle(
         layout: &crate::platform::RuntimeLayout,
         generation_id: &str,
-    ) -> (super::CoreHostExit, String) {
+    ) -> super::CoreHostExit {
         let mut host = CoreHostRuntime::launch(layout, generation_id)
             .expect("bundled Python Core Host should launch");
-        let credential = host.generation_credential.clone();
         let hello = request_predecessor_hello(&mut host, "hello").expect("hello should negotiate");
         assert_eq!(hello["ok"], true);
         let initialize = host
@@ -4936,7 +4665,7 @@ mod tests {
         let exit = host
             .shutdown()
             .expect("protocol shutdown should clean the bundled Core tree");
-        (exit, credential)
+        exit
     }
 
     #[test]
@@ -4987,18 +4716,17 @@ mod tests {
 
         let first_generation = "00000000-0000-4000-8000-000000004001";
         let second_generation = "00000000-0000-4000-8000-000000004002";
-        let (first_exit, first_credential) =
+        let first_exit =
             complete_assistant_lifecycle(&layout, first_generation);
         assert_eq!(first_exit.root_exit_code, 0);
         assert!(first_exit.tree_empty);
         assert!(!first_exit.forced);
 
-        let (second_exit, second_credential) =
+        let second_exit =
             complete_assistant_lifecycle(&layout, second_generation);
         assert_eq!(second_exit.root_exit_code, 0);
         assert!(second_exit.tree_empty);
         assert!(!second_exit.forced);
-        assert_ne!(first_credential, second_credential);
 
         let mut final_readiness =
             CoreHostRuntime::launch(&layout, "00000000-0000-4000-8000-000000004003")

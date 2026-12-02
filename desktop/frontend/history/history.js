@@ -303,8 +303,8 @@ historyResize.observe(list);
 window.addEventListener("pagehide", () => historyResize.disconnect(), { once: true });
 
 function errorMessage(error) {
-  const raw = String(error || "HISTORY_READ_FAILED");
-  const code = raw.split("|")[0].split(":")[0];
+  const raw = String(error?.code || error?.message || error || "HISTORY_READ_FAILED");
+  const code = raw.split(/[:\n]/, 1)[0];
   if (["HISTORY_IDENTITY_MISMATCH", "HISTORY_CHARACTER_MISMATCH", "TIMELINE_CURSOR_INVALID"].includes(code)) {
     return "角色或记录已变化，请刷新。";
   }
@@ -316,7 +316,7 @@ function errorMessage(error) {
 }
 
 function playbackErrorMessage(error) {
-  const code = String(error?.code || error?.message || error).split(/[|:\n]/, 1)[0];
+  const code = String(error?.code || error?.message || error).split(/[:\n]/, 1)[0];
   return {
     TTS_SERVICE_UNAVAILABLE: "当前角色的语音服务不可用。",
     TTS_DISABLED: "当前角色的语音已关闭。",
@@ -507,6 +507,13 @@ async function loadAdjacent(direction) {
       },
     });
     if (!loadGuard.isCurrent(revision)) return;
+    if (page.cursorReset) {
+      applyPage(page);
+      entries = page.entries;
+      render();
+      moveScroll(scroll.scrollHeight);
+      return;
+    }
     const previous = { scrollTop: scroll.scrollTop, scrollHeight: scroll.scrollHeight };
     applyPage(page, direction);
     entries = earlier ? [...page.entries, ...entries] : [...entries, ...page.entries];

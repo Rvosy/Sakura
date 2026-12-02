@@ -8,7 +8,7 @@ import pytest
 
 from app.core_host.plugin_artifacts import MAX_ARTIFACTS_PER_PLUGIN, PluginArtifactStore
 from app.core_host.tts_boundary import _PluginSynthesisHandle
-from app.plugins.sakura_plugin_sdk import PluginContext
+from app.plugins.sakura_plugin_sdk import PluginApiError, PluginContext
 from plugins.optional.sakura_genie import plugin as genie
 from plugins.optional.sakura_gpt_sovits import plugin as gpt
 from plugins.builtin.sakura_tts_hub.plugin import SakuraTTSHub
@@ -68,7 +68,7 @@ def jobs(request: pytest.FixtureRequest, tmp_path: Path):
         )
     finally:
         for job in provider._jobs.values():
-            if not job._done.is_set():
+            if not job._writer_done.is_set():
                 job.fail("TTS_SYNTHESIS_CANCELLED")
         context.close()
         store.clear()
@@ -100,16 +100,16 @@ def test_active_job_releases_artifact_only_after_writer_finishes(jobs, cancel: b
         assert jobs.hub.cancel("request")["accepted"]
         assert jobs.store.count == 1
         assert job.output_path.read_bytes() == b"partial audio"
-        assert jobs.hub.poll("request")["state"] == "running"
+        assert jobs.hub.wait("request")["state"] == "cancelled"
 
     job.fail("TTS_RUNTIME_UNAVAILABLE")
 
     assert jobs.store.count == 0
     assert not job.output_path.exists()
     assert jobs.context._effects == []
-    terminal = jobs.hub.poll("request")
-    assert terminal["state"] == ("cancelled" if cancel else "failed")
     if not cancel:
+        terminal = jobs.hub.wait("request")
+        assert terminal["state"] == "failed"
         assert terminal["errorCode"] == "TTS_RUNTIME_UNAVAILABLE"
 
 
@@ -185,3 +185,57 @@ def test_hub_logs_terminal_failure_once_without_poll_noise(jobs) -> None:
         "request_id": "logging-request", "provider": jobs.provider_id,
         "reason_code": "TTS_RUNTIME_UNAVAILABLE",
     }
+
+@pytest.mark.parametrize("wait_error", ["SERVICE_METHOD_NOT_EXPORTED", "PROVIDER_DISCONNECTED"])
+def test_hub_uses_legacy_poll_only_for_missing_wait_export(jobs, monkeypatch, wait_error):
+    job = jobs.start()
+    original_poll = jobs.provider.poll
+    calls = []
+
+    def wait(job_id):
+        calls.append("wait")
+        raise PluginApiError(wait_error)
+
+    def poll(job_id):
+        calls.append("poll")
+        if calls.count("poll") == 2:
+            job.fail("TTS_RUNTIME_UNAVAILABLE")
+        return original_poll(job_id)
+
+    monkeypatch.setattr(jobs.provider, "wait", wait)
+    monkeypatch.setattr(jobs.provider, "poll", poll)
+    result = jobs.hub.wait("request")
+    if wait_error == "SERVICE_METHOD_NOT_EXPORTED":
+        assert calls == ["wait", "poll", "poll"]
+        assert result["errorCode"] == "TTS_RUNTIME_UNAVAILABLE"
+    else:
+        assert calls == ["wait"]
+        assert result["errorCode"] == "TTS_PROVIDER_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("action", ["cancel", "unregister"])
+def test_wait_wakes_while_provider_call_is_in_flight(jobs, monkeypatch, action):
+    entered = threading.Event()
+    release = threading.Event()
+    original = jobs.provider.wait
+    def delayed(job_id):
+        entered.set()
+        assert release.wait(3)
+        return original(job_id)
+    monkeypatch.setattr(jobs.provider, "wait", delayed)
+    job = jobs.start()
+    result = {}
+    waiter = threading.Thread(target=lambda: result.update(jobs.hub.wait("request")))
+    waiter.start()
+    try:
+        assert entered.wait(3)
+        if action == "cancel":
+            assert jobs.hub.cancel("request")["accepted"]
+        else:
+            jobs.hub.unregisterProvider(jobs.provider_id, jobs.hub._jobs["request"].service_key)
+        waiter.join(2)
+        assert result["state"] == "cancelled"
+    finally:
+        job.cancel()
+        release.set()
+        waiter.join(3)

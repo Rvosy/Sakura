@@ -61,7 +61,6 @@ class PlaybackCopy:
     recording_id: str
     media_type: str
     byte_length: int
-    expires_at: str
     path: Path
 
 
@@ -190,8 +189,6 @@ class VoiceRecordingStore:
                 json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
                 backup=False,
             )
-            stage = "validate_staging"
-            _validate_wav(staged_audio)
             _sync_directory(staging)
             stage = "rename"
             rename_with_retry(staging, final_dir)
@@ -216,16 +213,9 @@ class VoiceRecordingStore:
                 shutil.rmtree(staging, ignore_errors=True)
             raise
 
-        stage = "validate_commit"
-        record = self._load_record(final_dir, expected_character_id=character_id)
-        if record is None:
-            raise VoiceRecordingError(
-                "AUDIO_RECORDING_INVALID",
-                "committed recording is invalid",
-                stage=stage,
-            )
+        record = _record_from_json(metadata, final_dir, byte_length)
         try:
-            self.prune_character(character_id, protect=recording_id)
+            self.prune_character(character_id, committed=record)
         except (OSError, ValueError) as exc:
             raise VoiceRecordingError(
                 "AUDIO_RECORDING_INVALID",
@@ -234,9 +224,9 @@ class VoiceRecordingStore:
             ) from exc
         return record
 
-    def prune_character(self, character_id: str, *, protect: str | None = None) -> tuple[str, ...]:
-        records = list(self._scan_character_directory(self.recordings_for(character_id)))
-        return self._prune_records(records, protect=protect)
+    def prune_character(self, character_id: str, *, committed: VoiceRecording | None = None) -> tuple[str, ...]:
+        records = self._scan_character_directory(self.recordings_for(character_id), committed=committed)
+        return self._prune_records(records, protect=committed.recording_id if committed else None)
 
     def latest_for_history(self, history_entry_id: str) -> VoiceRecording | None:
         candidates = [
@@ -266,16 +256,20 @@ class VoiceRecordingStore:
     ) -> VoiceRecording | None:
         """Find an exact segment; legacy recordings without an index stay readable."""
         records = self._scan_character_directory(self.recordings_for(character_id))
-        candidates = (record for record in records
-                      if record.history_entry_id == history_entry_id
-                      and record.segment_index == segment_index)
-        return max(candidates, key=lambda item: (_timestamp(item.created_at), item.recording_id), default=None)
+        candidates = (
+            record for record in records
+            if record.character_id == character_id and record.history_entry_id == history_entry_id
+            and (record.segment_index or 0) == segment_index
+        )
+        return max(candidates, default=None, key=lambda record: (
+            record.segment_index is not None, _timestamp(record.created_at), record.recording_id,
+        ))
 
     def recorded_segments(self, character_id: str) -> set[tuple[str, int]]:
         """Return one cache snapshot for a page of saved reply segments."""
-        return {(record.history_entry_id, record.segment_index)
+        return {(record.history_entry_id, record.segment_index or 0)
                 for record in self._scan_character_directory(self.recordings_for(character_id))
-                if record.segment_index is not None}
+                if record.character_id == character_id}
 
     def set_favorite(self, recording_id: str, favorite: bool) -> VoiceRecording:
         record = self.get(recording_id)
@@ -296,15 +290,14 @@ class VoiceRecordingStore:
 
     def create_playback_copy(
         self,
-        recording_id: str,
+        recording_id: str | VoiceRecording,
         *,
         generation_id: str,
-        expires_at: str,
+        expires_at: str | None = None,
     ) -> PlaybackCopy:
-        record = self.get(recording_id)
+        record = recording_id if isinstance(recording_id, VoiceRecording) else self.get(recording_id)
         if record is None:
             raise VoiceRecordingError("AUDIO_RECORDING_INVALID", "recording is unavailable")
-        _parse_timestamp(expires_at)
         generation_dir = self.paths.runtime_v2_tts_generation_dir(generation_id)
         generation_dir.mkdir(parents=True, exist_ok=True)
         opaque_id = uuid.uuid4().hex
@@ -318,7 +311,6 @@ class VoiceRecordingStore:
             recording_id=record.recording_id,
             media_type=record.media_type,
             byte_length=record.byte_length,
-            expires_at=expires_at,
             path=target,
         )
 
@@ -329,7 +321,7 @@ class VoiceRecordingStore:
         elif generation_dir.is_dir():
             shutil.rmtree(generation_dir)
 
-    def _scan_character_directory(self, character_dir: Path) -> Iterable[VoiceRecording]:
+    def _scan_character_directory(self, character_dir: Path, *, committed: VoiceRecording | None = None) -> Iterable[VoiceRecording]:
         if not character_dir.is_dir() or character_dir.is_symlink():
             return ()
         records: list[VoiceRecording] = []
@@ -339,7 +331,7 @@ class VoiceRecordingStore:
             if candidate.is_symlink() or not candidate.is_dir():
                 self._report(candidate.name, character_dir.name, "AUDIO_RECORDING_INVALID")
                 continue
-            record = self._load_record(candidate)
+            record = committed if committed and candidate == committed.directory else self._load_record(candidate)
             if record is not None:
                 records.append(record)
         return records
@@ -357,14 +349,12 @@ class VoiceRecordingStore:
             if metadata_path.is_symlink() or audio_path.is_symlink():
                 raise ValueError("recording files must not be links")
             data = json.loads(metadata_path.read_text(encoding="utf-8"))
-            record = _record_from_json(data, directory)
+            record = _record_from_json(data, directory, audio_path.stat().st_size)
             if record.recording_id != recording_id:
                 raise ValueError("recording identity mismatch")
             if expected_character_id is not None and record.character_id != expected_character_id:
                 raise ValueError("character identity mismatch")
             _validate_wav(audio_path)
-            if audio_path.stat().st_size != record.byte_length:
-                raise ValueError("recording length mismatch")
             return record
         except (OSError, ValueError, TypeError, json.JSONDecodeError, wave.Error, VoiceRecordingError):
             self._report(recording_id, character_hint, "AUDIO_RECORDING_INVALID")
@@ -414,7 +404,7 @@ class VoiceRecordingStore:
             self._diagnostic_sink(item)
 
 
-def _record_from_json(data: Any, directory: Path) -> VoiceRecording:
+def _record_from_json(data: Any, directory: Path, byte_length: int) -> VoiceRecording:
     if not isinstance(data, dict) or data.get("schemaVersion") != RECORDING_SCHEMA_VERSION:
         raise ValueError("unsupported recording schema")
     required_strings = (
@@ -431,10 +421,6 @@ def _record_from_json(data: Any, directory: Path) -> VoiceRecording:
         raise ValueError("invalid recording metadata")
     if data["mediaType"] != RECORDING_MEDIA_TYPE:
         raise ValueError("invalid recording media type")
-    if not isinstance(data.get("byteLength"), int) or isinstance(data.get("byteLength"), bool):
-        raise ValueError("invalid recording byte length")
-    if data["byteLength"] <= 0:
-        raise ValueError("invalid recording byte length")
     if not isinstance(data.get("favorite"), bool):
         raise ValueError("invalid favorite flag")
     segment_index = data.get("segmentIndex")
@@ -450,7 +436,7 @@ def _record_from_json(data: Any, directory: Path) -> VoiceRecording:
         portrait=data["portrait"],
         provider=data["provider"],
         media_type=data["mediaType"],
-        byte_length=data["byteLength"],
+        byte_length=byte_length,
         favorite=data["favorite"],
         directory=directory,
         audio_path=directory / "audio.wav",

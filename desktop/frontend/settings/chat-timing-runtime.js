@@ -1,3 +1,6 @@
+import { clampSetting, settingLimits } from "../core/setting-values.js";
+
+const DEFAULT_LIMITS = {"subtitleTypingIntervalMs": [5, 200, 28], "replySegmentPauseMs": [0, 3000, 160], "silentSegmentPauseMs": [0, 10000, 2000]};
 const FIELDS = Object.freeze({
   subtitleTypingIntervalMs: "subtitleTypingInterval",
   replySegmentPauseMs: "replySegmentPause",
@@ -34,9 +37,11 @@ export function validateChatTimingSnapshot(snapshot) {
     || !Number.isSafeInteger(snapshot.windowGeneration)
     || snapshot.windowGeneration < 1
   ) throw new Error("不支持的聊天表现时间设置响应");
+  const limits = settingLimits(DEFAULT_LIMITS, snapshot.limits);
+  const values = Object.fromEntries(Object.entries(limits).map(([field, range]) =>
+    [field, clampSetting(snapshot.values?.[field], range)]));
   return Object.freeze({
-    ...snapshot,
-    values: validateChatTimingValues(snapshot.values, snapshot.limits),
+    ...snapshot, limits, values,
   });
 }
 

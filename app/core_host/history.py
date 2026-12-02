@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 from collections.abc import Callable, Mapping
 from datetime import date
 from pathlib import Path
@@ -42,14 +41,12 @@ class HistoryBoundary:
     def __init__(
         self,
         generation_id: str,
-        generation_credential: str,
         user_root: Path,
         *,
         character_provider: Callable[[], str | None],
         application_provider: Callable[[], object | None] = lambda: None,
     ) -> None:
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._character_provider = character_provider
         self._application_provider = application_provider
         self._timeline = TimelineStore(StoragePaths(user_root).timeline_database())
@@ -57,30 +54,25 @@ class HistoryBoundary:
         self._import_identities = user_root / "data" / "import-identities.sqlite3"
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
-        supplied = request.get("generationCredential")
-        if (
-            request.get("generationId") != self._generation_id
-            or not isinstance(supplied, str)
-            or not hmac.compare_digest(supplied, self._generation_credential)
-        ):
+        if request.get("generationId") != self._generation_id:
             raise RuntimeError("GENERATION_IDENTITY_MISMATCH")
         try:
             if request.get("name") == "ui.history.image":
                 result = self._image(request.get("payload"))
                 return response(request, generation_id=self._generation_id,
-                    generation_credential=self._generation_credential, payload=result)
+                    payload=result)
             if request.get("name") == "ui.history.dates":
                 result = self._dates(request["payload"])
                 return response(request, generation_id=self._generation_id,
-                    generation_credential=self._generation_credential, payload=result)
+                    payload=result)
             if request.get("name") == "ui.history.transfer":
                 result = self._transfer(request["payload"])
                 return response(request, generation_id=self._generation_id,
-                    generation_credential=self._generation_credential, payload=result)
+                    payload=result)
             if request.get("name") == "ui.history.open_record":
                 self._open_record(request.get("payload"))
                 return response(request, generation_id=self._generation_id,
-                    generation_credential=self._generation_credential, payload={"opened": True})
+                    payload={"opened": True})
             if request.get("name") != "ui.history.page":
                 raise HistoryBoundaryError("UNKNOWN_COMMAND", "不支持的聊天记录请求。")
             payload = request.get("payload")
@@ -120,16 +112,25 @@ class HistoryBoundary:
             if query:
                 log_event("History", "正在搜索聊天记录", {"character_id": character_id, "query_length": len(query)},
                           event="history.search.started")
-            entries, before, after, total = self._timeline.read_history_page(
-                character_id,
-                limit,
-                before_cursor=before_cursor,
-                after_cursor=after_cursor,
-                from_date=from_date,
-                from_entry_id=from_entry_id,
-                query=query,
-                max_bytes=_HISTORY_RESPONSE_BYTES,
-            )
+            reset = False
+            try:
+                entries, before, after, total = self._timeline.read_history_page(
+                    character_id,
+                    limit,
+                    before_cursor=before_cursor,
+                    after_cursor=after_cursor,
+                    from_date=from_date,
+                    from_entry_id=from_entry_id,
+                    query=query,
+                    max_bytes=_HISTORY_RESPONSE_BYTES,
+                )
+            except TimelineDataError as error:
+                if str(error) != "TIMELINE_CURSOR_INVALID" or (before_cursor is None and after_cursor is None):
+                    raise
+                entries, before, after, total = self._timeline.read_history_page(
+                    character_id, limit, query=query, max_bytes=_HISTORY_RESPONSE_BYTES,
+                )
+                reset = True
             if query:
                 log_event("History", "聊天记录搜索完成", {"character_id": character_id, "matches": total,
                           "returned": len(entries), "elapsed_ms": round((perf_counter() - started) * 1000)},
@@ -139,6 +140,7 @@ class HistoryBoundary:
                 "coreGenerationId": self._generation_id,
                 "characterId": character_id,
                 "totalCount": total,
+                **({"cursorReset": True} if reset else {}),
                 "entries": [self._entry_mapping(entry) for entry in entries],
                 "beforeCursor": before,
                 "afterCursor": after,
@@ -146,7 +148,6 @@ class HistoryBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=2,
                 payload=result,
             )
@@ -304,7 +305,6 @@ class HistoryBoundary:
         return response(
             request,
             generation_id=self._generation_id,
-            generation_credential=self._generation_credential,
             protocol_minor=2,
             error=error.public_error(),
         )

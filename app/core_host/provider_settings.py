@@ -4,7 +4,6 @@ from app.core.diagnostics import exception_diagnostics
 
 import logging
 
-import hmac
 import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -22,10 +21,9 @@ class ModelSettingsError(ValueError):
 
 
 class ProviderSettingsBoundary:
-    def __init__(self, generation_id: str, generation_credential: str, app_root: Path, *,
+    def __init__(self, generation_id: str, app_root: Path, *,
                  plugin_application_provider: Callable[[], object | None] | None = None, runtime_apply=None):
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._repository = ModelReferenceRepository(app_root)
         self._plugin_application_provider = plugin_application_provider
         self._runtime_apply = runtime_apply
@@ -41,8 +39,7 @@ class ProviderSettingsBoundary:
         return self._plugin_application_provider() if self._plugin_application_provider else None
 
     def handle(self, request):
-        supplied = request.get("generationCredential")
-        if request.get("generationId") != self._generation_id or not isinstance(supplied, str) or not hmac.compare_digest(supplied, self._generation_credential):
+        if request.get("generationId") != self._generation_id:
             raise RuntimeError("GENERATION_IDENTITY_MISMATCH")
         try:
             with self._lock:
@@ -170,5 +167,5 @@ class ProviderSettingsBoundary:
         if error is not None:
             failure = error_payload(error.code, error.message)
             failure["details"] = {"feature": error.feature, "field": error.field}
-        return response(request, generation_id=self._generation_id, generation_credential=self._generation_credential,
+        return response(request, generation_id=self._generation_id,
                         protocol_minor=int(request["protocolMinor"]), payload=payload, error=failure)

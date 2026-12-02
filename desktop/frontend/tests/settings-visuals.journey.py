@@ -39,7 +39,7 @@ def run():
             manifest["visuals"]["resources"].append({**resource.to_mapping(), "id": "numeric-2", "name": "另一套形态"})
             path.write_text(json.dumps(manifest), encoding="utf-8")
             original = path.read_bytes()
-            boundary = CharacterSettingsBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+            boundary = CharacterSettingsBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
             boundary.select("character")
             generation = 1
             visual_reads = 0

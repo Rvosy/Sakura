@@ -11,8 +11,8 @@ const TRANSIENT_DISPATCH_CODES = new Set([
 ]);
 
 function errorCode(error) {
-  const value = error instanceof Error ? error.message : error;
-  return String(value || "UPDATE_ANNOUNCEMENT_FAILED").split(/[|:]/)[0].trim();
+  const value = error?.code || error?.message || error;
+  return String(value || "UPDATE_ANNOUNCEMENT_FAILED").split(/[:\n]/)[0].trim();
 }
 
 export function createUpdateAnnouncementController({

@@ -21,7 +21,7 @@ def _boundary(root, *, application=None, apply=None):
     ModelReferenceRepository(root).save({"chat": REF, "vision_chat": EMPTY_REFERENCE})
     if application is None:
         application = SimpleNamespace(model_catalog=lambda: CATALOG, model_slots=lambda: [])
-    boundary = ProviderSettingsBoundary(GENERATION, CREDENTIAL, root, plugin_application_provider=lambda: application, runtime_apply=apply)
+    boundary = ProviderSettingsBoundary(GENERATION, root, plugin_application_provider=lambda: application, runtime_apply=apply)
     boundary.enable()
     return boundary
 
@@ -63,7 +63,7 @@ def test_save_before_configuration_handoff_cannot_erase_legacy_selection(tmp_pat
     legacy = config / "api.yaml"
     legacy.write_text("model_slots: {chat: {profile_id: old, model: old-model}}", encoding="utf-8")
     before = legacy.read_bytes()
-    boundary = ProviderSettingsBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = ProviderSettingsBoundary(GENERATION, tmp_path)
     boundary.enable()
     result = boundary.handle(_request("save", {"draft": _draft(boundary)}))
     assert result["error"]["code"] == "MODEL_CONFIGURATION_NOT_READY"
@@ -132,7 +132,7 @@ def test_plugin_slot_failure_reports_partial_save_and_skips_runtime_apply(tmp_pa
 def test_stale_generation_and_closed_boundary_cannot_mutate_settings(tmp_path):
     boundary = _boundary(tmp_path)
     request = _request("get")
-    request["generationCredential"] = "other"
+    request["generationId"] = "other"
     with pytest.raises(RuntimeError, match="GENERATION_IDENTITY_MISMATCH"):
         boundary.handle(request)
     boundary.close()
@@ -158,7 +158,7 @@ def test_corrupt_model_configuration_keeps_plugin_management_and_explicit_repair
         # The real manager/HostService registration exists even when models fail.
         assert application.model_catalog() == []
         application.model_catalog = lambda: CATALOG
-        boundary = ProviderSettingsBoundary(GENERATION, CREDENTIAL, tmp_path, plugin_application_provider=lambda: application)
+        boundary = ProviderSettingsBoundary(GENERATION, tmp_path, plugin_application_provider=lambda: application)
         boundary.enable()
         result = boundary.handle(_request("get"))
         assert result["ok"]

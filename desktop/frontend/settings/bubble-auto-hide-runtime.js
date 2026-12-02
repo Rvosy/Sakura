@@ -1,3 +1,6 @@
+import { settingBoolean, clampSetting, settingLimits } from "../core/setting-values.js";
+
+const DEFAULT_LIMITS = {"autoHideDelaySeconds": [1, 120, 5]};
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const stable = (value) => JSON.stringify(value);
 
@@ -27,9 +30,13 @@ export function validateBubbleAutoHideSnapshot(snapshot) {
     || !Number.isSafeInteger(snapshot.windowGeneration)
     || snapshot.windowGeneration < 1
   ) throw new Error("不支持的气泡自动隐藏设置响应");
+  const limits = settingLimits(DEFAULT_LIMITS, snapshot.limits);
+  const values = {
+    autoHideEnabled: settingBoolean(snapshot.values?.autoHideEnabled, true),
+    autoHideDelaySeconds: clampSetting(snapshot.values?.autoHideDelaySeconds, limits.autoHideDelaySeconds),
+  };
   return Object.freeze({
-    ...snapshot,
-    values: validateBubbleAutoHideValues(snapshot.values, snapshot.limits),
+    ...snapshot, limits, values,
   });
 }
 

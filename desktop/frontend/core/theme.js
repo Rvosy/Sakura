@@ -28,7 +28,7 @@ const VARIABLES = Object.freeze({
   border: "--border",
 });
 
-export function normalizeThemeTokens(tokens) {
+export function normalizeThemeTokens(tokens, fallback = FALLBACK_THEME_TOKENS) {
   const source = tokens && typeof tokens === "object" ? tokens : {};
   return Object.freeze(
     Object.fromEntries(
@@ -36,7 +36,8 @@ export function normalizeThemeTokens(tokens) {
         key,
         typeof source[key] === "string" && SAFE_HEX.test(source[key])
           ? source[key].toLowerCase()
-          : FALLBACK_THEME_TOKENS[key],
+          : typeof fallback?.[key] === "string" && SAFE_HEX.test(fallback[key])
+            ? fallback[key].toLowerCase() : FALLBACK_THEME_TOKENS[key],
       ]),
     ),
   );

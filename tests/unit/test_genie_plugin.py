@@ -343,7 +343,6 @@ def test_custom_genie_provider_reaches_core_without_owning_or_mutating_endpoint(
     session = SimpleNamespace(character=SimpleNamespace(id="alpha"))
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         root,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,
@@ -1127,7 +1126,7 @@ def test_conversion_events_reach_core_bridge_and_live_converter_log(tmp_path: Pa
     assert f"tts.conversion.{terminal}" in events
     assert events.count("tts.conversion.started") == 1
     noisy_events = {"tts.conversion.checking", "tts.conversion.cache_hit", "tts.conversion.reused", "tts.conversion.running"}
-    assert all(record["severity"] == "debug" and record["verbosity"] == "debug"
+    assert all(record["severity"] == "debug"
                for record in records if record["attributes"]["event"] in noisy_events)
     if terminal == "finished":
         assert events[-4:] == ["tts.conversion.checking", "tts.conversion.cache_hit",

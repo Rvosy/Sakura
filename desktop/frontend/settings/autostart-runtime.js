@@ -1,3 +1,4 @@
+import { settingBoolean } from "../core/setting-values.js";
 import { errorText } from '../core/error-display.js';
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -6,17 +7,12 @@ export function autostartErrorMessage(error) {
 }
 
 export function validateAutostartSnapshot(snapshot) {
-  const keys = snapshot && typeof snapshot === "object" ? Object.keys(snapshot).sort() : [];
-  const expected = ["launchAtLogin", "schemaVersion", "windowGeneration"];
   if (
     snapshot?.schemaVersion !== 1
     || !Number.isSafeInteger(snapshot.windowGeneration)
     || snapshot.windowGeneration < 1
-    || typeof snapshot.launchAtLogin !== "boolean"
-    || keys.length !== expected.length
-    || keys.some((key, index) => key !== expected[index])
   ) throw new Error("不支持的开机启动设置响应");
-  return Object.freeze({ ...snapshot });
+  return Object.freeze({ ...snapshot, launchAtLogin: settingBoolean(snapshot.launchAtLogin) });
 }
 
 export function createAutostartSettingsController({ document, invoke, onDirty }) {

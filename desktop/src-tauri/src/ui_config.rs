@@ -98,6 +98,18 @@ impl UiConfigRepository {
     }
 }
 
+pub(crate) fn setting_integer<T>(value: &Value, [min, max, default]: [T; 3]) -> T
+where
+    T: Into<f64> + TryFrom<i64> + Copy,
+{
+    let number = value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| n.is_finite())
+        .unwrap_or(default.into());
+    T::try_from(number.round().clamp(min.into(), max.into()) as i64).unwrap_or(default)
+}
+
 fn code(namespace: &str, suffix: &str) -> String {
     format!("{namespace}_{suffix}")
 }

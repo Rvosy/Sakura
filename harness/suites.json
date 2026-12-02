@@ -119,7 +119,7 @@
       ]
     },
     "journey-tts": {
-      "description": "验证 TTS 进程所有权、语音留存、Core 授权、默认设备播放门禁与字幕同步",
+      "description": "验证 TTS 进程所有权、语音留存、分段合成、默认设备播放与字幕同步",
       "cases": [
         "runtime-v2-tts-python-journey",
         "runtime-v2-tts-rust-journey",
@@ -151,6 +151,7 @@
         "runtime-v2-observability-frontend-journey",
         "runtime-v2-log-viewer-rust-journey",
         "runtime-v2-log-viewer-frontend-journey",
+        "runtime-log-browser",
         "error-dialog-browser"
       ]
     },
@@ -764,7 +765,7 @@
     },
     {
       "id": "runtime-v2-tts-python-journey",
-      "description": "验证 Plugin-only TTS cutover、Provider 生命周期、兼容迁移、语音留存与 Core 授权纵向链",
+      "description": "验证 TTS Provider 生命周期、阻塞等待、历史语音留存与重听",
       "argv": [
         "{python}",
         "-m",
@@ -772,7 +773,7 @@
         "tests/unit/test_tts_architecture.py",
         "tests/unit/test_tts_job_lifecycle.py",
         "tests/unit/test_voice_recording_store.py",
-        "tests/unit/test_chat_history_entry_id.py",
+        "tests/unit/test_speech_host.py",
         "tests/unit/test_core_host_tts.py",
         "tests/unit/test_tts_runtime_v4.py",
         "tests/unit/test_gpt_sovits_plugin.py",
@@ -789,7 +790,7 @@
     },
     {
       "id": "runtime-v2-tts-rust-journey",
-      "description": "验证 opaque 音频门禁、一次消费、WAV 校验与 generation containment",
+      "description": "验证播放文件的目录边界、一次消费和解码错误",
       "argv": [
         "cargo",
         "test",
@@ -991,6 +992,13 @@
       "env": {
         "NO_COLOR": "1"
       }
+    },
+    {
+      "id": "runtime-log-browser",
+      "description": "验证损坏记录的渲染、组合搜索与日志目录入口",
+      "argv": ["{python}", "desktop/frontend/tests/runtime-log.journey.py"],
+      "timeout_seconds": 120,
+      "env": {"NO_COLOR": "1"}
     },
     {
       "id": "error-dialog-browser",

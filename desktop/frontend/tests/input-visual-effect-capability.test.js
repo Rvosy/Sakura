@@ -82,3 +82,15 @@ test("solid remains selectable when both native visual effects are unavailable",
     ["liquid_glass", true],
   ]);
 });
+
+test("new status names and optional reasons do not disable healthy settings", () => {
+  const manifest = validateCapabilityManifest({
+    schemaVersion: 1, windowGeneration: 1, sections: {
+      good: {status: "available", apiKeyHelp: true}, partial: {status: "future", features: {one: "future"}}, broken: null,
+    },
+  });
+  assert.deepEqual(manifest.availableSections, ["good"]);
+  assert.equal(manifest.sections.partial.status, "unavailable");
+  assert.equal(manifest.sections.partial.features.one, "unavailable");
+  assert.deepEqual(manifest.unavailableReasons, {});
+});

@@ -44,7 +44,7 @@ def setup_host(tmp_path, *, gate_at=None, reply=None):
         assistant=SimpleNamespace(run_turn=run_turn, commit_result=lambda commit: commit(), release=release))
     timeline = TimelineStore(tmp_path / "timeline.sqlite3")
     timeline.initialize()
-    boundary = RealChatBoundary("generation", "credential", tmp_path,
+    boundary = RealChatBoundary("generation", tmp_path,
         session_provider=lambda: session, timeline_store=timeline,
         plugin_application_provider=lambda: SimpleNamespace(emit_event=lambda *args: facts.append(args)),
         segment_authorizer=lambda **kwargs: speech.append(kwargs))

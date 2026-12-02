@@ -46,7 +46,7 @@ def run():
                     for i in range(count)
                 ])
             current = ["sakura"]
-            boundary = HistoryBoundary("generation", "credential", root, character_provider=lambda: current[0])
+            boundary = HistoryBoundary("generation", root, character_provider=lambda: current[0])
 
             def invoke(_source, command, args=None):
                 if command == "history_bootstrap":

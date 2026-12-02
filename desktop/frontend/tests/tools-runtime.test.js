@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createToolsController } from "../settings/tools-runtime.js";
+import { createToolsController, validateToolsSnapshot } from "../settings/tools-runtime.js";
 
 function snapshot(coreGenerationId = "generation-a", overrides = {}) {
   return {
@@ -139,3 +139,9 @@ for (const unfinishedValue of ["", "99"]) {
     assert.equal(controller.isDirty(), false);
   });
 }
+
+test("extended and incomplete settings snapshots remain usable", () => {
+  const result = validateToolsSnapshot(snapshot("generation-a", { future: true,
+    runtimeLimits: { maxToolCallsPerStep: 99, maxToolCallsPerTurn: -1, extra: 1 } }));
+  assert.deepEqual(result.runtimeLimits, { maxAgentStepsPerTurn: 4, maxToolCallsPerStep: 10, maxToolCallsPerTurn: 10 });
+});

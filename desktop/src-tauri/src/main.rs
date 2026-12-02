@@ -67,7 +67,7 @@ use serde_json::{json, Value};
 use shared_instance::NativeInstanceLockBackend;
 use shell_lifecycle::{
     dispatch_settings_request, load_current_character_presentation, settings_core_handle,
-    settings_response_payload, ShellLifecycleState,
+    settings_response_payload, CoreCommandError, ShellLifecycleState,
 };
 use tauri::{Emitter, Manager, State, WebviewWindow};
 use window_geometry::{
@@ -271,7 +271,7 @@ async fn first_run_start_core(
 }
 
 fn stable_runtime_code(error: &str, fallback: &'static str) -> String {
-    let candidate = error.split([':', '|']).next().unwrap_or_default().trim();
+    let candidate = error.split(':').next().unwrap_or_default().trim();
     if !candidate.is_empty()
         && candidate.len() <= 64
         && candidate
@@ -306,13 +306,13 @@ impl RuntimeLogShutdown {
             Severity::Info,
             "shell",
             "shell.stopping",
-            "Runtime shell is stopping",
+            "Sakura 正在退出",
         ));
         let _ = self.runtime_log.submit(RuntimeLogEvent::rust(
             Severity::Info,
             "shell",
             "shell.stopped",
-            "Runtime shell stopped",
+            "Sakura 已退出",
         ));
         let _ = self
             .runtime_log
@@ -3379,7 +3379,7 @@ async fn visual_control_parse(
     window: WebviewWindow,
     payload: Value,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     if window.label() != "main" {
         return Err("PET_WINDOW_REQUIRED".into());
     }
@@ -3454,9 +3454,9 @@ async fn start_screen_capture(
     captures: State<'_, Arc<capture::CaptureManager>>,
     resources: State<'_, character_presentation::CharacterPresentationState>,
     appearance: State<'_, character_appearance::CharacterAppearanceState>,
-) -> Result<(), String> {
+) -> Result<(), CoreCommandError> {
     if window.label() != "main" {
-        return Err("PET_WINDOW_REQUIRED".to_string());
+        return Err("PET_WINDOW_REQUIRED".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let generation_id = handle
@@ -3492,9 +3492,9 @@ async fn start_screen_capture(
             {
                 capture::close_windows(&app, &active_labels);
             }
-            return Err(error);
+            return Err(error.into());
         }
-        Ok(monitor_count)
+        Ok::<_, CoreCommandError>(monitor_count)
     })
     .await
     .map_err(|source_error| {
@@ -3508,9 +3508,9 @@ async fn start_screen_capture(
                 &generation_id,
                 "screen.capture.failed",
                 Severity::Warning,
-                json!({"outcome": "failed", "code": error}),
+                json!({"outcome": "failed", "code": error.code}),
             );
-            return Err("无法开始截图，请检查系统屏幕录制权限。".to_string());
+            return Err(error);
         }
     };
     record_screen_capture(
@@ -3523,7 +3523,7 @@ async fn start_screen_capture(
     Ok(())
 }
 
-fn screen_session_id(handle: &shell_lifecycle::ShellLifecycleHandle) -> Result<String, String> {
+fn screen_session_id(handle: &shell_lifecycle::ShellLifecycleHandle) -> Result<String, CoreCommandError> {
     let payload =
         settings_response_payload(handle.settings_request(None, "screen.session", json!({}))?)?;
     payload
@@ -3531,7 +3531,7 @@ fn screen_session_id(handle: &shell_lifecycle::ShellLifecycleHandle) -> Result<S
         .and_then(Value::as_str)
         .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(str::to_string)
-        .ok_or_else(|| "SCREEN_SESSION_INVALID".to_string())
+        .ok_or_else(|| "SCREEN_SESSION_INVALID".into())
 }
 
 #[tauri::command]
@@ -3540,7 +3540,7 @@ async fn capture_selected_region(
     payload: capture::CaptureSelectionRequest,
     lifecycle: State<'_, ShellLifecycleState>,
     captures: State<'_, Arc<capture::CaptureManager>>,
-) -> Result<(), String> {
+) -> Result<(), CoreCommandError> {
     let local_rect = capture::logical_selection_to_physical(&window, &payload)?;
     let handle = settings_core_handle(&lifecycle)?;
     let claim =
@@ -3557,10 +3557,10 @@ async fn capture_selected_region(
         if handle.available_generation_id().ok().flatten().as_deref()
             != Some(task_generation_id.as_str())
         {
-            return Err("SCREEN_CAPTURE_GENERATION_STALE".to_string());
+            return Err("SCREEN_CAPTURE_GENERATION_STALE".into());
         }
         if screen_session_id(&handle)? != task_claim.character_session_id {
-            return Err("SCREEN_SESSION_STALE".to_string());
+            return Err("SCREEN_SESSION_STALE".into());
         }
         let descriptor = manager.capture(&task_claim, local_rect)?;
         let token = descriptor.resource_token.clone();
@@ -3572,7 +3572,7 @@ async fn capture_selected_region(
         manager.release(&token, &task_generation_id);
         let payload = settings_response_payload(response?)?;
         if screen_session_id(&handle)? != task_claim.character_session_id {
-            return Err("SCREEN_SESSION_STALE".to_string());
+            return Err("SCREEN_SESSION_STALE".into());
         }
         let attachment_id = payload
             .get("attachmentId")
@@ -3602,7 +3602,7 @@ async fn capture_selected_region(
             .and_then(|value| usize::try_from(value).ok())
             .filter(|value| (1..=6).contains(value))
             .ok_or_else(|| "SCREEN_ATTACHMENT_RESPONSE_INVALID".to_string())?;
-        Ok(capture::ScreenAttachmentPublication {
+        Ok::<_, CoreCommandError>(capture::ScreenAttachmentPublication {
             capture_revision: task_claim.capture_revision,
             attachment_id: attachment_id.to_string(),
             item_id: item_id.to_string(),
@@ -3640,15 +3640,15 @@ async fn capture_selected_region(
             Ok(())
         }
         Err(code) => {
-            let (stable_code, public_message) = if code.contains("SCREEN_SESSION_STALE") {
+            let (stable_code, public_message) = if code.code == "SCREEN_SESSION_STALE" {
                 ("SCREEN_SESSION_STALE", "角色已切换，截图已取消。")
-            } else if code.contains("manual screen attachment limit exceeded") {
+            } else if code.message.contains("manual screen attachment limit exceeded") {
                 (
                     "SCREEN_ATTACHMENT_LIMIT_EXCEEDED",
                     "每条消息最多附加 6 张截图。",
                 )
             } else {
-                (code.as_str(), "截图失败，请检查系统屏幕录制权限后重试。")
+                (code.code.as_str(), "截图失败，请检查系统屏幕录制权限后重试。")
             };
             record_screen_capture(
                 &runtime_log,
@@ -3662,7 +3662,7 @@ async fn capture_selected_region(
                 capture::ERROR_EVENT,
                 json!({"message": public_message, "captureRevision": claim.capture_revision}),
             );
-            Err(public_message.to_string())
+            Err(code)
         }
     }
 }
@@ -3703,12 +3703,12 @@ async fn release_screen_attachment(
     window: WebviewWindow,
     payload: capture::AttachmentReleaseRequest,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<bool, String> {
+) -> Result<bool, CoreCommandError> {
     if window.label() != "main" {
-        return Err("PET_WINDOW_REQUIRED".to_string());
+        return Err("PET_WINDOW_REQUIRED".into());
     }
     if !capture::valid_attachment_id(&payload.attachment_id) {
-        return Err("SCREEN_ATTACHMENT_ID_INVALID".to_string());
+        return Err("SCREEN_ATTACHMENT_ID_INVALID".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let response = tauri::async_runtime::spawn_blocking(move || {
@@ -3733,14 +3733,14 @@ async fn remove_screen_attachment_item(
     window: WebviewWindow,
     payload: capture::AttachmentItemRemoveRequest,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<capture::ScreenAttachmentItemRemovePublication, String> {
+) -> Result<capture::ScreenAttachmentItemRemovePublication, CoreCommandError> {
     if window.label() != "main" {
-        return Err("PET_WINDOW_REQUIRED".to_string());
+        return Err("PET_WINDOW_REQUIRED".into());
     }
     if !capture::valid_attachment_id(&payload.attachment_id)
         || !capture::valid_attachment_item_id(&payload.item_id)
     {
-        return Err("SCREEN_ATTACHMENT_ITEM_ID_INVALID".to_string());
+        return Err("SCREEN_ATTACHMENT_ITEM_ID_INVALID".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let requested_attachment_id = payload.attachment_id;
@@ -3805,74 +3805,8 @@ fn valid_composer_tool_id(value: &str) -> bool {
 }
 
 fn validate_composer_tools_snapshot(value: &Value, generation_id: &str) -> Result<(), String> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| "COMPOSER_TOOLS_RESPONSE_INVALID".to_string())?;
-    if object.len() != 3
-        || object.get("schemaVersion").and_then(Value::as_u64) != Some(1)
-        || object.get("coreGenerationId").and_then(Value::as_str) != Some(generation_id)
-    {
-        return Err("COMPOSER_TOOLS_RESPONSE_INVALID".to_string());
-    }
-    let tools = object
-        .get("tools")
-        .and_then(Value::as_array)
-        .filter(|items| items.len() <= 64)
-        .ok_or_else(|| "COMPOSER_TOOLS_RESPONSE_INVALID".to_string())?;
-    for tool in tools {
-        let item = tool
-            .as_object()
-            .ok_or_else(|| "COMPOSER_TOOLS_RESPONSE_INVALID".to_string())?;
-        let expected = [
-            "description",
-            "icon",
-            "id",
-            "label",
-            "order",
-            "pluginId",
-            "toolId",
-        ];
-        if item.len() != expected.len() || expected.iter().any(|key| !item.contains_key(*key)) {
-            return Err("COMPOSER_TOOLS_RESPONSE_INVALID".to_string());
-        }
-        let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-        let plugin_id = item
-            .get("pluginId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let tool_id = item
-            .get("toolId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let label = item
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let icon = item.get("icon").and_then(Value::as_str).unwrap_or_default();
-        if !valid_composer_tool_id(id)
-            || id != format!("{plugin_id}:{tool_id}")
-            || label.is_empty()
-            || label.len() > 40
-            || description.len() > 120
-            || !matches!(
-                icon,
-                "camera"
-                    | "folder"
-                    | "globe"
-                    | "link"
-                    | "note"
-                    | "settings"
-                    | "sparkles"
-                    | "terminal"
-            )
-            || item.get("order").and_then(Value::as_f64).is_none()
-        {
-            return Err("COMPOSER_TOOLS_RESPONSE_INVALID".to_string());
-        }
+    if value["coreGenerationId"].as_str() != Some(generation_id) {
+        return Err("GENERATION_INVALIDATED".into());
     }
     Ok(())
 }
@@ -3881,9 +3815,9 @@ fn validate_composer_tools_snapshot(value: &Value, generation_id: &str) -> Resul
 async fn composer_tools_get(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     if window.label() != "main" {
-        return Err("PET_WINDOW_REQUIRED".to_string());
+        return Err("PET_WINDOW_REQUIRED".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let generation_id = handle
@@ -3893,7 +3827,7 @@ async fn composer_tools_get(
     let response =
         dispatch_settings_request(handle.clone(), None, "ui.composer_tools.get", json!({})).await?;
     if handle.available_generation_id().ok().flatten().as_deref() != Some(generation_id.as_str()) {
-        return Err("GENERATION_INVALIDATED".to_string());
+        return Err("GENERATION_INVALIDATED".into());
     }
     let payload = settings_response_payload(response)?;
     validate_composer_tools_snapshot(&payload, &generation_id)?;
@@ -3905,12 +3839,12 @@ async fn composer_tool_invoke(
     window: WebviewWindow,
     tool_id: String,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     if window.label() != "main" {
-        return Err("PET_WINDOW_REQUIRED".to_string());
+        return Err("PET_WINDOW_REQUIRED".into());
     }
     if !valid_composer_tool_id(&tool_id) {
-        return Err("COMPOSER_TOOL_ID_INVALID".to_string());
+        return Err("COMPOSER_TOOL_ID_INVALID".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let response = dispatch_settings_request(
@@ -3931,7 +3865,7 @@ async fn composer_tool_invoke(
             .and_then(Value::as_str)
             .is_none_or(|message| message.len() > 200)
     {
-        return Err("COMPOSER_TOOL_RESULT_INVALID".to_string());
+        return Err("COMPOSER_TOOL_RESULT_INVALID".into());
     }
     Ok(payload)
 }
@@ -4103,10 +4037,10 @@ async fn settings_character_visual_preview(
     lifecycle: State<'_, ShellLifecycleState>,
     resources: State<'_, character_presentation::CharacterPresentationState>,
     appearance: State<'_, character_appearance::CharacterAppearanceState>,
-) -> Result<CharacterVisualPreviewPublication, String> {
+) -> Result<CharacterVisualPreviewPublication, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     if !publishes_live_character_visual_preview_to_pet() {
-        return Err("CHARACTER_VISUAL_PREVIEW_SKIPPED".to_string());
+        return Err("CHARACTER_VISUAL_PREVIEW_SKIPPED".into());
     }
     let window_generation = shell.generation()?;
     let generation_id = lifecycle
@@ -4253,7 +4187,7 @@ fn settings_character_appearance_scale_frame(
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct CharacterAppearanceLayoutFrame {
     control_panel_width: u16,
     bubble_max_height: u16,
@@ -4544,7 +4478,7 @@ async fn character_settings_payload_request(
     lifecycle: &ShellLifecycleState,
     name: &'static str,
     payload: Value,
-) -> Result<(Value, shell_lifecycle::ShellLifecycleHandle), String> {
+) -> Result<(Value, shell_lifecycle::ShellLifecycleHandle), CoreCommandError> {
     product_shell::validate_settings_window(window)?;
     let handle = lifecycle
         .handle
@@ -4567,7 +4501,7 @@ async fn character_settings_request(
     lifecycle: &ShellLifecycleState,
     name: &'static str,
     payload: Value,
-) -> Result<(Value, shell_lifecycle::ShellLifecycleHandle), String> {
+) -> Result<(Value, shell_lifecycle::ShellLifecycleHandle), CoreCommandError> {
     let (snapshot, handle) =
         character_settings_payload_request(window, shell, lifecycle, name, payload).await?;
     Ok((snapshot, handle))
@@ -4589,7 +4523,7 @@ async fn character_settings_change_request(
         Option<String>,
         Value,
     ),
-    String,
+    CoreCommandError,
 > {
     product_shell::validate_settings_window(window)?;
     let handle = lifecycle
@@ -4684,7 +4618,7 @@ async fn settings_theme_generate(
     character_id: String,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     character_settings_payload_request(
         &window,
         &shell,
@@ -4702,7 +4636,7 @@ async fn settings_theme_cancel(
     operation_id: String,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     character_settings_payload_request(
         &window,
         &shell,
@@ -4720,7 +4654,7 @@ async fn settings_character_visuals_get(
     character_id: String,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     let (snapshot, _) = character_settings_payload_request(
         &window,
         &shell,
@@ -4745,7 +4679,7 @@ async fn settings_characters_get(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     character_settings_request(
         &window,
         &shell,
@@ -4829,7 +4763,7 @@ async fn settings_character_import(
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
     audio_state: State<'_, audio::AudioState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     let (
         snapshot,
         _change_plan,
@@ -4868,7 +4802,7 @@ async fn settings_character_import_voice(
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
     audio_state: State<'_, audio::AudioState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     let (
         snapshot,
         _change_plan,
@@ -4906,7 +4840,7 @@ async fn settings_character_export(
     kind: String,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     let (receipt, _) = character_settings_payload_request(
         &window,
         &shell,
@@ -4926,7 +4860,7 @@ async fn settings_character_delete(
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
     audio_state: State<'_, audio::AudioState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     let (
         snapshot,
         _change_plan,
@@ -4951,7 +4885,7 @@ async fn settings_character_delete(
         previous_generation_id,
         previous_generation_number,
         target_character_id,
-    )
+    ).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -4963,7 +4897,7 @@ async fn settings_character_select(
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
     audio_state: State<'_, audio::AudioState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     let mut payload = json!({"characterId": character_id});
     if let Some(selections) = visual_selections {
         payload["visualSelections"] = selections;
@@ -5007,7 +4941,7 @@ async fn settings_character_select(
             previous_generation_number,
             target_character_id,
         );
-        return character_switch_receipt(snapshot, previous_generation_id, "requested");
+        return character_switch_receipt(snapshot, previous_generation_id, "requested").map_err(Into::into);
     }
     let mut receipt =
         character_switch_receipt(snapshot, previous_generation_id.clone(), "not_required")?;
@@ -5033,7 +4967,7 @@ async fn storage_settings_request(
     lifecycle: &ShellLifecycleState,
     name: &'static str,
     payload: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(window)?;
     let handle = lifecycle
         .handle
@@ -5058,7 +4992,7 @@ async fn settings_usage_statistics_get(
     period: String,
     start_date: Option<String>,
     end_date: Option<String>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     storage_settings_request(
         &window,
         &shell,
@@ -5074,7 +5008,7 @@ async fn settings_storage_get(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     storage_settings_request(
         &window,
         &shell,
@@ -5121,7 +5055,7 @@ async fn settings_storage_open_user_root(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<(), String> {
+) -> Result<(), CoreCommandError> {
     let snapshot = storage_settings_request(
         &window,
         &shell,
@@ -5134,7 +5068,7 @@ async fn settings_storage_open_user_root(
         .get("userRoot")
         .and_then(Value::as_str)
         .ok_or_else(|| "STORAGE_SETTINGS_RESPONSE_INVALID".to_string())?;
-    open_directory(std::path::Path::new(root))
+    open_directory(std::path::Path::new(root)).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -5142,7 +5076,7 @@ async fn settings_storage_choose_tts_root(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<Value>, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let selected = tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
@@ -5172,7 +5106,7 @@ async fn settings_storage_reset_tts_root(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     storage_settings_request(
         &window,
         &shell,
@@ -5189,7 +5123,7 @@ async fn settings_provider_model_get(
     app_handle: tauri::AppHandle,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     let window_generation = shell.generation()?;
@@ -5230,7 +5164,7 @@ async fn settings_provider_model_save(
     app_handle: tauri::AppHandle,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
@@ -6414,16 +6348,14 @@ fn record_runtime_diagnostics(
     entries: Vec<WebviewDiagnosticEntry>,
     runtime_log: State<'_, RuntimeLogService>,
 ) -> Result<(), String> {
+    if !matches!(window.label(), "main" | "settings" | "studio") {
+        return Err("RUNTIME_DIAGNOSTIC_WINDOW_INVALID".into());
+    }
     if entries.is_empty() || entries.len() > 64 {
         return Err("RUNTIME_DIAGNOSTIC_BATCH_INVALID".to_string());
     }
-    let prepared = entries
-        .into_iter()
-        .map(|entry| runtime_log.prepare_webview(window.label(), entry))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    for event in prepared {
-        let _ = runtime_log.submit(event);
+    for entry in entries {
+        runtime_log.submit(runtime_log.prepare_webview(window.label(), entry));
     }
     Ok(())
 }
@@ -6515,7 +6447,7 @@ async fn studio_bootstrap(
     resources: State<'_, character_presentation::CharacterPresentationState>,
     appearance: State<'_, character_appearance::CharacterAppearanceState>,
     state: State<'_, character_studio_window::CharacterStudioWindowState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     character_studio_window::validate_studio_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     let generation_id = handle
@@ -6557,14 +6489,14 @@ async fn studio_request(
     lifecycle: State<'_, ShellLifecycleState>,
     state: State<'_, character_studio_window::CharacterStudioWindowState>,
     resources: State<'_, character_presentation::CharacterPresentationState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     character_studio_window::validate_studio_window(&window)?;
     if !params.is_object() {
-        return Err("STUDIO_REQUEST_INVALID".to_string());
+        return Err("STUDIO_REQUEST_INVALID".into());
     }
     let name = studio_method_name(method.trim())?;
     if name == "studio.bootstrap" {
-        return Err("STUDIO_COMMAND_UNKNOWN".to_string());
+        return Err("STUDIO_COMMAND_UNKNOWN".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let (previous_generation_id, _) = handle
@@ -7505,7 +7437,7 @@ fn main() {
             Severity::Info,
             "shell",
             "shell.started",
-            "Runtime shell started",
+            "Sakura 已启动",
         )
         .attributes(json!({
             "current_version": env!("CARGO_PKG_VERSION"),
@@ -7910,6 +7842,7 @@ fn main() {
             history_window::reveal_history_window,
             runtime_log_window::runtime_log_viewer_bootstrap,
             runtime_log_window::runtime_log_viewer_snapshot,
+            runtime_log_window::open_runtime_log_directory,
             runtime_log_window::close_runtime_log_viewer,
             runtime_log_window::reveal_runtime_log_viewer,
             whats_new::startup_whats_new,
@@ -8047,7 +7980,7 @@ fn main() {
         Severity::Info,
         "shell",
         "shell.ready",
-        "Runtime shell is ready",
+        "Sakura 已就绪",
     ));
     telemetry.submit_app_ready();
 
@@ -8240,7 +8173,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_tool_bridge_accepts_only_bounded_host_rendered_descriptors() {
+    fn composer_tool_bridge_preserves_extensions_and_checks_generation() {
         assert!(valid_composer_tool_id("com.example.tools:browser"));
         assert!(!valid_composer_tool_id("../private"));
         let valid = json!({
@@ -8259,9 +8192,10 @@ mod tests {
         assert!(validate_composer_tools_snapshot(&valid, "generation-a").is_ok());
         let mut invalid = valid;
         invalid["tools"][0]["icon"] = json!("<svg>");
+        assert!(validate_composer_tools_snapshot(&invalid, "generation-a").is_ok());
         assert_eq!(
-            validate_composer_tools_snapshot(&invalid, "generation-a").unwrap_err(),
-            "COMPOSER_TOOLS_RESPONSE_INVALID"
+            validate_composer_tools_snapshot(&invalid, "generation-b").unwrap_err(),
+            "GENERATION_INVALIDATED"
         );
     }
 

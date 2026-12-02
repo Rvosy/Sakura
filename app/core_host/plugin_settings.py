@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import json
 import threading
 from time import perf_counter
@@ -75,14 +74,12 @@ class PluginSettingsBoundary:
     def __init__(
         self,
         generation_id: str,
-        generation_credential: str,
         roots: RuntimeRoots | Path,
         *,
         application_provider: Callable[[], object | None] | None = None,
         initialization_failed: Callable[[], bool] | None = None,
     ) -> None:
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._roots = coerce_runtime_roots(roots)
         self._user_root = self._roots.user_root
         self._application_provider = application_provider
@@ -91,12 +88,7 @@ class PluginSettingsBoundary:
         self._install_locks: dict[str, threading.Lock] = {}
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
-        supplied = request.get("generationCredential")
-        if (
-            request.get("generationId") != self._generation_id
-            or not isinstance(supplied, str)
-            or not hmac.compare_digest(supplied, self._generation_credential)
-        ):
+        if request.get("generationId") != self._generation_id:
             raise RuntimeError("GENERATION_IDENTITY_MISMATCH")
         try:
             payload = request.get("payload")
@@ -158,7 +150,6 @@ class PluginSettingsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=2,
                 payload=result,
             )
@@ -172,7 +163,6 @@ class PluginSettingsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=2,
                 error=error.public_error(),
             )

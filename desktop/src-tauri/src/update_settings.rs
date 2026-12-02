@@ -1,3 +1,4 @@
+use crate::shell_lifecycle::CoreCommandError;
 use std::{
     error::Error as StdError,
     ffi::OsString,
@@ -1409,9 +1410,9 @@ pub(crate) async fn chat_update_announce(
     on_event: tauri::ipc::Channel<chat_bridge::ChatEventPublication>,
     lifecycle: State<'_, ShellLifecycleState>,
     coordinator: State<'_, UpdateCoordinator>,
-) -> Result<chat_bridge::ChatSendPublication, String> {
+) -> Result<chat_bridge::ChatSendPublication, CoreCommandError> {
     if window.label() != "main" {
-        return Err("PET_WINDOW_REQUIRED".to_string());
+        return Err("PET_WINDOW_REQUIRED".into());
     }
     if !coordinator.preferences()?.auto_check_enabled {
         return Err("UPDATE_ANNOUNCEMENT_NOT_PENDING".into());
@@ -1455,7 +1456,7 @@ pub(crate) async fn chat_update_announce(
         .await
         .map_err(|source_error| {
             crate::runtime_log::diagnostic_error("CHAT_DISPATCH_ABORTED", source_error)
-        })?
+        })?.map_err(Into::into)
 }
 
 #[tauri::command]

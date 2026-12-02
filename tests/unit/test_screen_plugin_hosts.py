@@ -118,7 +118,7 @@ def test_plugin_turn_uses_real_chat_admission_timeline_and_output(tmp_path, noti
     session = Session(character=SimpleNamespace(id="character", display_name="测试角色"), assistant=assistant)
     timeline = TimelineStore(tmp_path / "timeline.sqlite3")
     timeline.initialize()
-    boundary = RealChatBoundary("generation", "credential", tmp_path, session_provider=lambda: session, timeline_store=timeline)
+    boundary = RealChatBoundary("generation", tmp_path, session_provider=lambda: session, timeline_store=timeline)
     screen = captured_screen(lambda: boundary.current_host_state()["sessionId"])
     events, terminal = [], threading.Event()
     def emit(name, payload):
@@ -229,7 +229,7 @@ def test_plugin_disabling_settings_cancels_accepted_and_inflight_submission(disa
 
 def test_manual_interaction_clears_plugin_batch_even_when_cancelled_without_history(tmp_path):
     session = Session(character=SimpleNamespace(id="character", display_name="测试角色"), assistant=Assistant())
-    boundary = RealChatBoundary("generation", "credential", tmp_path, session_provider=lambda: session)
+    boundary = RealChatBoundary("generation", tmp_path, session_provider=lambda: session)
     now, released, sent = [0.0], [], []
     runtime = ScreenAwarenessRuntime(
         SimpleNamespace(capture=lambda _: {"resourceId": "old-image", "capturedAt": "2026-10-05T00:00:00Z"}, release=released.append),
@@ -281,7 +281,7 @@ def test_scope_revocation_cancels_active_plugin_turn_without_late_output(tmp_pat
     session = Session(character=SimpleNamespace(id="character", display_name="测试角色"), assistant=assistant)
     timeline = TimelineStore(tmp_path / "timeline.sqlite3")
     timeline.initialize()
-    boundary = RealChatBoundary("generation", "credential", tmp_path, session_provider=lambda: session, timeline_store=timeline)
+    boundary = RealChatBoundary("generation", tmp_path, session_provider=lambda: session, timeline_store=timeline)
     screen = captured_screen(lambda: boundary.current_host_state()["sessionId"])
     events = []
     host = ChatHost(boundary_provider=lambda: boundary, screen_host=screen,
@@ -332,7 +332,7 @@ def test_capture_session_invalidation_does_not_wait_for_boundary_reader():
 def test_scope_revocation_during_admission_abandons_reservation(tmp_path):
     entered, finish = threading.Event(), threading.Event()
     session = Session(character=SimpleNamespace(id="character", display_name="测试角色"), assistant=Assistant())
-    boundary = RealChatBoundary("generation", "credential", tmp_path, session_provider=lambda: session, timeline_store=object())
+    boundary = RealChatBoundary("generation", tmp_path, session_provider=lambda: session, timeline_store=object())
     original = boundary.reserve_plugin_message
     def reserve(*args, **kwargs):
         entered.set()

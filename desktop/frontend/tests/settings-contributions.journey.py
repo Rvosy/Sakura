@@ -273,9 +273,9 @@ def run():
             app = PluginApplicationHost(roots, 'journey', ToolRegistry())
             try:
                 app.start(); assert app.wait_until_loaded(timeout=10)
-                boundary = PluginSettingsBoundary('journey', 'a'*32, roots, application_provider=lambda:app)
+                boundary = PluginSettingsBoundary('journey', roots, application_provider=lambda:app)
                 # Same neutral model boundary used by the desktop transport.
-                model_boundary = ProviderSettingsBoundary('journey', 'a'*32, roots.user_root, plugin_application_provider=lambda:app)
+                model_boundary = ProviderSettingsBoundary('journey', roots.user_root, plugin_application_provider=lambda:app)
                 writes = []
                 def invoke(command, params=None):
                     params = params or {}

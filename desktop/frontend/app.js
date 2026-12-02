@@ -65,7 +65,6 @@ import {
   normalizeLayoutAdjustments,
   PRODUCT_LAYOUT_STATE,
   samePetSurfaceGeometry,
-  validateLayoutContract,
 } from "./pet/layout.js";
 import {
   createCharacterVisualPreviewSessionController,
@@ -268,7 +267,7 @@ const inputFocus = createInputFocusController({
 
 const contractResponse = await fetch("./pet/layout-contract.json", { cache: "no-store" });
 if (!contractResponse.ok) throw new Error("failed to load pet layout contract");
-const contract = validateLayoutContract(await contractResponse.json());
+const contract = await contractResponse.json();
 let productLayout = computePetLayout(contract, PRODUCT_LAYOUT_STATE);
 const initialLayoutRevision = await invoke("current_pet_layout_revision");
 let layoutInitialized = false;

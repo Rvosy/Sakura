@@ -3,13 +3,13 @@ const SNAPSHOT_KEYS = ["schemaVersion", "state", "reasonCode", "plugins", "windo
 function clone(value) { return structuredClone(value); }
 
 function transitionError(error) {
-  const message = String(error?.message || error || "");
+  const message = String(error?.code || error?.message || error || "");
   return ["SETTINGS_CORE_GENERATION_MISMATCH", "SETTINGS_CORE_UNAVAILABLE", "CORE_RESTART", "CORE_GENERATION"]
     .some((code) => message.includes(code));
 }
 
 function uncertainManagementError(error) {
-  const message = String(error?.message || error || "");
+  const message = String(error?.code || error?.message || error || "");
   return transitionError(error) || [
     "SETTINGS_REQUEST_ABORTED",
     "TRANSPORT_", "PLUGIN_INSTALL_ROLLBACK_FAILED", "PLUGIN_INSTALL_RECOVERY_FAILED",

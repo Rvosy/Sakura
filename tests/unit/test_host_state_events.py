@@ -7,7 +7,7 @@ from app.core_host.real_chat import ChatTurnInput, RealChatBoundary
 
 def test_chat_state_notifications_cover_core_desktop_and_session_changes(tmp_path):
     session = SimpleNamespace(character=SimpleNamespace(id="character", display_name="角色"))
-    boundary = RealChatBoundary("generation", "credential", tmp_path, session_provider=lambda: session)
+    boundary = RealChatBoundary("generation", tmp_path, session_provider=lambda: session)
     events = []
     host = ChatHost(boundary_provider=lambda: boundary, screen_host=None,
                     emit_callback=lambda *_: None, notify_callback=lambda name, value: events.append((name, value)))

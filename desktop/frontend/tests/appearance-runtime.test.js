@@ -156,12 +156,21 @@ test("expanded bubble bounds survive settings and pet publication validation", (
     characterId: presentation.characterId,
     values: validateAppearanceValues(draft, limits),
   }, presentation);
+  const upgraded = validate({ bubbleMaxHeight: 450, themeTokens: { primary: "#ABCDEF", text: "broken", extra: true },
+    bubbleAutoExpand: 1, visualEffectMode: "future" });
+  assert.equal(upgraded.bubbleMaxHeight, 400);
+  assert.equal(upgraded.visualEffectMode, "solid");
+  assert.equal(upgraded.themeTokens.primary, "#abcdef");
+  assert.equal(upgraded.themeTokens.text, "#27445a");
+  assert.equal(Object.keys(upgraded.themeTokens).length, 11);
+  assert.equal(upgraded.speechFontSize, 19);
+  assert.equal(upgraded.bubbleAutoExpand, true);
   for (const offset of [-400, 400]) {
     const draft = { ...values, bubbleMaxHeight: 400, inputBarOffset: 400, controlPanelVerticalOffset: offset };
     assert.deepEqual(validate(draft), draft);
   }
   for (const [field, value] of [["bubbleMaxHeight", 401], ["inputBarOffset", 401], ["controlPanelVerticalOffset", -401], ["controlPanelVerticalOffset", 401]]) {
-    assert.throws(() => validate({ ...values, [field]: value }));
+    assert.equal(validate({ ...values, [field]: value })[field], Math.sign(value) * 400);
   }
 });
 

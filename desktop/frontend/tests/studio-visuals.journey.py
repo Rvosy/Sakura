@@ -54,7 +54,7 @@ def run():
             application = PluginApplicationHost(RuntimeRoots(distribution, user), "g", ToolRegistry())
             application.start()
             try:
-                boundary = CharacterStudioBoundary("g", "c", user, plugin_application_provider=lambda: application)
+                boundary = CharacterStudioBoundary("g", user, plugin_application_provider=lambda: application)
                 initial_resource_id = None
                 export_names = []
                 def invoke(command, params=None):

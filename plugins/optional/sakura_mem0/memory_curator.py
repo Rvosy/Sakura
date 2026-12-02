@@ -304,6 +304,7 @@ class MemoryCurator:
                     "error_type": exc.__class__.__name__,
                     "reason_code": "MEMORY_CURATION_SNAPSHOT_FAILED",
                 },
+                severity="error",
             )
             raise MemoryCurationError("MEMORY_CURATION_SNAPSHOT_FAILED") from exc
 
@@ -358,6 +359,7 @@ class MemoryCurator:
                     "reason_code": "MEMORY_CURATION_PARSE_FAILED",
                     "stage": "response_parse",
                 },
+                severity="warning",
             )
             repaired_raw = self.api_client.complete_raw(
                 system_prompt,
@@ -508,6 +510,7 @@ class MemoryCurator:
                             "Memory",
                             "跳过无效的记忆更新操作",
                             {"id": memory_id},
+                            severity="warning",
                         )
                         ignored += 1
                         continue
@@ -529,7 +532,7 @@ class MemoryCurator:
                     event_counts["UPDATE"] = event_counts.get("UPDATE", 0) + 1
                 elif action == "delete":
                     if memory_id not in existing_ids:
-                        log_event("Memory", "跳过无效的记忆删除操作", {"id": memory_id})
+                        log_event("Memory", "跳过无效的记忆删除操作", {"id": memory_id}, severity="warning")
                         ignored += 1
                         continue
                     self.memory_store.delete_memory({"id": memory_id})
@@ -548,6 +551,7 @@ class MemoryCurator:
                         "reason_code": "MEMORY_CURATION_WRITE_FAILED",
                         "stage": "memory_write",
                     },
+                    severity="error",
                 )
                 ignored += 1
                 if write_failure is None:

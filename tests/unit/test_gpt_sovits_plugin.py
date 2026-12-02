@@ -320,7 +320,6 @@ def test_real_gpt_sovits_provider_is_character_scoped_serial_and_core_consumed(
     session = SimpleNamespace(character=SimpleNamespace(id="alpha"))
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         root,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,

@@ -1,17 +1,12 @@
-const HEX = /^#[0-9a-f]{6}$/i;
-const THEME_KEYS = Object.freeze([
-  "primary",
-  "primaryHover",
-  "accent",
-  "text",
-  "secondaryText",
-  "mutedText",
-  "pageBackground",
-  "panelBackground",
-  "inputBackground",
-  "bubbleBackground",
-  "border",
-]);
+import { settingBoolean, clampSetting, settingLimits } from "../core/setting-values.js";
+import { FALLBACK_THEME_TOKENS, normalizeThemeTokens } from "../core/theme.js";
+
+const THEME_KEYS = Object.keys(FALLBACK_THEME_TOKENS);
+export const APPEARANCE_LIMITS = {
+  portraitScalePercent: [50, 150, 100], controlPanelWidth: [420, 860, 640], bubbleMaxHeight: [96, 400, 128],
+  controlPanelVerticalOffset: [-400, 400, 0], inputBarOffset: [0, 400, 0], speechFontSize: [10, 24, 19],
+  nameFontSize: [10, 20, 13], inputFontSize: [12, 20, 15],
+};
 const VISUAL_EFFECT_MODES = new Set(["solid", "gaussian_blur", "liquid_glass"]);
 
 export function createAppearanceMutationGuard() {
@@ -32,45 +27,24 @@ export function createAppearanceMutationGuard() {
 
 export function validateAppearancePublication(publication, presentation) {
   if (
-    publication?.schemaVersion !== 1
-    || publication.coreGenerationId !== presentation?.generationId
-    || publication.characterId !== presentation?.characterId
+    !presentation?.generationId || !presentation?.characterId
+    || publication?.coreGenerationId !== presentation.generationId
+    || publication.characterId !== presentation.characterId
   ) {
     throw new Error("APPEARANCE_IDENTITY_STALE");
   }
-  const values = publication.values;
-  for (const [field, minimum, maximum] of [
-    ["portraitScalePercent", 50, 150],
-    ["controlPanelWidth", 420, 860],
-    ["bubbleMaxHeight", 96, 400],
-    ["controlPanelVerticalOffset", -400, 400],
-    ["inputBarOffset", 0, 400],
-    ["speechFontSize", 10, 24],
-    ["nameFontSize", 10, 20],
-    ["inputFontSize", 12, 20],
-  ]) {
-    if (!Number.isSafeInteger(values?.[field]) || values[field] < minimum || values[field] > maximum) {
-      throw new Error(`APPEARANCE_FIELD_INVALID:${field}`);
-    }
-  }
-  if (
-    !values.themeTokens
-    || Object.keys(values.themeTokens).length !== THEME_KEYS.length
-    || THEME_KEYS.some((key) => !HEX.test(values.themeTokens[key] || ""))
-  ) {
-    throw new Error("APPEARANCE_THEME_INVALID");
-  }
-  if (!VISUAL_EFFECT_MODES.has(values.visualEffectMode)) {
-    throw new Error("APPEARANCE_FIELD_INVALID:visualEffectMode");
-  }
-  if (typeof values.bubbleAutoExpand !== "boolean") {
-    throw new Error("APPEARANCE_FIELD_INVALID:bubbleAutoExpand");
-  }
+  return validateAppearanceValues(publication.values, undefined, presentation.themeTokens);
+}
+
+export function validateAppearanceValues(values, limits, theme) {
+  const ranges = settingLimits(APPEARANCE_LIMITS, limits);
+  const numbers = Object.fromEntries(Object.entries(ranges).map(([field, range]) =>
+    [field, clampSetting(values?.[field], range)]));
   return Object.freeze({
-    ...values,
-    themeTokens: Object.freeze(
-      Object.fromEntries(THEME_KEYS.map((key) => [key, values.themeTokens[key].toLowerCase()])),
-    ),
+    ...numbers,
+    visualEffectMode: VISUAL_EFFECT_MODES.has(values?.visualEffectMode) ? values.visualEffectMode : "solid",
+    bubbleAutoExpand: settingBoolean(values?.bubbleAutoExpand),
+    themeTokens: normalizeThemeTokens(values?.themeTokens, theme),
   });
 }
 

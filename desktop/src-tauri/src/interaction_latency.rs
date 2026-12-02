@@ -5,10 +5,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::runtime_log::{RuntimeLogEvent, RuntimeLogService, Severity, Verbosity};
+use crate::runtime_log::{RuntimeLogEvent, RuntimeLogService, Severity};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct InteractionTraceContext {
     pub gesture_id: String,
     pub revision: u64,
@@ -33,7 +33,7 @@ impl InteractionTraceContext {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct FrontendTraceEntry {
     source: String,
     stage: String,
@@ -399,7 +399,6 @@ fn write_json_line(value: &serde_json::Value) {
             "interaction.latency.stage",
             "Interaction latency stage",
         )
-        .verbosity(Verbosity::Debug)
         .attributes(value.clone()),
     );
 }

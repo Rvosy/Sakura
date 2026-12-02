@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use tauri::{Emitter, State, WebviewWindow};
 
-use crate::{product_shell, ui_config::UiConfigRepository};
+use crate::{
+    product_shell,
+    ui_config::{setting_integer, UiConfigRepository},
+};
 
 pub const CHAT_TIMING_CHANGED_EVENT: &str = "sakura://chat-presentation-timing-changed";
 pub const SUBTITLE_LANGUAGE_CHANGED_EVENT: &str = "sakura://subtitle-language-changed";
@@ -25,7 +28,7 @@ const BUBBLE_AUTO_HIDE_DELAY_MIN: u16 = 1;
 const BUBBLE_AUTO_HIDE_DELAY_MAX: u16 = 120;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatPresentationTiming {
     pub subtitle_typing_interval_ms: u16,
     pub reply_segment_pause_ms: u16,
@@ -144,7 +147,7 @@ impl ChatPresentationTimingState {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct BubbleAutoHideSettings {
     pub auto_hide_enabled: bool,
     pub auto_hide_delay_seconds: u16,
@@ -281,32 +284,16 @@ fn bubble_settings_from_document(
     if !has_enabled && !has_delay {
         return Ok(None);
     }
-    let defaults = BubbleAutoHideSettings::default();
-    BubbleAutoHideSettings {
+    Ok(Some(BubbleAutoHideSettings {
         auto_hide_enabled: settings
             .get("bubble_auto_hide_enabled")
-            .map(|value| {
-                value
-                    .as_bool()
-                    .ok_or_else(|| "BUBBLE_AUTO_HIDE_FIELD_INVALID:autoHideEnabled".to_string())
-            })
-            .transpose()?
-            .unwrap_or(defaults.auto_hide_enabled),
-        auto_hide_delay_seconds: settings
-            .get("bubble_auto_hide_delay_seconds")
-            .map(|value| {
-                value
-                    .as_u64()
-                    .and_then(|number| u16::try_from(number).ok())
-                    .ok_or_else(|| {
-                        "BUBBLE_AUTO_HIDE_FIELD_INVALID:autoHideDelaySeconds".to_string()
-                    })
-            })
-            .transpose()?
-            .unwrap_or(defaults.auto_hide_delay_seconds),
-    }
-    .validate()
-    .map(Some)
+            .and_then(Value::as_bool)
+            .unwrap_or(BubbleAutoHideSettings::default().auto_hide_enabled),
+        auto_hide_delay_seconds: setting_integer(
+            &document["settings"]["bubble_auto_hide_delay_seconds"],
+            BubbleAutoHideLimits::default().auto_hide_delay_seconds,
+        ),
+    }))
 }
 
 fn bubble_settings_from_legacy(path: &Path) -> Result<BubbleAutoHideSettings, String> {
@@ -322,32 +309,23 @@ fn bubble_settings_from_legacy(path: &Path) -> Result<BubbleAutoHideSettings, St
             source_error,
         )
     })?;
-    let ui = document.get("ui").and_then(serde_yaml::Value::as_mapping);
     let defaults = BubbleAutoHideSettings::default();
-    let enabled = ui
-        .and_then(|mapping| mapping.get("bubble_auto_hide_enabled"))
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| "BUBBLE_AUTO_HIDE_FIELD_INVALID:autoHideEnabled".to_string())
-        })
-        .transpose()?
-        .unwrap_or(defaults.auto_hide_enabled);
-    let delay = ui
-        .and_then(|mapping| mapping.get("bubble_auto_hide_delay_seconds"))
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|number| u16::try_from(number).ok())
-                .ok_or_else(|| "BUBBLE_AUTO_HIDE_FIELD_INVALID:autoHideDelaySeconds".to_string())
-        })
-        .transpose()?
-        .unwrap_or(defaults.auto_hide_delay_seconds);
-    BubbleAutoHideSettings {
-        auto_hide_enabled: enabled,
-        auto_hide_delay_seconds: delay,
-    }
-    .validate()
+    let ui = &document["ui"];
+    let delay = &ui["bubble_auto_hide_delay_seconds"];
+    let delay = delay
+        .as_f64()
+        .or_else(|| delay.as_str()?.parse().ok())
+        .filter(|n| n.is_finite())
+        .unwrap_or(defaults.auto_hide_delay_seconds.into());
+    Ok(BubbleAutoHideSettings {
+        auto_hide_enabled: ui["bubble_auto_hide_enabled"]
+            .as_bool()
+            .unwrap_or(defaults.auto_hide_enabled),
+        auto_hide_delay_seconds: delay.round().clamp(
+            BUBBLE_AUTO_HIDE_DELAY_MIN.into(),
+            BUBBLE_AUTO_HIDE_DELAY_MAX.into(),
+        ) as u16,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -443,31 +421,22 @@ fn validate_document(document: &Value) -> Result<(), String> {
 
 fn timing_from_document(document: &Value) -> Result<ChatPresentationTiming, String> {
     validate_document(document)?;
-    let settings = document["settings"]
-        .as_object()
-        .ok_or_else(|| "CHAT_TIMING_DOCUMENT_INVALID".to_string())?;
-    let defaults = ChatPresentationTiming::default();
-    let read = |name: &str, default: u16| -> Result<u16, String> {
-        settings
-            .get(name)
-            .map(|value| {
-                value
-                    .as_u64()
-                    .and_then(|number| u16::try_from(number).ok())
-                    .ok_or_else(|| format!("CHAT_TIMING_FIELD_INVALID:{name}"))
-            })
-            .transpose()
-            .map(|value| value.unwrap_or(default))
-    };
-    ChatPresentationTiming {
-        subtitle_typing_interval_ms: read(
-            "subtitle_typing_interval_ms",
-            defaults.subtitle_typing_interval_ms,
-        )?,
-        reply_segment_pause_ms: read("reply_segment_pause_ms", defaults.reply_segment_pause_ms)?,
-        silent_segment_pause_ms: read("silent_segment_pause_ms", defaults.silent_segment_pause_ms)?,
-    }
-    .validate()
+    let settings = &document["settings"];
+    let limits = ChatPresentationTimingLimits::default();
+    Ok(ChatPresentationTiming {
+        subtitle_typing_interval_ms: setting_integer(
+            &settings["subtitle_typing_interval_ms"],
+            limits.subtitle_typing_interval_ms,
+        ),
+        reply_segment_pause_ms: setting_integer(
+            &settings["reply_segment_pause_ms"],
+            limits.reply_segment_pause_ms,
+        ),
+        silent_segment_pause_ms: setting_integer(
+            &settings["silent_segment_pause_ms"],
+            limits.silent_segment_pause_ms,
+        ),
+    })
 }
 
 #[tauri::command]
@@ -572,19 +541,12 @@ pub(crate) fn settings_bubble_auto_hide_save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::{fs, path::PathBuf};
 
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nonce = uuid::Uuid::new_v4();
             let path = std::env::temp_dir().join(format!(
                 "sakura-wp-3-04-timing-{}-{nonce}",
                 std::process::id()
@@ -717,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn bubble_auto_hide_rejects_invalid_runtime_values_without_rewriting_ui_json() {
+    fn bubble_auto_hide_clamps_legacy_values_without_rewriting_ui_json() {
         let fixture = Fixture::new();
         let ui_path = fixture.0.join("ui.json");
         fs::write(
@@ -730,7 +692,7 @@ mod tests {
             UiConfigRepository::new(ui_path.clone()),
             fixture.0.join("system_config.yaml"),
         );
-        assert!(state.get().is_err());
+        assert_eq!(state.get().unwrap().auto_hide_delay_seconds, 1);
         assert_eq!(fs::read(ui_path).unwrap(), before);
     }
 }

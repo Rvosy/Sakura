@@ -167,7 +167,7 @@ def run(components=None):
             application = PluginApplicationHost(roots, 'spine-browser', ToolRegistry())
             application.start()
             try:
-                boundary = CharacterStudioBoundary('spine-browser', 'credential', roots.user_root, plugin_application_provider=lambda: application)
+                boundary = CharacterStudioBoundary('spine-browser', roots.user_root, plugin_application_provider=lambda: application)
                 chosen = archives[0]
                 def invoke(command, params=None):
                     params = params or {}

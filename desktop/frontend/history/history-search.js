@@ -178,6 +178,10 @@ export function createHistorySearch({ document, invoke, getIdentity, getAssistan
         query, beforeCursor: append ? beforeCursor : null,
       } });
       if (!current()) return;
+      if (page.cursorReset) {
+        results.replaceChildren();
+        panel.scrollTop = 0;
+      }
       for (const entry of page.entries.toReversed()) appendResult(entry);
       totalCount = page.totalCount;
       beforeCursor = page.beforeCursor;

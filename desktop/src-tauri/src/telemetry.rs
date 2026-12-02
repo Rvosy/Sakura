@@ -182,7 +182,6 @@ struct ErrorContext {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct SafeStackFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     module: Option<String>,
@@ -233,7 +232,7 @@ struct RuntimeEventItem {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct CoreTelemetryEnvelope {
     kind: String,
     #[serde(default)]
@@ -243,7 +242,7 @@ struct CoreTelemetryEnvelope {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct TelemetryErrorCandidate {
     #[serde(default)]
     evidence: ErrorEvidence,
@@ -262,7 +261,7 @@ struct TelemetryErrorCandidate {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct TelemetryModelCallMetricV1 {
     #[serde(default)]
     request: RequestDiagnostic,
@@ -281,7 +280,7 @@ struct TelemetryModelCallMetricV1 {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct TokenUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
@@ -293,7 +292,7 @@ struct TokenUsage {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ContextEstimate {
     request_tokens: u64,
     history_tokens: u64,
@@ -2908,19 +2907,43 @@ mod tests {
     }
 
     #[test]
-    fn privacy_candidate_rejects_absolute_stack_paths_and_unknown_fields() {
+    fn privacy_candidate_rejects_absolute_stack_paths_and_discards_unknown_fields() {
         let absolute = r#"{"kind":"error","error":{"schema":1,"component":"core","event":"core.error.unhandled","code":"CORE_UNHANDLED_ERROR","operationId":null,"exceptionType":"RuntimeError","stack":[{"file":"/Users/private/chat.txt","line":2}]}}"#;
         let envelope: CoreTelemetryEnvelope = serde_json::from_str(absolute).unwrap();
         assert!(validate_error_candidate(&envelope.error.unwrap()).is_err());
-        assert!(serde_json::from_str::<CoreTelemetryEnvelope>(
+        let envelope: CoreTelemetryEnvelope = serde_json::from_str(
             r#"{"kind":"modelCall","prompt":"PRIVATE"}"#
-        )
-        .is_err());
+        ).unwrap();
+        assert!(envelope.model_call.is_none());
         let arbitrary = serde_json::from_str::<CoreTelemetryEnvelope>(
             r#"{"kind":"error","error":{"schema":1,"component":"core","event":"api.request.failed","code":"MODEL_REQUEST_FAILED","operationId":null,"exceptionType":null,"stack":[]}}"#,
         )
         .unwrap();
         assert!(validate_error_candidate(&arbitrary.error.unwrap()).is_ok());
+    }
+
+    #[test]
+    fn extended_model_metric_omits_private_fields_from_http_body() {
+        let server = TestServer::start(202, Duration::ZERO);
+        let (root, service) = service_for(&server, "extended-model-metric", 4, TEST_WAIT);
+        service.activate_generation("active");
+        let context = CoreLogContext { generation_id: "active".into(), generation_number: 1, core_pid: 42 };
+        let wire = json!({"kind": "modelCall", "modelCall": {
+            "schema": 2, "modelCall": 1, "purpose": "final_reply", "modelFamily": "custom",
+            "outcome": "success", "latencyMs": 12, "contextWindowTokens": 32000,
+            "contextWindowSource": "configured", "usage": {"promptTokens": 99, "futureMetric": 77},
+            "prompt": "private prompt sentinel", "apiKey": "sk-private-credential-sentinel"
+        }});
+        assert!(service.submit_core_bridge(&wire.to_string(), &context, None).unwrap());
+        let (_, bytes) = server.next_request(&service);
+        let body = String::from_utf8(bytes).unwrap();
+        assert!(body.contains("promptTokens"));
+        for private in ["private prompt sentinel", "sk-private-credential-sentinel", "futureMetric", "apiKey"] {
+            assert!(!body.contains(private));
+        }
+        service.shutdown();
+        assert!(wait_for_sender_exit(&service));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3695,13 +3718,11 @@ mod tests {
 
     #[test]
     fn original_errors_cross_log_projection_and_keep_distinct_causes() {
-        use crate::runtime_log::{
-            RuntimeLogConfig, RuntimeLogEvent, RuntimeLogService, Severity, Verbosity,
-        };
+        use crate::runtime_log::{RuntimeLogConfig, RuntimeLogEvent, RuntimeLogService, Severity};
         let server = TestServer::start(202, Duration::ZERO);
         let (root, service) = service_for(&server, "original-errors", 128, TEST_WAIT);
         let mut config = RuntimeLogConfig::production(root.join("runtime.log"));
-        config.level = Verbosity::Error; // warning telemetry must not depend on local verbosity
+        config.level = Severity::Error; // warning telemetry must not depend on the local severity threshold
         let log = RuntimeLogService::start_with_config(config);
         log.attach_telemetry(service.clone());
         for message in [

@@ -43,37 +43,126 @@ pub(crate) fn settings_core_handle(
         .ok_or_else(|| "SETTINGS_CORE_UNAVAILABLE".to_string())
 }
 
-pub(crate) fn settings_response_payload(response: Value) -> Result<Value, String> {
-    if response.get("ok").and_then(Value::as_bool) == Some(true) {
-        return response
-            .get("payload")
-            .cloned()
-            .filter(Value::is_object)
-            .ok_or_else(|| "SETTINGS_RESPONSE_INVALID".to_string());
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CoreCommandError {
+    pub code: String,
+    pub message: String,
+    pub retryable: Option<bool>,
+    pub feature: Option<String>,
+    pub field: Option<String>,
+    pub details: Option<Value>,
+    pub from_core: bool,
+}
+
+impl std::fmt::Display for CoreCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let diagnostic = self
+            .details
+            .as_ref()
+            .and_then(|details| details.pointer("/diagnostics/diagnostic"))
+            .and_then(Value::as_str)
+            .unwrap_or(&self.message);
+        if diagnostic == self.code {
+            f.write_str(&self.code)
+        } else {
+            write!(f, "{}: {}", self.code, diagnostic)
+        }
     }
-    let code = response
-        .pointer("/error/code")
-        .and_then(Value::as_str)
-        .unwrap_or("SETTINGS_REQUEST_FAILED");
-    let message = response
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .unwrap_or("设置请求失败。");
-    let feature = response
-        .pointer("/error/details/feature")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let field = response
-        .pointer("/error/details/field")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let details = crate::runtime_log::error_details(&response["error"]);
-    let diagnostic = if details.is_empty() {
-        message
-    } else {
-        &details
+}
+
+impl From<&str> for CoreCommandError {
+    fn from(value: &str) -> Self {
+        let (prefix, detail) = value.split_once(':').unwrap_or((value, value));
+        let (code, message) = if !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            (prefix, detail)
+        } else {
+            ("COMMAND_FAILED", value)
+        };
+        let clean =
+            |text: &str| crate::runtime_log::sanitize_diagnostic(text.trim(), &[], usize::MAX);
+        Self {
+            code: clean(code),
+            message: clean(message),
+            retryable: None,
+            feature: None,
+            field: None,
+            details: None,
+            from_core: false,
+        }
+    }
+}
+
+impl From<String> for CoreCommandError {
+    fn from(value: String) -> Self {
+        Self::from(value.as_str())
+    }
+}
+
+fn sanitize_error_details(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            *text = crate::runtime_log::sanitize_diagnostic(text, &[], usize::MAX)
+        }
+        Value::Array(items) => items.iter_mut().for_each(sanitize_error_details),
+        Value::Object(fields) => {
+            fields.retain(|key, _| {
+                !matches!(
+                    key.as_str(),
+                    "request" | "requestBody" | "request_body" | "payload"
+                )
+            });
+            for (key, child) in fields {
+                if crate::runtime_log::credential_key(key) {
+                    *child = Value::String("[REDACTED]".into());
+                } else {
+                    sanitize_error_details(child);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn settings_response_payload(mut response: Value) -> Result<Value, CoreCommandError> {
+    if response.get("ok").and_then(Value::as_bool) == Some(true) {
+        let payload = response["payload"].take();
+        return if payload.is_object() {
+            Ok(payload)
+        } else {
+            Err("SETTINGS_RESPONSE_INVALID".into())
+        };
+    }
+    let mut error = response
+        .get_mut("error")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    sanitize_error_details(&mut error);
+    let string = |field: &str| error.get(field).and_then(Value::as_str);
+    let context = |key: &str| {
+        string(key)
+            .or_else(|| error["details"][key].as_str())
+            .map(str::to_owned)
     };
-    Err(format!("{code}|{feature}|{field}|{diagnostic}"))
+    let mut details = error.get("details").cloned();
+    if let Some(diagnostics) = error.get("diagnostics") {
+        details.get_or_insert_with(|| json!({}))["diagnostics"] = diagnostics.clone();
+    }
+    Err(CoreCommandError {
+        code: string("code")
+            .unwrap_or("SETTINGS_REQUEST_FAILED")
+            .to_owned(),
+        message: string("message").unwrap_or("设置请求失败。").to_owned(),
+        retryable: error.get("retryable").and_then(Value::as_bool),
+        feature: context("feature"),
+        field: context("field"),
+        details,
+        from_core: true,
+    })
 }
 
 pub(crate) async fn dispatch_settings_request(
@@ -1135,7 +1224,7 @@ fn classify_control_failure(error: &str, fallback: FailureReason) -> FailureReas
         || error.starts_with("INVALID_NEGOTIATION")
     {
         FailureReason::MissingRequiredCapability
-    } else if error.starts_with("GENERATION_CREDENTIAL_MISMATCH") {
+    } else if error.starts_with("GENERATION_MISMATCH") {
         FailureReason::SecurityBoundary
     } else {
         fallback
@@ -1331,10 +1420,13 @@ mod tests {
             }
         }}))
         .unwrap_err();
-        assert!(error.starts_with("SAVE_FAILED|fixture|path|PermissionError: directory is locked"));
-        assert!(error.contains("SaveError caused by PermissionError"));
-        assert!(error.contains("at save_settings:42 (C:/config/ui.json)"));
-        assert!(error.ends_with("保存失败"));
+        assert_eq!(error.to_string(), "SAVE_FAILED: PermissionError: directory is locked");
+        assert_eq!(error.feature.as_deref(), Some("fixture"));
+        assert_eq!(error.field.as_deref(), Some("path"));
+        assert_eq!(error.message, "保存失败");
+        let details = error.details.unwrap();
+        assert_eq!(details["diagnostics"]["exception_chain"], "SaveError caused by PermissionError");
+        assert_eq!(details["diagnostics"]["exception_stack"], "at save_settings:42 (C:/config/ui.json)");
     }
 
     fn copy_fixture_tree(source: &std::path::Path, target: &std::path::Path) {

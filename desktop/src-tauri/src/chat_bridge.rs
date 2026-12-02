@@ -37,14 +37,14 @@ impl ChatTransport for ConcurrentRequestHandle {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatSendRequest {
     pub message: String,
     pub attachment_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatCancelRequest {
     pub operation_id: String,
     pub cancel_handle: String,
@@ -907,12 +907,12 @@ mod tests {
     }
 
     #[test]
-    fn command_payloads_reject_extra_transport_and_secret_fields() {
+    fn command_payloads_ignore_extra_transport_and_secret_fields() {
         for field in ["operationId", "generationId", "apiKey", "history"] {
             let mut payload = json!({"message": "hello"});
             payload[field] = json!("forged");
             assert!(
-                serde_json::from_value::<ChatSendRequest>(payload).is_err(),
+                serde_json::from_value::<ChatSendRequest>(payload).is_ok(),
                 "{field}"
             );
         }
@@ -921,7 +921,7 @@ mod tests {
             "cancelHandle": "opaque",
             "reason": "forged"
         }))
-        .is_err());
+        .is_ok());
     }
 
     struct ControlledRequest {

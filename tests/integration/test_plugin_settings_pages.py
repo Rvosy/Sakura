@@ -33,7 +33,7 @@ class Plugin:
     try:
         app.start()
         assert app.wait_until_loaded(timeout=5)
-        boundary = PluginSettingsBoundary("settings-pages", "a" * 32, roots, application_provider=lambda: app)
+        boundary = PluginSettingsBoundary("settings-pages", roots, application_provider=lambda: app)
         snapshot = boundary.snapshot()
         plugins = {p["pluginId"]: p for p in snapshot["plugins"]}
         assert all(p["state"] == "active" for p in plugins.values()), snapshot

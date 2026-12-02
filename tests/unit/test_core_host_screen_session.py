@@ -13,7 +13,7 @@ def request(name, payload):
 @pytest.mark.parametrize("finish_during_read", [False, True])
 def test_character_switch_rejects_old_capture_even_after_switching_back(tmp_path, monkeypatch, finish_during_read):
     role = ["alpha"]
-    boundary = RealChatBoundary("generation", "a" * 32, tmp_path,
+    boundary = RealChatBoundary("generation", tmp_path,
                                session_provider=lambda: role[0], timeline_store=object())
     token = boundary.handle_screen_session(request("screen.session", {}))["payload"]["sessionId"]
     entered, release = threading.Event(), threading.Event()

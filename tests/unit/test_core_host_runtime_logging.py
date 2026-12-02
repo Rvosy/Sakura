@@ -8,11 +8,9 @@ import pytest
 
 from app.core.interaction import get_interaction_id, interaction_context
 from app.core.runtime_log import (
-    RUNTIME_LOG_EXTERNAL_ONLY_KEY,
     diagnostic_attributes,
     log_event,
     log_message,
-    suppress_runtime_logs,
 )
 from app.core_host.router import _request_interaction_context
 from app.core_host.runtime_logging import (
@@ -24,8 +22,8 @@ from app.core_host.runtime_logging import (
 )
 
 
-PRIVATE_CHAT = "WP4L01 private chat body must never persist"
-PRIVATE_TOOL_ARGUMENT = "WP4L01 tool argument must never persist"
+PRIVATE_CHAT = "fixture local message body"
+PRIVATE_TOOL_ARGUMENT = "fixture local tool argument"
 PRIVATE_SECRET = "sk-WP4L01-PRIVATE-CREDENTIAL"
 
 
@@ -43,10 +41,10 @@ def test_custom_core_messages_share_bridge_and_are_bounded() -> None:
     assert records[0]["message"] == "资源加载完成"
     assert records[0]["operation_id"] == "custom-operation"
     assert records[0]["attributes"]["nested"] == {"count": 2}
-    assert all(r["custom"] for r in records)
+    assert all("custom" not in r and "verbosity" not in r for r in records)
     text = stream.getvalue().decode("utf-8")
-    assert all(private not in text for private in ("private-secret", "private-password", "too deep"))
-    assert "truncated" in text
+    assert all(private not in text for private in ("private-secret", "private-password"))
+    assert records[2]["attributes"]["deep"]["a"]["b"]["c"] == "too deep"
     assert all(len(line) + 1 <= CORE_BRIDGE_MAX_LINE_BYTES for line in stream.getvalue().splitlines())
 
 
@@ -75,7 +73,7 @@ def test_plugin_events_keep_identity_level_and_operation_across_bridge() -> None
     assert first["attributes"]["elapsed_ms"] == 1250
     assert debug["event"] == "screen.awareness.captured"
     assert debug["severity"] == "debug"
-    assert fallback["event"] == "runtime.message"
+    assert fallback["event"] == "invalid event"
 
 
 @pytest.mark.parametrize("value", [12, "字段" * 100])
@@ -85,10 +83,8 @@ def test_custom_field_budget_is_stable_across_sdk_and_core_cleaning(value) -> No
     message, fields = prepare_log_payload(
         "诊断元数据", {"api_key": "private-budget-secret", **{f"metric_{i}": value for i in range(40)}},
     )
-    assert fields["record_truncated"] is True
     assert fields["api_key"] == "[REDACTED]"
-    assert len(fields) <= 32  # 31 ordinary scalar fields plus the marker.
-    assert len(json.dumps(fields, ensure_ascii=False).encode("utf-8")) <= 1800
+    assert fields["metric_39"] == value
     assert prepare_log_payload(message, fields) == (message, fields)
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
@@ -155,7 +151,7 @@ def test_startup_failure_keeps_its_event_and_original_migration_cause() -> None:
     assert "dependency installation was interrupted" in record["attributes"]["diagnostic"]
 
 
-def test_core_bridge_forwards_suppressed_log_events_without_legacy_outputs(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_core_bridge_forwards_log_events_with_operation_context(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     monkeypatch.setattr(
@@ -163,7 +159,7 @@ def test_core_bridge_forwards_suppressed_log_events_without_legacy_outputs(monke
         lambda: (_ for _ in ()).throw(AssertionError("Legacy debug settings were read")),
     )
     try:
-        with interaction_context("operation-wp-4l-01"), suppress_runtime_logs():
+        with interaction_context("operation-wp-4l-01"):
             log_event(
                 "AgentRuntime",
                 "开始处理用户消息",
@@ -179,20 +175,22 @@ def test_core_bridge_forwards_suppressed_log_events_without_legacy_outputs(monke
         bridge.close()
 
     records = _records(stream)
-    event = next(record for record in records if record["event"] == "agent.turn.started")
+    event = records[0]
+    assert event["message"] == "开始处理用户消息"
     assert event["operation_id"] == "operation-wp-4l-01"
-    assert event["attributes"] == {"tool_name": "memory.search", "elapsed_ms": 12}
+    assert event["attributes"]["tool_name"] == "memory.search"
+    assert event["attributes"]["api_key"] == "[REDACTED]"
     serialized = stream.getvalue().decode("utf-8")
-    assert PRIVATE_CHAT not in serialized
-    assert PRIVATE_TOOL_ARGUMENT not in serialized
+    assert PRIVATE_CHAT in serialized
+    assert PRIVATE_TOOL_ARGUMENT in serialized
     assert PRIVATE_SECRET not in serialized
 
 
-def test_context_budget_failure_keeps_only_the_numeric_breakdown() -> None:
+def test_context_budget_failure_keeps_the_numeric_breakdown() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     try:
-        with interaction_context("chat-context-budget-1"), suppress_runtime_logs():
+        with interaction_context("chat-context-budget-1"):
             log_event(
                 "Chat",
                 "对话请求失败",
@@ -238,17 +236,12 @@ def test_context_budget_failure_keeps_only_the_numeric_breakdown() -> None:
         "output_reserve": 131_072,
         "safety_margin": 6_554,
         "diagnostic": "本地上下文预算不足。",
+        "content": PRIVATE_CHAT,
     }
-    assert PRIVATE_CHAT not in stream.getvalue().decode("utf-8")
+    assert PRIVATE_CHAT in stream.getvalue().decode("utf-8")
 
 
-def test_external_only_mode_drops_when_bridge_is_absent(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    monkeypatch.setenv(RUNTIME_LOG_EXTERNAL_ONLY_KEY, "1")
-
-    log_event("TTS", "发送 GPT-SoVITS 请求", {"text_chars": 4})
-
-
-def test_router_chat_operation_context_is_scoped_and_content_derived_events_are_removed() -> None:
+def test_router_chat_operation_context_is_scoped_and_the_original_message_survives() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     try:
@@ -261,10 +254,10 @@ def test_router_chat_operation_context_is_scoped_and_content_derived_events_are_
         bridge.close()
 
     serialized = stream.getvalue().decode("utf-8")
-    assert PRIVATE_CHAT not in serialized
+    assert PRIVATE_CHAT in serialized
     record = _records(stream)[0]
-    assert record["channel"] == "core.runtime"
-    assert record["event"] == "core.runtime.event"
+    assert record["channel"] == "privatechannel"
+    assert record["message"] == PRIVATE_CHAT
     assert record["operation_id"] == "operation-router-1"
 
 
@@ -368,9 +361,9 @@ def test_unhandled_transport_error_can_recover_only_a_stable_code_prefix() -> No
 def test_bridge_queue_evicts_low_priority_and_aggregates_drops() -> None:
     stream = io.BytesIO()
     bridge = RuntimeLoggingBridge(stream, capacity=2, start_worker=False)
-    assert bridge.emit_fixed(severity="info", channel="test", event="test.info.1")
-    assert bridge.emit_fixed(severity="debug", channel="test", event="test.info.2")
-    assert bridge.emit_fixed(severity="error", channel="test", event="test.error")
+    assert bridge.emit(severity="info", channel="test", event="test.info.1")
+    assert bridge.emit(severity="debug", channel="test", event="test.info.2")
+    assert bridge.emit(severity="error", channel="test", event="test.error")
     assert len(bridge._pending) == 2  # noqa: SLF001 - deterministic queue contract test
     assert any(item.severity == "error" for item in bridge._pending)  # noqa: SLF001
     assert sum(bridge._dropped.values()) == 1  # noqa: SLF001
@@ -379,16 +372,16 @@ def test_bridge_queue_evicts_low_priority_and_aggregates_drops() -> None:
     )
     assert summary["attributes"] == {
         "dropped_count": 1,
-        "counts": {"fixed.info": 1},
+        "counts": {"event.info": 1},
     }
     assert bridge.close()
 
 
-def test_bridge_records_are_bounded_and_unknown_attributes_are_removed() -> None:
+def test_bridge_keeps_fields_that_fit_in_a_frame() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     try:
-        bridge.emit_fixed(
+        bridge.emit(
             severity="warning",
             channel="core.test",
             event="core.test.bounded",
@@ -406,40 +399,23 @@ def test_bridge_records_are_bounded_and_unknown_attributes_are_removed() -> None
     assert lines
     assert all(len(line) <= CORE_BRIDGE_MAX_LINE_BYTES for line in lines)
     serialized = stream.getvalue().decode("utf-8")
-    assert PRIVATE_CHAT not in serialized
-    assert PRIVATE_TOOL_ARGUMENT not in serialized
+    assert PRIVATE_CHAT in serialized
+    assert PRIVATE_TOOL_ARGUMENT in serialized
     record = _records(stream)[0]
-    assert record["attributes"] == {"record_bytes": 10_000}
+    assert record["attributes"]["record_bytes"] == 10_000
+    assert record["attributes"]["status"] == "x" * 10_000
 
 
-def test_bridge_context_source_ids_preserve_contract_limits_and_reject_non_ids() -> None:
-    stream = io.BytesIO()
-    bridge = install_runtime_logging(stream)
-    valid = {"provider_id": "p" * 200, "plugin_id": "p" * 64}
-    invalid = [
-        {"provider_id": "p" * 201, "plugin_id": "p" * 65},
-        {"provider_id": PRIVATE_SECRET, "plugin_id": "bearer-private"},
-        {"provider_id": "C:/private/rules", "plugin_id": "plugin with spaces"},
-        {"provider_id": {"name": "fixture.rules"}, "plugin_id": ["fixture.plugin"]},
-        {"provider_id": 10, "plugin_id": True},
-        {"provider_id": None, "plugin_id": ""},
-    ]
-    try:
-        for attributes in [valid, *invalid]:
-            bridge.emit_fixed(
-                severity="error",
-                channel="chat",
-                event="chat.request.failed",
-                attributes={"code": "CONTEXT_CONTRIBUTION_FAILED", **attributes},
-            )
-    finally:
-        bridge.close()
-    records = _records(stream)
-    assert records[0]["attributes"] == {"code": "CONTEXT_CONTRIBUTION_FAILED", **valid}
-    assert [record["attributes"] for record in records[1:]] == [
-        {"code": "CONTEXT_CONTRIBUTION_FAILED"} for _ in invalid
-    ]
-    assert PRIVATE_SECRET.encode() not in stream.getvalue()
+def test_sdk_free_fields_redact_credentials_and_stringify_objects(monkeypatch, tmp_path):
+    from app.plugins.sakura_plugin_sdk import prepare_log_payload
+    monkeypatch.setenv("MODEL_SECRET_KEY", "env-private-value")
+    fields = {"模型 文件": tmp_path, "secret_key": "private-key", "reason": "env-private-value",
+              "prompt_tokens": 100, "url": "https://u:pass@host/path", "recursive": []}
+    fields["recursive"].append(fields["recursive"])
+    message, fields = prepare_log_payload("加载模型", fields)
+    assert message == "加载模型"
+    assert fields == {"模型 文件": str(tmp_path), "secret_key": "[REDACTED]", "reason": "[REDACTED]",
+                      "prompt_tokens": 100, "url": "https://[REDACTED]@host/path", "recursive": ["[truncated]"]}
 
 
 class _BrokenStream:
@@ -452,12 +428,12 @@ class _BrokenStream:
 
 def test_broken_stderr_is_isolated_from_producers() -> None:
     bridge = RuntimeLoggingBridge(_BrokenStream())
-    assert bridge.emit_fixed(severity="error", channel="core.test", event="core.test.failure")
+    assert bridge.emit(severity="error", channel="core.test", event="core.test.failure")
     bridge.close()
     assert bridge.failed
 
 
-def test_business_event_keeps_correlation_and_body_free_prompt_metrics() -> None:
+def test_business_event_keeps_correlation_and_prompt_metrics() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     try:
@@ -496,8 +472,9 @@ def test_business_event_keeps_correlation_and_body_free_prompt_metrics() -> None
         "memories": 3,
         "tool_count": 18,
         "estimated_tokens": 11684,
+        "content": PRIVATE_CHAT,
     }
-    assert PRIVATE_CHAT not in stream.getvalue().decode("utf-8")
+    assert PRIVATE_CHAT in stream.getvalue().decode("utf-8")
 
 
 def test_prompt_dependency_degradation_keeps_safe_root_cause() -> None:
@@ -526,7 +503,7 @@ def test_prompt_dependency_degradation_keeps_safe_root_cause() -> None:
             stream.write(bridge._pending.popleft().line)  # noqa: SLF001
 
     event = _records(stream)[0]
-    assert event["event"] == "context.dependencies.degraded"
+    assert event["message"] == "Prompt 依赖未就绪，继续降级对话"
     assert event["operation_id"] == "chat-dependency-1"
     assert event["attributes"] == {
         "dependency": "memory",
@@ -536,11 +513,12 @@ def test_prompt_dependency_degradation_keeps_safe_root_cause() -> None:
         "category": "process_exited",
         "error_type": "ChildProcessExit",
         "elapsed_ms": 5021,
+        "message": PRIVATE_CHAT,
     }
-    assert PRIVATE_CHAT not in stream.getvalue().decode("utf-8")
+    assert PRIVATE_CHAT in stream.getvalue().decode("utf-8")
 
 
-def test_unknown_info_event_is_not_promoted_to_user_visible_info() -> None:
+def test_unknown_info_event_keeps_level_and_message() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     try:
@@ -549,11 +527,12 @@ def test_unknown_info_event_is_not_promoted_to_user_visible_info() -> None:
         bridge.close()
 
     event = _records(stream)[0]
-    assert event["event"] == "core.runtime.event"
-    assert event["severity"] in {"debug", "trace"}
+    assert event["event"] == "plugin.internal.handshake"
+    assert event["message"] == "内部握手细节"
+    assert event["severity"] == "info"
 
 
-def test_tts_business_event_keeps_text_size_without_text() -> None:
+def test_tts_message_keeps_caller_fields() -> None:
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     try:
@@ -567,74 +546,38 @@ def test_tts_business_event_keeps_text_size_without_text() -> None:
         bridge.close()
 
     event = _records(stream)[0]
-    assert event["event"] == "tts.request.started"
+    assert event["message"] == "发送 GPT-SoVITS 请求"
     assert event["operation_id"] == "chat-tts-1"
     assert event["attributes"] == {
         "provider": "gpt_sovits",
-        "text_chars": len(PRIVATE_CHAT),
+        "text": PRIVATE_CHAT,
     }
-    assert PRIVATE_CHAT not in stream.getvalue().decode("utf-8")
+    assert PRIVATE_CHAT in stream.getvalue().decode("utf-8")
 
 
-def test_forwarded_worker_record_uses_only_active_sink_and_reapplies_safety(
-    monkeypatch,
-) -> None:  # type: ignore[no-untyped-def]
-    forwarded = {
-        "severity": "info",
-        "verbosity": "info",
-        "channel": "tts",
-        "event": "tts.request.started",
-        "message": "untrusted worker message",
-        "operation_id": "chat-worker-1",
-        "attributes": {
-            "provider": "gpt_sovits",
-            "text_chars": 41,
-            "attempt": 1,
-            "text": PRIVATE_CHAT,
-            "authorization": PRIVATE_SECRET,
-            "api_url": "http://127.0.0.1:9880/tts",
-            "weights_path": r"D:\private\voice.pth",
-        },
-    }
-
-    assert forward_runtime_log_record(forwarded) is False
-
+def test_forwarded_worker_record_keeps_identity_fields_and_unusual_optional_ids():
+    forwarded = {"severity": "info", "verbosity": 4, "channel": "新增模块", "event": "future.worker.ready",
+                 "message": "打开模型时出错", "extra": True, "plugin_id": "my.plugin", "plugin_name": "测试插件",
+                 "attributes": {"path": r"C:\Users\alice\voice.pth", "api_url": "http://127.0.0.1/tts",
+                                "error": "权限不足", "authorization": PRIVATE_SECRET}}
+    assert not forward_runtime_log_record(forwarded)
     stream = io.BytesIO()
     bridge = install_runtime_logging(stream)
     try:
-        assert forward_runtime_log_record(forwarded) is True
-        assert forward_runtime_log_record(
-            {
-                **forwarded,
-                "severity": "error",
-                "verbosity": "error",
-                "event": "tts.private.unknown",
-            }
-        )
-        assert not forward_runtime_log_record({**forwarded, "unexpected": True})
-        assert not forward_runtime_log_record({**forwarded, "severity": []})
-        assert not forward_runtime_log_record(
-            {**forwarded, "attributes": {"diagnostic": "x" * CORE_BRIDGE_MAX_LINE_BYTES}}
-        )
+        for extra in [{}, {"operation_id": " "}, {"operation_id": "操作 / 七"}]:
+            assert forward_runtime_log_record({**forwarded, **extra})
+        assert forward_runtime_log_record({**forwarded, "message": "长" * 50000})
     finally:
         bridge.close()
-
-    records = _records(stream)
-    event = records[0]
-    assert event["event"] == "tts.request.started"
-    assert event["operation_id"] == "chat-worker-1"
-    assert event["attributes"] == {
-        "provider": "gpt_sovits",
-        "text_chars": 41,
-        "attempt": 1,
-    }
-    persisted = stream.getvalue().decode("utf-8")
-    assert records[1]["event"] == "tts.private.unknown"
-    assert records[1]["severity"] == "error"
-    assert "127.0.0.1" not in persisted
-    assert "voice.pth" not in persisted
-    assert PRIVATE_CHAT not in persisted
-    assert PRIVATE_SECRET not in persisted
+    rows = _records(stream)
+    assert all("operation_id" not in row for row in rows[:2])
+    assert rows[2]["operation_id"] == "操作 / 七"
+    for row in rows[:3]:
+        for key in ("severity", "event", "message", "plugin_id", "plugin_name", "channel"):
+            assert row[key] == forwarded[key]
+        assert row["attributes"] == {**forwarded["attributes"], "authorization": "[REDACTED]"}
+    assert len(rows) == 4 and all(len(line) <= CORE_BRIDGE_MAX_LINE_BYTES for line in stream.getvalue().splitlines(True))
+    assert PRIVATE_SECRET.encode() not in stream.getvalue()
 
 
 def test_api_failure_keeps_bounded_diagnostic_but_redacts_credentials() -> None:
@@ -669,7 +612,7 @@ def test_api_failure_keeps_bounded_diagnostic_but_redacts_credentials() -> None:
     assert "[REDACTED]" in event["attributes"]["diagnostic"]
     assert PRIVATE_SECRET not in serialized
     assert "token=visible" not in serialized
-    assert PRIVATE_CHAT not in serialized
+    assert PRIVATE_CHAT in serialized
 
 
 def test_chat_terminals_keep_their_event_identity_and_duration_on_the_core_bridge() -> None:
@@ -714,3 +657,45 @@ def test_plugin_startup_phases_and_timeout_context_reach_the_core_bridge() -> No
     assert failure["attributes"]["startup_snapshot"] == "available"
     assert failure["attributes"]["detail_stage"] == "setup"
     assert failure["attributes"]["timeout_ms"] == 8000
+
+
+def test_implicit_severity_uses_exception_context_instead_of_message_words():
+    stream = io.BytesIO()
+    bridge = install_runtime_logging(stream)
+    try:
+        log_event("test", "超时和失败次数均为零", {"error": "示例"})
+        try:
+            raise LookupError("missing record")
+        except LookupError:
+            log_event("test", "正在回收资源")
+    finally:
+        bridge.close()
+    records = [json.loads(line.removeprefix(CORE_BRIDGE_PREFIX)) for line in stream.getvalue().splitlines()]
+    assert [row["severity"] for row in records] == ["info", "error"]
+    assert "LookupError" in records[1]["attributes"]["exception_stack"]
+
+def test_debug_yaml_is_parsed_once_per_file_revision(tmp_path, monkeypatch):
+    import os
+    from app.core import runtime_log
+    from app.config import yaml_config
+
+    path = tmp_path / "system_config.yaml"
+    monkeypatch.setattr(runtime_log.StoragePaths, "system_config", lambda self: path)
+    reads = []
+    load = yaml_config.load_yaml_mapping
+    def track(config):
+        reads.append(config)
+        return load(config)
+    monkeypatch.setattr(yaml_config, "load_yaml_mapping", track)
+    assert runtime_log.console_log_enabled()
+    assert reads == []
+    path.write_text("debug: {enabled: false}")
+    assert not runtime_log.console_log_enabled()
+    assert not runtime_log.console_log_enabled()
+    previous = path.stat().st_mtime_ns
+    path.write_text("debug: {enabled: true}")
+    os.utime(path, ns=(previous, previous + 1_000_000_000))
+    assert runtime_log.console_log_enabled()
+    assert reads == [path, path]
+    path.unlink()
+    assert runtime_log.console_log_enabled()

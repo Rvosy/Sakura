@@ -7,8 +7,8 @@ import {
   applyViewerSnapshot,
   collapseViewerRecords,
   filterViewerRecords,
-  validateViewerBootstrap,
-  validateViewerSnapshot,
+  normalizeViewerBootstrap,
+  normalizeViewerSnapshot,
   viewerCopyText,
   viewerInlineSummary,
   viewerItemKey,
@@ -42,6 +42,8 @@ const ttsCount = document.querySelector("#count-tts");
 const autoScroll = document.querySelector("#auto-scroll");
 const refresh = document.querySelector("#refresh");
 const copy = document.querySelector("#copy");
+const search = document.querySelector("#log-search");
+const openDirectory = document.querySelector("#open-directory");
 const close = document.querySelector("#close");
 const tabs = [...document.querySelectorAll(".log-tab")];
 const problemFilter = document.querySelector("#problem-filter");
@@ -73,7 +75,10 @@ function showViewerError(message, error) {
 function revealInitialWindow() {
   if (!invoke) return Promise.resolve();
   if (!revealPromise) {
-    revealPromise = runtimeFontsReady.then(() => invoke("reveal_runtime_log_viewer"));
+    revealPromise = runtimeFontsReady.then(() => invoke("reveal_runtime_log_viewer")).catch(error => {
+      revealPromise = null;
+      throw error;
+    });
   }
   return revealPromise;
 }
@@ -98,6 +103,7 @@ function detailsPanel(item) {
     ...(item.record.correlationId ? [["关联编号", item.record.correlationId]] : []),
   ];
   for (const [label, value] of pairs) {
+    if (!value) continue;
     if (viewerFailureText(item.record) && ["诊断", "原始报错"].includes(label)) continue;
     const row = document.createElement("div");
     row.className = "detail-row";
@@ -257,9 +263,9 @@ function render(newAfterSequence = Number.MAX_SAFE_INTEGER) {
   const failures = viewerState?.failedFiles || [];
   saveStatus.hidden = failures.length === 0;
   saveStatus.textContent = failures.length ? `${failures.map((name) => name === "plugins" ? "插件" : "软件").join("、")}日志文件保存失败` : "";
-  const problems = viewerProblemCount(records, activeScope, pluginId);
+  const problems = viewerProblemCount(records, activeScope, pluginId, search.value);
   problemCount.textContent = String(problems);
-  const filtered = filterViewerRecords(records, activeScope, viewMode, pluginId);
+  const filtered = filterViewerRecords(records, activeScope, viewMode, pluginId, search.value);
   const visible = collapseViewerRecords(filtered, activeScope);
   const scopeLabel = { software: "软件", tts: "TTS", plugins: "插件" }[activeScope];
   summary.textContent = viewMode === "problems"
@@ -319,9 +325,8 @@ async function bootstrap() {
   refresh.disabled = true;
   status.textContent = "正在读取本次运行记录…";
   try {
-    const result = validateViewerBootstrap(await invoke("runtime_log_viewer_bootstrap"));
+    const result = normalizeViewerBootstrap(await invoke("runtime_log_viewer_bootstrap"));
     applyTheme(result.themeTokens);
-    await revealInitialWindow();
     const previousRunId = viewerState?.runId;
     if (previousRunId && previousRunId !== result.snapshot.runId) {
       selectedItemKey = null;
@@ -353,7 +358,7 @@ async function poll() {
   try {
     const snapshot = await invoke("runtime_log_viewer_snapshot", { afterSequence: previousLatest });
     if (generation !== requestGeneration) return;
-    applySnapshot(validateViewerSnapshot(snapshot), { animateAfter: previousLatest });
+    applySnapshot(normalizeViewerSnapshot(snapshot), { animateAfter: previousLatest });
     if (pollFailed) status.textContent = "日志连接已恢复。";
     pollFailed = false;
     if (viewerState.latestSequence > previousLatest) {
@@ -383,6 +388,12 @@ for (const tab of tabs) {
     scrollToLatest();
   });
 }
+
+search.addEventListener("input", () => render());
+openDirectory.addEventListener("click", async () => {
+  try { await invoke("open_runtime_log_directory"); }
+  catch (error) { showViewerError("无法打开日志目录。", error); }
+});
 
 pluginFilter.addEventListener("change", () => { selectedItemKey = null; render(); });
 

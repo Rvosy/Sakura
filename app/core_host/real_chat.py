@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import logging
 import re
 import secrets
@@ -94,7 +93,6 @@ class RealChatBoundary:
     def __init__(
         self,
         generation_id: str,
-        generation_credential: str,
         app_root: Path,
         *,
         session_provider: Callable[[], object | None],
@@ -103,10 +101,9 @@ class RealChatBoundary:
         timeline_store: TimelineStore | None = None,
         segment_authorizer: Callable[..., bool | None] | None = None,
     ) -> None:
-        if not generation_id.strip() or not generation_credential.strip():
+        if not generation_id.strip():
             raise ValueError("real chat generation identity must not be empty")
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._app_root = Path(app_root)
         self._session_provider = session_provider
         self._plugin_application_provider = plugin_application_provider
@@ -152,7 +149,7 @@ class RealChatBoundary:
             raise ValueError("host event identity is invalid")
         publisher(event(
             {"id": identity}, name=name, payload=dict(payload), generation_id=self._generation_id,
-            generation_credential=self._generation_credential, protocol_minor=2,
+            protocol_minor=2,
         ))
 
     def reserve_send(self, request: Mapping[str, Any]) -> None:
@@ -890,7 +887,6 @@ class RealChatBoundary:
         return response(
             request,
             generation_id=self._generation_id,
-            generation_credential=self._generation_credential,
             protocol_minor=2,
             payload={"accepted": True, "operationId": operation_id},
         )
@@ -918,7 +914,6 @@ class RealChatBoundary:
         return response(
             request,
             generation_id=self._generation_id,
-            generation_credential=self._generation_credential,
             protocol_minor=2,
             payload={"accepted": accepted, "operationId": operation_id},
         )
@@ -930,7 +925,6 @@ class RealChatBoundary:
             self._check_screen_session(self._screen_session_id)
             session_id = self._screen_session_id
         return response(request, generation_id=self._generation_id,
-                        generation_credential=self._generation_credential,
                         protocol_minor=2, payload={"sessionId": session_id})
 
     def _check_screen_session(self, session_id: object) -> None:
@@ -978,7 +972,6 @@ class RealChatBoundary:
         return response(
             request,
             generation_id=self._generation_id,
-            generation_credential=self._generation_credential,
             protocol_minor=2,
             payload={
                 "attached": True,
@@ -1027,7 +1020,6 @@ class RealChatBoundary:
         return response(
             request,
             generation_id=self._generation_id,
-            generation_credential=self._generation_credential,
             protocol_minor=2,
             payload={
                 "accepted": accepted,
@@ -1058,7 +1050,6 @@ class RealChatBoundary:
         return response(
             request,
             generation_id=self._generation_id,
-            generation_credential=self._generation_credential,
             protocol_minor=2,
             payload={"accepted": accepted, "attachmentId": attachment_id},
         )
@@ -1186,27 +1177,14 @@ class RealChatBoundary:
                 event(
                     request,
                     generation_id=self._generation_id,
-                    generation_credential=self._generation_credential,
                     name=name,
                     payload=payload,
                 )
             )
 
     def _validate_send(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-        # The Router deliberately does not understand generation credentials;
-        # the product boundary therefore repeats the transport checks before
-        # touching the published Assistant session.
         if request.get("generationId") != self._generation_id:
             raise RealChatRejection("GENERATION_MISMATCH", "chat request is stale")
-        supplied_credential = request.get("generationCredential")
-        if not isinstance(supplied_credential, str) or not hmac.compare_digest(
-            supplied_credential,
-            self._generation_credential,
-        ):
-            raise RealChatRejection(
-                "GENERATION_CREDENTIAL_MISMATCH",
-                "chat generation credential is invalid",
-            )
         if request.get("kind") != "request" or request.get("name") != "chat.send":
             raise RealChatRejection("INVALID_CHAT_REQUEST", "chat request envelope is invalid")
         payload = request.get("payload")
@@ -1436,7 +1414,6 @@ def _safe_diagnostic(error: BaseException, *, code: str, stage: str, operation_i
                 attributes,
                 event="chat.request.failed",
                 severity="error",
-                verbosity=0,
             )
             return
     except Exception:

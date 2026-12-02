@@ -52,6 +52,7 @@ def atomic_write_text(
                         stage="backup_before_write",
                     ),
                 },
+                severity="warning",
             )
 
     fd, tmp_name = tempfile.mkstemp(
@@ -103,6 +104,7 @@ def rename_with_retry(source: Path, target: Path) -> None:
                     "attempt": attempt + 1,
                     "delay_seconds": delay,
                 },
+                severity="warning",
             )
             time.sleep(delay)
 
@@ -130,5 +132,6 @@ def replace_with_retry(source: Path, target: Path) -> None:
                     "attempt": attempt + 1,
                     "delay_seconds": delay,
                 },
+                severity="warning",
             )
             time.sleep(delay)

@@ -47,27 +47,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try:
             runtime_logging = install_runtime_logging()
-            runtime_logging.emit_fixed(
+            runtime_logging.emit(
                 severity="info",
                 channel="core.process",
-                event="core.process.started",
+                event="core.process.started", message="Core 进程已启动",
             )
         except Exception:
             # Observability failure cannot prevent protocol startup.
             runtime_logging = None
-        credential_bytes = input_stream.read(16)
-        if credential_bytes is None or len(credential_bytes) != 16:
-            raise TransportFailure(
-                "GENERATION_CREDENTIAL_MISMATCH",
-                "generation credential bootstrap was missing or incomplete",
-            )
         run_host(
             input_stream,
             output_stream,
             HostConfig(
                 RuntimeRoots(args.distribution_root, args.user_root),
                 args.generation_id,
-                credential_bytes.hex(),
                 generation_number=args.generation_number,
             ),
         )
@@ -91,10 +84,10 @@ def main(argv: list[str] | None = None) -> int:
         return 70
     finally:
         if runtime_logging is not None:
-            runtime_logging.emit_fixed(
+            runtime_logging.emit(
                 severity="info",
                 channel="core.process",
-                event="core.process.stopping",
+                event="core.process.stopping", message="Core 进程正在退出",
             )
             runtime_logging.close()
     return 0

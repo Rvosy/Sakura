@@ -88,7 +88,7 @@ def test_real_core_lifecycle_keeps_stdout_framed_and_uses_only_stderr_bridge(
     shutdown = _request("shutdown", "system.shutdown", {})
     result = _run_core(
         app_root,
-        bytes.fromhex(GENERATION_CREDENTIAL) + encode_frame(hello) + encode_frame(shutdown),
+        encode_frame(hello) + encode_frame(shutdown),
     )
 
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
@@ -135,7 +135,7 @@ def test_saturated_unread_stderr_cannot_hold_core_bridge_process_open() -> None:
 
         bridge = install_runtime_logging()
         for index in range(2000):
-            bridge.emit_fixed(
+            bridge.emit(
                 severity="info",
                 channel="core.test",
                 event="core.test.saturated",

@@ -266,7 +266,6 @@ def test_mem0_model_slot_saves_in_one_phase_without_restarting_plugin(
     first_application.start()
     first_boundary = ProviderSettingsBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         app_root,
         plugin_application_provider=lambda: first_application,
     )

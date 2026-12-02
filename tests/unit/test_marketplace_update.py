@@ -73,7 +73,7 @@ def test_enabled_update_restores_processes_and_keeps_data(tmp_path, monkeypatch,
     data.parent.mkdir(parents=True)
     data.write_text("keep my data", encoding="utf-8")
     application = PluginApplicationHost(roots, "update-generation", ToolRegistry())
-    boundary = PluginSettingsBoundary("update-generation", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("update-generation", roots, application_provider=lambda: application)
     try:
         application.start()
         old_pid = application.call_service("fixture.provider", "pid")
@@ -169,7 +169,7 @@ def test_market_reinstalls_same_version_and_keeps_existing_user_state(tmp_path, 
     private.parent.mkdir(parents=True)
     private.write_text('{"keep": true}')
     application = PluginApplicationHost(roots, "repair-generation", ToolRegistry())
-    boundary = PluginSettingsBoundary("repair-generation", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("repair-generation", roots, application_provider=lambda: application)
     try:
         application.start()
         result = boundary.marketplace_install({"sourcePath": str(package(tmp_path / "fixed.zip", plugin_id)), "pluginId": plugin_id, "version": "1.0.0"})
@@ -196,7 +196,7 @@ def test_market_repair_keeps_new_code_when_startup_fails_and_can_be_retried(tmp_
         (original.code_dir / "plugin.yaml").unlink()
     config = paths.plugins_config().read_bytes()
     application = PluginApplicationHost(roots, "repair-generation", ToolRegistry())
-    boundary = PluginSettingsBoundary("repair-generation", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("repair-generation", roots, application_provider=lambda: application)
     try:
         application.start()
         request = {"sourcePath": str(package(tmp_path / "bad.zip", plugin_id, fail=True)),
@@ -232,7 +232,7 @@ def test_market_installs_missing_plugin_with_orphan_dependencies(tmp_path, monke
     monkeypatch.setattr(PluginDependencyRoots, "_uv_command", lambda self: [sys.executable, str(uv)])
     archive_path = package(tmp_path / "plugin.zip", plugin_id, lazy_dependency=True)
     application = PluginApplicationHost(roots, "repair-generation", ToolRegistry())
-    boundary = PluginSettingsBoundary("repair-generation", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("repair-generation", roots, application_provider=lambda: application)
     try:
         application.start()
         result = boundary.marketplace_install({"sourcePath": str(archive_path),
@@ -256,7 +256,7 @@ def test_installed_plugin_with_startup_failure_can_be_reinstalled(tmp_path, monk
     paths = StoragePaths(roots.user_root)
     PluginDesiredStateStore(roots.user_root).set(plugin_id, True)
     application = PluginApplicationHost(roots, "repair-generation", ToolRegistry())
-    boundary = PluginSettingsBoundary("repair-generation", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("repair-generation", roots, application_provider=lambda: application)
     try:
         application.start()
         request = {"sourcePath": str(package(tmp_path / "bad.zip", plugin_id, fail=True)),
@@ -279,7 +279,7 @@ def running_update(tmp_path):
     plugin_id = "fixture.update"
     original = LocalPluginInstaller(roots).install(package(tmp_path / "old.zip", plugin_id), "zip", initial_enabled=True)
     application = PluginApplicationHost(roots, "prepared-update", ToolRegistry())
-    boundary = PluginSettingsBoundary("prepared-update", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("prepared-update", roots, application_provider=lambda: application)
     application.start()
     request = {"sourcePath": str(package(tmp_path / "new.zip", plugin_id, "1.1.0")),
                "pluginId": plugin_id, "version": "1.1.0"}
@@ -361,7 +361,7 @@ def test_market_repairs_plugin_using_retired_model_service(tmp_path, enabled):
     data.parent.mkdir(parents=True)
     data.write_text("remember this", encoding="utf-8")
     application = PluginApplicationHost(roots, "repair-old-model", ToolRegistry())
-    boundary = PluginSettingsBoundary("repair-old-model", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("repair-old-model", roots, application_provider=lambda: application)
     try:
         application.start()
         snapshot = boundary.snapshot()
@@ -438,7 +438,7 @@ def test_duplicate_legacy_plugin_can_be_removed_and_updated_without_losing_share
     data.write_text("remember this")
     config = paths.plugins_config().read_bytes()
     application = PluginApplicationHost(roots, "duplicate-repair", ToolRegistry())
-    boundary = PluginSettingsBoundary("duplicate-repair", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("duplicate-repair", roots, application_provider=lambda: application)
     try:
         application.start()
         snapshot = boundary.snapshot()
@@ -488,7 +488,7 @@ def test_retired_builtin_allows_install_update_and_reinstall_without_losing_data
     data.parent.mkdir(parents=True)
     data.write_text("remember this")
     application = PluginApplicationHost(roots, "retired-builtin", ToolRegistry())
-    boundary = PluginSettingsBoundary("retired-builtin", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("retired-builtin", roots, application_provider=lambda: application)
     try:
         application.start()
         for version in ("1.0.0", "1.1.0"):
@@ -593,7 +593,7 @@ def test_startup_recovery_failure_stays_visible_and_reinstall_recovers_without_r
         patch.setattr(update_transaction.os, "replace", locked_old_code)
         application = PluginApplicationHost(roots, "failed-recovery", ToolRegistry())
         application.start()
-        boundary = PluginSettingsBoundary("failed-recovery", "credential", roots, application_provider=lambda: application)
+        boundary = PluginSettingsBoundary("failed-recovery", roots, application_provider=lambda: application)
         current = next(p for p in boundary.snapshot()["plugins"] if p["pluginId"] == plugin_id)
         assert current["pluginId"] == plugin_id
         assert current["reasonCode"] == "PLUGIN_UPDATE_RECOVERY_FAILED"
@@ -628,7 +628,7 @@ def test_reinstall_preserves_broken_journal_and_repairs_missing_code(tmp_path, j
     data.parent.mkdir(parents=True)
     data.write_text("remember this", encoding="utf-8")
     application = PluginApplicationHost(roots, "broken-journal", ToolRegistry())
-    boundary = PluginSettingsBoundary("broken-journal", "credential", roots, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("broken-journal", roots, application_provider=lambda: application)
     try:
         application.start()
         snapshot = boundary.snapshot()

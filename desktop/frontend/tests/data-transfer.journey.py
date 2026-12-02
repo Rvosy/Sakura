@@ -42,7 +42,7 @@ def run():
             store.initialize()
             store.append(NewTimelineEntry("entry", "turn", "sakura", TimelineKind.HUMAN, "chat",
                 "2026-01-01T10:00:00+08:00", {"text": "多行内容\n用户：这仍是同一条消息"}))
-            boundary = HistoryBoundary("generation", "credential", root,
+            boundary = HistoryBoundary("generation", root,
                 character_provider=lambda: "sakura")
             calls = []
             def transfer(_source, request):
@@ -201,7 +201,7 @@ def run():
             target = root / "target"
             target_store = TimelineStore(StoragePaths(target).timeline_database())
             target_store.initialize()
-            boundary = HistoryBoundary("generation", "credential", target,
+            boundary = HistoryBoundary("generation", target,
                 character_provider=lambda: "sakura")
             menu.click()
             page.get_by_role("menuitem", name="导入聊天记录…").click()

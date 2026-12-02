@@ -288,7 +288,6 @@ class ConcurrentHostRouter:
         message = response(
             request,
             generation_id=str(request["generationId"]),
-            generation_credential=str(request["generationCredential"]),
             protocol_minor=int(request["protocolMinor"]),
             error={
                 "code": "ROUTER_QUEUE_FULL",
@@ -318,7 +317,6 @@ class ConcurrentHostRouter:
         message = response(
             request,
             generation_id=str(request["generationId"]),
-            generation_credential=str(request["generationCredential"]),
             protocol_minor=int(request["protocolMinor"]),
             error={
                 "code": code,

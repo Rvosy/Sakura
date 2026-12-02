@@ -5,12 +5,12 @@ import { isValidCharacterId, validateStudioResponse, visualValidationIssue } fro
 
 test("visual validation preserves resource and plugin field through the native error envelope", () => {
   const message = "形态「立绘」：标签无效|请修改。\n诊断详情";
-  assert.deepEqual(visualValidationIssue(`VISUAL_RESOURCE_INVALID|character.studio|/visuals/resources/portrait.2/expressionRows/1/label|${message}`), {
+  assert.deepEqual(visualValidationIssue({code: "VISUAL_RESOURCE_INVALID", details: {feature: "character.studio", field: "/visuals/resources/portrait.2/expressionRows/1/label", diagnostics: {diagnostic: message}}}), {
     resourceId: "portrait.2", field: "/expressionRows/1/label", message,
   });
-  assert.equal(visualValidationIssue("VISUAL_RESOURCE_INVALID|character.studio"), null);
-  assert.equal(visualValidationIssue("VISUAL_RESOURCE_INVALID|character.studio|theme.primary|invalid"), null);
-  assert.equal(visualValidationIssue("VISUAL_RESOURCE_INVALID|other|/visuals/resources/portrait|invalid"), null);
+  assert.equal(visualValidationIssue({code: "VISUAL_RESOURCE_INVALID", feature: "character.studio"}), null);
+  assert.equal(visualValidationIssue({code: "VISUAL_RESOURCE_INVALID", feature: "character.studio", field: "theme.primary"}), null);
+  assert.equal(visualValidationIssue({code: "VISUAL_RESOURCE_INVALID", feature: "other", field: "/visuals/resources/portrait"}), null);
 });
 
 test("accepts package-safe character ids and rejects traversal aliases", () => {

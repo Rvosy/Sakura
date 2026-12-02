@@ -165,16 +165,12 @@ def main(argv: list[str] | None = None) -> int:
 
     input_stream = sys.stdin.buffer
     output_stream = sys.stdout.buffer
-    credential = input_stream.read(16)
-    if credential is None or len(credential) != 16:
-        return 74
     config = HostConfig(
         RuntimeRoots(
             args.distribution_root.resolve(strict=True),
             args.user_root.resolve(strict=True),
         ),
         args.generation_id,
-        credential.hex(),
     )
     factory = lambda roots, tools: FaultingAssistantAdapter(  # noqa: E731 - injected seam
         roots, tools, args.fault_mode, args.fault_directory, script

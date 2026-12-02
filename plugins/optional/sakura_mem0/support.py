@@ -38,10 +38,6 @@ def external_runtime_sink_active() -> bool:
     return _logger is not None
 
 
-def suppress_runtime_logs() -> contextlib.AbstractContextManager[None]:
-    return contextlib.nullcontext()
-
-
 @contextlib.contextmanager
 def interaction_context(operation_id: str):
     token = _operation_id.set(operation_id)
@@ -265,6 +261,5 @@ __all__ = [
     "log_event",
     "rename_with_retry",
     "replace_with_retry",
-    "suppress_runtime_logs",
     "validate_zip_resource_limits",
 ]

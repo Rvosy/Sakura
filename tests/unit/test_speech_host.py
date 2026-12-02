@@ -56,7 +56,7 @@ def system(tmp_path):
                 wav.writeframes(b"\x01\x00" * 160)
             jobs[request["requestId"]] = store.commit("voice-provider", allocation["artifactId"])
             return {"state": "running", "requestId": request["requestId"], "providerId": "voice-provider"}
-        if method == "poll":
+        if method == "wait":
             return {"state": "succeeded", "requestId": args[0], "providerId": "voice-provider", "artifact": jobs[args[0]]}
         if method == "cancel":
             return {"accepted": args[0] in jobs}
@@ -66,7 +66,7 @@ def system(tmp_path):
         release_committed_artifact=artifacts.release_committed,
         emit_event=lambda *args: facts.append(args),
     )
-    boundary = TTSBoundary("speech-generation", "credential", tmp_path,
+    boundary = TTSBoundary("speech-generation", tmp_path,
         session_provider=lambda: session, plugin_application_provider=lambda: application,
         event_publisher=desktop.append)
     host = SpeechHostService(boundary_provider=lambda: boundary, export_audio=artifacts.export_speech,
@@ -87,8 +87,7 @@ def system(tmp_path):
 
 def completed(system, entry_id="reply-one"):
     job_id = system.host.begin("sakura", entry_id, 0)["jobId"]
-    assert system.host._jobs[job_id].done.wait(3)
-    return system.host.poll(job_id)["result"]
+    return system.host.wait(job_id)["result"]
 
 
 def test_speech_reuses_saved_audio_without_desktop_playback_and_releases_more_than_16_exports(system):
@@ -114,7 +113,7 @@ def test_speech_reuses_saved_audio_without_desktop_playback_and_releases_more_th
         system.artifacts.call("release_received", [reused["artifact"]["artifactId"]])
     assert system.store.count == 0
     assert system.artifacts._speech_exports == set()
-    assert system.boundary._authorizations == {}
+    assert system.boundary._segments == {}
     assert system.facts == system.desktop == []
 
 
@@ -152,7 +151,7 @@ def test_background_speech_is_cancelled_before_recording_commit(system, tmp_path
         nonlocal idle_request
         if method == "begin" and idle_request is None:
             idle_request = args[0]["requestId"]
-        if method == "poll" and args[0] == idle_request:
+        if method == "wait" and args[0] == idle_request:
             polling.set()
             assert release.wait(5)
         if method == "cancel" and args[0] == idle_request:
@@ -215,7 +214,7 @@ def test_hub_idle_fill_uses_host_cache_without_export_or_playback(system, tmp_pa
         assert len(system.generated) == 2
         assert not system.host.cache_status()["busy"]
     assert system.store.count == 0
-    assert system.boundary._authorizations == {}
+    assert system.boundary._segments == {}
     assert system.facts == system.desktop == []
 
 
@@ -231,7 +230,7 @@ def test_hub_idle_deferral_backs_off_and_resumes_without_failure_event(system, t
     application = system.boundary._plugin_application()
     original = application.call_service
     def deferred(key, method, *args, timeout=None):
-        if method == "poll":
+        if method == "wait":
             return {"state": "failed", "requestId": args[0], "providerId": "voice-provider",
                     "errorCode": "TTS_BACKGROUND_DEFERRED"}
         return original(key, method, *args, timeout=timeout)

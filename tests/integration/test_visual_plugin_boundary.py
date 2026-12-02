@@ -108,7 +108,7 @@ def initialized_controller(application, package, monkeypatch):
     monkeypatch.setattr(application, "call_bound_service", prepare)
     adapter = AssistantAdapter(application._roots)
     adapter.bind_application(application)
-    controller = ReadinessController(HostConfig(application._roots, "visual-test-generation", "a" * 32),
+    controller = ReadinessController(HostConfig(application._roots, "visual-test-generation"),
         initializer_factory=lambda *_args: SimpleNamespace(initialize=adapter.initialize, close=adapter.close))
     controller.begin({})
     controller._worker.join(2)
@@ -128,7 +128,7 @@ def test_saved_model_failure_preserves_only_a_live_published_session(visual_appl
 
     application, package, _resource = visual_application
     with initialized_controller(application, package, monkeypatch) as (controller, state):
-        boundary = ProviderSettingsBoundary("visual-test-generation", "a" * 32, package.parents[1],
+        boundary = ProviderSettingsBoundary("visual-test-generation", package.parents[1],
             runtime_apply=controller.apply_provider_configuration, plugin_application_provider=lambda: application)
         boundary.enable()
         request = {"generationId": "visual-test-generation", "generationCredential": "a" * 32, "id": "save",
@@ -214,7 +214,7 @@ def test_session_publication_notifies_chat_after_releasing_publication_lock(visu
     application, package, _resource = visual_application
     with initialized_controller(application, package, monkeypatch) as (controller, _state):
         monkeypatch.setattr(controller, "_lock", PublicationLock())
-        boundary = RealChatBoundary("visual-test-generation", "a" * 32, package.parents[1],
+        boundary = RealChatBoundary("visual-test-generation", package.parents[1],
             session_provider=controller.published_session)
         controller.bind_chat_boundary(boundary)
         events = []
@@ -328,7 +328,7 @@ def test_static_model_cover_needs_no_renderer_or_editor(tmp_path, cover):
         (package / "numeric/model.json").write_text("{}", encoding="utf-8")
         (package / "outside.png").write_bytes(b"outside resource")
         (package / "numeric/resource.json").write_text(json.dumps({"maxAngle": 20, "cover": cover}), encoding="utf-8")
-        boundary = CharacterStudioBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+        boundary = CharacterStudioBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
         boundary._dispatch("studio.character.open", {"characterId": "character"})
         calls = []
         runtime = application.visuals._runtime
@@ -351,7 +351,7 @@ def test_static_model_cover_needs_no_renderer_or_editor(tmp_path, cover):
 def test_model_without_optional_cover_service_still_opens(visual_application):
     from app.core_host.character_studio import CharacterStudioBoundary
     application, package, resource = visual_application
-    boundary = CharacterStudioBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+    boundary = CharacterStudioBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
     boundary._dispatch("studio.character.open", {"characterId": "character"})
     assert boundary._dispatch("studio.visual.previews", {"workspaceId": "character"})["items"] == [{"resourceId": resource.id, "relativePath": None}]
     assert boundary._dispatch("studio.visual.open", {"workspaceId": "character", "resourceId": resource.id})["data"] == {"maxAngle": 20}
@@ -361,7 +361,7 @@ def test_studio_can_repair_missing_resource_entry(visual_application):
     from app.core_host.character_studio import CharacterStudioBoundary
     application, package, resource = visual_application
     (package / resource.root / resource.entry).unlink()
-    boundary = CharacterStudioBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+    boundary = CharacterStudioBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
     opened = boundary._dispatch("studio.character.open", {"characterId": "character"})
     editor = boundary._dispatch("studio.visual.open", {"workspaceId": "character", "resourceId": resource.id})
     assert editor["data"] == {"maxAngle": 20}
@@ -380,7 +380,7 @@ def test_settings_visual_selection_is_personal_and_rebinds_control(visual_applic
     manifest["visuals"]["resources"].append({**resource.to_mapping(), "id": "numeric-2", "name": "另一种形态"})
     path.write_text(json.dumps(manifest), encoding="utf-8")
     before = path.read_bytes()
-    settings = CharacterSettingsBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+    settings = CharacterSettingsBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
     settings.select("character")
     application.bind_character_presentation("character")
     old_binding = application._visual_binding
@@ -399,7 +399,7 @@ def test_settings_visual_selection_is_personal_and_rebinds_control(visual_applic
     settings.select("character", {"character": "numeric-2"})
     assert len(events) == 1, "saving the same form does not emit a change"
     assert old_binding.parse_control(_control(resource, {"angle": 1})).control is None
-    reopened = CharacterSettingsBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+    reopened = CharacterSettingsBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
     assert reopened.visual_snapshot("character")["preferenceResourceId"] == "numeric-2"
     assert path.read_bytes() == before
     install_id = settings.visual_snapshot("character")["resources"][0]["installId"]
@@ -440,7 +440,7 @@ def test_visual_folder_import_preserves_model_references_and_cleans_cancelled_ba
     from app.core_host.character_studio import CharacterStudioBoundary
     from app.config.character_studio import CharacterStudioOperationCancelled, _copy_file_cancellable
     application, package, resource = visual_application
-    boundary = CharacterStudioBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+    boundary = CharacterStudioBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
     boundary._dispatch("studio.character.open", {"characterId": "character"})
     source = tmp_path / "model-source"
     (source / "textures").mkdir(parents=True)
@@ -472,7 +472,7 @@ def test_visual_selection_rejects_removed_resource_without_partial_save(visual_a
     from app.config.settings_service import AppSettingsService
     from app.core_host.character_settings import CharacterSettingsBoundary, CharacterSettingsError
     application, package, _ = visual_application
-    settings = CharacterSettingsBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+    settings = CharacterSettingsBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
     with pytest.raises(CharacterSettingsError) as error:
         settings.select("character", {"character": "removed"})
     assert error.value.code == "VISUAL_RESOURCE_NOT_FOUND"
@@ -486,7 +486,7 @@ def test_incompatible_plugin_preserves_resources_when_saving_public_fields(visua
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     manifest["api"] = 5
     manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
-    boundary = CharacterStudioBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+    boundary = CharacterStudioBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
     opened = boundary._dispatch("studio.character.open", {"characterId": "character"})
     opened["doc"]["displayName"] = "新名字"
     before = (package / resource.root / resource.entry).read_bytes()
@@ -513,7 +513,7 @@ def test_numeric_studio_private_draft_publish_full_archive_and_component_roundtr
     from app.config.character_archive import export_character_archive, import_character_archive
     application, package, _ = visual_application
     root = package.parents[1]
-    boundary = CharacterStudioBoundary("g", "c", root, plugin_application_provider=lambda: application)
+    boundary = CharacterStudioBoundary("g", root, plugin_application_provider=lambda: application)
     def request(name, payload):
         return boundary._dispatch(name, payload)
     opened = request("studio.character.open", {"characterId": "character"})
@@ -568,7 +568,7 @@ def test_missing_plugin_visual_import_survives_publish_and_later_install(visual_
     resource = CharacterVisualResource("later", "fixture.later@1", ".", "resource.json", "待安装形态")
     archive = export_visual_archive(source, resource, {"entry": "resource.json", "data": data,
         "assets": {"mesh": "mesh.bin"}}, tmp_path / "later.visual")
-    boundary = CharacterStudioBoundary("g", "c", root, plugin_application_provider=lambda: application)
+    boundary = CharacterStudioBoundary("g", root, plugin_application_provider=lambda: application)
     boundary._dispatch("studio.character.open", {"characterId": "character"})
     result = boundary._dispatch("studio.visual.import", {"workspaceId": "character", "path": str(archive)})
     doc = result["doc"]
@@ -796,7 +796,7 @@ def test_visual_plugin_failures_retain_remote_diagnostics(tmp_path, method, sign
     try:
         with numeric_application(tmp_path, code) as (application, package, resource):
             profile = CharacterRegistry(package.parents[1]).get("character")
-            boundary = CharacterStudioBoundary("g", "0123456789abcdef0123456789abcdef", package.parents[1], plugin_application_provider=lambda: application)
+            boundary = CharacterStudioBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
             if method == "describe":
                 application.bind_visual_character(profile)
                 for _ in range(3):

@@ -25,7 +25,7 @@ def host(tmp_path: Path, *, current="sakura"):
     timeline = TimelineStore(tmp_path / "timeline.sqlite3")
     timeline.initialize()
     boundary = RealChatBoundary(
-        "generation-mobile", "credential-mobile", tmp_path,
+        "generation-mobile", tmp_path,
         session_provider=lambda: SimpleNamespace(character=SimpleNamespace(id=current, display_name=current)),
         timeline_store=timeline,
     )

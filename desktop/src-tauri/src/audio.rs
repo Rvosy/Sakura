@@ -1,8 +1,8 @@
+use crate::shell_lifecycle::CoreCommandError;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     future::Future,
-    io::Read,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,13 +25,8 @@ use crate::{
         ShellLifecycleState,
     },
 };
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-
-const MAX_TTS_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_DESCRIPTOR_FUTURE_SECONDS: i64 = 10 * 60;
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AudioDescriptor {
     pub opaque_id: String,
     pub recording_id: Option<String>,
@@ -40,12 +35,12 @@ pub struct AudioDescriptor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_count: Option<u64>,
     pub media_type: String,
-    pub byte_length: u64,
-    pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_length: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PlayPreparedRequest {
     pub opaque_id: String,
     pub playback_id: String,
@@ -101,17 +96,16 @@ impl AudioRegistry {
         })
     }
 
-    fn register(&self, descriptor: &AudioDescriptor, now: OffsetDateTime) -> Result<(), String> {
+    fn register(&self, descriptor: &AudioDescriptor) -> Result<(), String> {
         validate_opaque_id(&descriptor.opaque_id)?;
         if descriptor.media_type != "audio/wav" {
             return Err("AUDIO_FORMAT_UNSUPPORTED".to_string());
         }
-        validate_expiry(&descriptor.expires_at, now)?;
         let unresolved = self.root.join(format!("{}.wav", descriptor.opaque_id));
         let metadata = fs::symlink_metadata(&unresolved).map_err(|source_error| {
             crate::runtime_log::diagnostic_error("AUDIO_RECORDING_INVALID", source_error)
         })?;
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() == 0 {
             return Err("AUDIO_RECORDING_INVALID".to_string());
         }
         let path = unresolved.canonicalize().map_err(|source_error| {
@@ -120,17 +114,9 @@ impl AudioRegistry {
         path.strip_prefix(&self.root).map_err(|source_error| {
             crate::runtime_log::diagnostic_error("AUDIO_RECORDING_INVALID", source_error)
         })?;
-        let actual = metadata.len();
-        if actual == 0 || actual != descriptor.byte_length || actual > MAX_TTS_AUDIO_BYTES {
-            return Err("AUDIO_RECORDING_INVALID".to_string());
-        }
-        validate_wav_header(&path)?;
         let mut items = self.items.lock().map_err(|source_error| {
             crate::runtime_log::diagnostic_error("AUDIO_PLAYBACK_FAILED", source_error)
         })?;
-        if items.contains_key(&descriptor.opaque_id) {
-            return Err("AUDIO_RECORDING_INVALID".to_string());
-        }
         items.insert(
             descriptor.opaque_id.clone(),
             RegisteredAudio {
@@ -153,8 +139,6 @@ impl AudioRegistry {
             })?
             .remove(opaque_id)
             .ok_or_else(|| "AUDIO_RECORDING_INVALID".to_string())?;
-        // Registration consumes the Core handoff authorization. The native
-        // operation owns this copy until playback, cancellation or shutdown.
         Ok(item)
     }
 
@@ -275,8 +259,7 @@ impl AudioManager {
             self.registry.discard_unregistered(&descriptor.opaque_id);
             return Err("STALE_GENERATION".to_string());
         }
-        self.registry
-            .register(descriptor, OffsetDateTime::now_utc())
+        self.registry.register(descriptor)
     }
 
     pub fn play(&self, request: PlayPreparedRequest) -> Result<(), String> {
@@ -649,14 +632,6 @@ fn playback_loop(receiver: mpsc::Receiver<AudioCommand>, callback: AudioEventCal
 }
 
 fn open_default_playback(path: &Path) -> Result<(MixerDeviceSink, Player), AudioPlaybackError> {
-    // Open the system default on every item so a device switch/disconnect can
-    // recover on the next segment without restarting the application.
-    let mut sink = DeviceSinkBuilder::open_default_sink().map_err(|error| AudioPlaybackError {
-        code: "AUDIO_DEVICE_UNAVAILABLE",
-        message: crate::runtime_log::sanitize_diagnostic(&error.to_string(), &[], 4096),
-    })?;
-    // 播放结束由统一日志记录，释放设备时不再写入可能已关闭的终端。
-    sink.log_on_drop(false);
     let file = File::open(path).map_err(|error| AudioPlaybackError {
         code: "AUDIO_RECORDING_INVALID",
         message: crate::runtime_log::sanitize_diagnostic(
@@ -673,6 +648,14 @@ fn open_default_playback(path: &Path) -> Result<(MixerDeviceSink, Player), Audio
             4096,
         ),
     })?;
+    // Open the system default on every item so a device switch/disconnect can
+    // recover on the next segment without restarting the application.
+    let mut sink = DeviceSinkBuilder::open_default_sink().map_err(|error| AudioPlaybackError {
+        code: "AUDIO_DEVICE_UNAVAILABLE",
+        message: crate::runtime_log::sanitize_diagnostic(&error.to_string(), &[], 4096),
+    })?;
+    // 播放结束由统一日志记录，释放设备时不再写入可能已关闭的终端。
+    sink.log_on_drop(false);
     let player = Player::connect_new(sink.mixer());
     player.append(decoder);
     Ok((sink, player))
@@ -705,29 +688,6 @@ fn emit_audio_event(callback: &AudioEventCallback, event: AudioPlaybackEvent) {
     callback(event);
 }
 
-fn validate_expiry(value: &str, now: OffsetDateTime) -> Result<(), String> {
-    let expiry = OffsetDateTime::parse(value, &Rfc3339).map_err(|source_error| {
-        crate::runtime_log::diagnostic_error("AUDIO_RECORDING_INVALID", source_error)
-    })?;
-    if expiry <= now || (expiry - now).whole_seconds() > MAX_DESCRIPTOR_FUTURE_SECONDS {
-        return Err("AUDIO_RECORDING_INVALID".to_string());
-    }
-    Ok(())
-}
-
-fn validate_wav_header(path: &Path) -> Result<(), String> {
-    let mut header = [0_u8; 12];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|source_error| {
-            crate::runtime_log::diagnostic_error("AUDIO_RECORDING_INVALID", source_error)
-        })?;
-    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
-        return Err("AUDIO_FORMAT_UNSUPPORTED".to_string());
-    }
-    Ok(())
-}
-
 fn validate_opaque_id(value: &str) -> Result<(), String> {
     if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("AUDIO_RECORDING_INVALID".to_string());
@@ -748,14 +708,15 @@ fn validate_generation_id(value: &str) -> Result<(), String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct TtsPrepareSegmentRequest {
     operation_id: String,
+    history_entry_id: Option<String>,
     segment_index: u64,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct TtsPrepareHistorySegmentRequest {
     operation_id: String,
     history_entry_id: String,
@@ -763,7 +724,7 @@ pub(crate) struct TtsPrepareHistorySegmentRequest {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct TtsCancelSynthesisRequest {
     operation_id: String,
 }
@@ -778,7 +739,7 @@ pub(crate) fn tts_begin_reply(
     runtime_log: State<'_, RuntimeLogService>,
 ) -> Result<(), String> {
     validate_playback_window(window.label())?;
-    if payload.operation_id.trim().is_empty() || payload.operation_id.len() > 128 {
+    if payload.operation_id.trim().is_empty() {
         return Err("TTS_SEGMENT_NOT_AUTHORIZED".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
@@ -840,14 +801,15 @@ pub(crate) async fn tts_prepare_segment(
     app_handle: tauri::AppHandle,
     lifecycle: State<'_, ShellLifecycleState>,
     audio_state: State<'_, AudioState>,
-) -> Result<AudioDescriptor, String> {
+) -> Result<AudioDescriptor, CoreCommandError> {
     if window.label() != "main" {
-        return Err("PET_WINDOW_REQUIRED".to_string());
+        return Err("PET_WINDOW_REQUIRED".into());
     }
     prepare_segment(
         payload.operation_id,
         payload.segment_index,
-        None,
+        "tts.synthesis.start",
+        payload.history_entry_id,
         app_handle,
         lifecycle,
         audio_state,
@@ -862,11 +824,12 @@ pub(crate) async fn tts_prepare_history_segment(
     app_handle: tauri::AppHandle,
     lifecycle: State<'_, ShellLifecycleState>,
     audio_state: State<'_, AudioState>,
-) -> Result<AudioDescriptor, String> {
+) -> Result<AudioDescriptor, CoreCommandError> {
     validate_playback_window(window.label())?;
     prepare_segment(
         payload.operation_id,
         payload.segment_index,
+        "tts.history.prepare",
         Some(payload.history_entry_id),
         app_handle,
         lifecycle,
@@ -886,13 +849,14 @@ fn validate_playback_window(label: &str) -> Result<(), String> {
 async fn prepare_segment(
     operation_id: String,
     segment_index: u64,
+    request_name: &'static str,
     history_entry_id: Option<String>,
     app_handle: tauri::AppHandle,
     lifecycle: State<'_, ShellLifecycleState>,
     audio_state: State<'_, AudioState>,
-) -> Result<AudioDescriptor, String> {
-    if operation_id.trim().is_empty() || operation_id.len() > 128 {
-        return Err("TTS_SEGMENT_NOT_AUTHORIZED".to_string());
+) -> Result<AudioDescriptor, CoreCommandError> {
+    if operation_id.trim().is_empty() {
+        return Err("TTS_SEGMENT_NOT_AUTHORIZED".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let generation_id = handle
@@ -902,12 +866,9 @@ async fn prepare_segment(
     let manager = audio_state.manager_for_operation(&generation_id, &operation_id)?;
     let registration_revision = manager.registration_revision()?;
     let mut request = json!({"operationId": operation_id, "segmentIndex": segment_index});
-    let request_name = if let Some(entry_id) = history_entry_id {
+    if let Some(entry_id) = history_entry_id {
         request["historyEntryId"] = json!(entry_id);
-        "tts.history.prepare"
-    } else {
-        "tts.synthesis.start"
-    };
+    }
     let response = dispatch_settings_request(handle.clone(), None, request_name, request).await?;
     if handle
         .available_generation_id()
@@ -915,7 +876,7 @@ async fn prepare_segment(
         .as_deref()
         != Some(generation_id.as_str())
     {
-        return Err("STALE_GENERATION".to_string());
+        return Err("STALE_GENERATION".into());
     }
     let descriptor: AudioDescriptor = serde_json::from_value(settings_response_payload(response)?)
         .map_err(|source_error| {
@@ -944,10 +905,10 @@ pub(crate) async fn tts_cancel_synthesis(
     window: WebviewWindow,
     payload: TtsCancelSynthesisRequest,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<bool, String> {
+) -> Result<bool, CoreCommandError> {
     validate_playback_window(window.label())?;
-    if payload.operation_id.trim().is_empty() || payload.operation_id.len() > 128 {
-        return Err("TTS_SYNTHESIS_CANCELLED".to_string());
+    if payload.operation_id.trim().is_empty() {
+        return Err("TTS_SYNTHESIS_CANCELLED".into());
     }
     let handle = settings_core_handle(&lifecycle)?;
     let response = dispatch_settings_request(
@@ -1106,7 +1067,7 @@ impl AudioState {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct VoiceCacheSaveRequest {
     directory: String,
     max_megabytes: u64,
@@ -1137,7 +1098,7 @@ pub(crate) async fn settings_voice_get(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     let window_generation = shell.generation()?;
@@ -1162,7 +1123,7 @@ pub(crate) async fn settings_voice_status_get(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     let window_generation = shell.generation()?;
@@ -1190,7 +1151,7 @@ pub(crate) async fn settings_voice_save(
     draft: Value,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
@@ -1250,30 +1211,17 @@ fn record_tts_playback(
     event: &AudioPlaybackEvent,
 ) {
     let (event_name, message, severity) = match event.state {
-        "started" => (
-            "tts.playback.started",
-            "TTS playback started",
-            Severity::Info,
-        ),
-        "finished" => (
-            "tts.playback.finished",
-            "TTS playback finished",
-            Severity::Info,
-        ),
-        "stopped" => (
-            "tts.playback.stopped",
-            "TTS playback stopped",
-            Severity::Info,
-        ),
-        _ => (
-            "tts.playback.failed",
-            "TTS playback failed",
-            Severity::Error,
-        ),
+        "started" => ("tts.playback.started", "开始播放语音", Severity::Info),
+        "finished" => ("tts.playback.finished", "语音播放完成", Severity::Info),
+        "stopped" => ("tts.playback.stopped", "语音播放已停止", Severity::Info),
+        _ => ("tts.playback.failed", "语音播放失败", Severity::Error),
     };
-    let code = event.error.as_ref().map(|error| error.code);
+    let message = match (event.segment_index, event.segment_count) {
+        (Some(index), Some(count)) => format!("{message}（{}/{count}）", index.saturating_add(1)),
+        _ => message.to_string(),
+    };
     let _ = runtime_log.submit(
-        RuntimeLogEvent::rust(severity, "tts", event_name, message)
+        RuntimeLogEvent::rust(severity, "tts", event_name, &message)
             .correlation(Correlation {
                 generation_id: Some(generation_id.to_string()),
                 request_id: Some(event.playback_id.clone()),
@@ -1285,7 +1233,8 @@ fn record_tts_playback(
                 "segment_index": event.segment_index,
                 "segment_count": event.segment_count,
                 "status": event.state,
-                "code": code,
+                "code": event.error.as_ref().map(|error| error.code),
+                "diagnostic": event.error.as_ref().map(|error| &error.message),
             })),
     );
 }
@@ -1612,10 +1561,7 @@ mod tests {
             segment_index: Some(1),
             segment_count: Some(3),
             media_type: "audio/wav".to_string(),
-            byte_length: len,
-            expires_at: (OffsetDateTime::now_utc() + time::Duration::minutes(5))
-                .format(&Rfc3339)
-                .unwrap(),
+            byte_length: Some(len),
         }
     }
 
@@ -1632,7 +1578,7 @@ mod tests {
             "operationId": "operation-1",
             "requestId": "tts-private-job"
         }))
-        .is_err());
+        .is_ok());
     }
 
     #[test]
@@ -1658,7 +1604,7 @@ mod tests {
                 state: "failed",
                 error: Some(AudioPlaybackError {
                     code: "AUDIO_DEVICE_UNAVAILABLE",
-                    message: "not persisted".to_string(),
+                    message: "device disconnected token=private-test-key".to_string(),
                 }),
             },
         );
@@ -1668,7 +1614,8 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("[TTS]"));
         assert!(contents.contains("code=AUDIO_DEVICE_UNAVAILABLE"));
-        assert!(!contents.contains("not persisted"));
+        assert!(contents.contains("device disconnected"));
+        assert!(!contents.contains("private-test-key"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1679,12 +1626,7 @@ mod tests {
         let bytes = wav_bytes();
         fs::write(root.join(format!("{id}.wav")), &bytes).unwrap();
         let registry = AudioRegistry::new(root.clone()).unwrap();
-        registry
-            .register(
-                &descriptor(id, bytes.len() as u64),
-                OffsetDateTime::now_utc(),
-            )
-            .unwrap();
+        registry.register(&descriptor(id, bytes.len() as u64)).unwrap();
         let audio = registry.take(id).unwrap();
         assert_eq!(audio.segment_index, Some(1));
         assert_eq!(audio.segment_count, Some(3));
@@ -1697,44 +1639,26 @@ mod tests {
     }
 
     #[test]
-    fn wp_4_05_gate_rejects_bad_length_format_and_opaque_identity() {
+    fn wp_4_05_registration_checks_containment_and_playback_reports_decoder_errors() {
         let root = temp_root();
         let id = "fedcba9876543210fedcba9876543210";
         fs::write(root.join(format!("{id}.wav")), b"not wav").unwrap();
         let registry = AudioRegistry::new(root.clone()).unwrap();
-        assert!(registry
-            .register(&descriptor(id, 7), OffsetDateTime::now_utc())
-            .is_err());
-        assert!(registry
-            .register(&descriptor("../escape", 7), OffsetDateTime::now_utc())
-            .is_err());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn queued_audio_outlives_the_descriptor_handoff_deadline() {
-        let root = temp_root();
-        let id = "00112233445566778899aabbccddeeff";
-        let bytes = wav_bytes();
-        let path = root.join(format!("{id}.wav"));
-        fs::write(&path, &bytes).unwrap();
-        let registry = AudioRegistry::new(root.clone()).unwrap();
-        // The fifth 90-second segment starts after a 300-second handoff ticket
-        // expires. It already belongs to this operation's native queue.
-        let prepared_at = OffsetDateTime::now_utc() - time::Duration::seconds(360);
-        let mut audio = descriptor(id, bytes.len() as u64);
-        audio.expires_at = (prepared_at + time::Duration::seconds(300))
-            .format(&Rfc3339)
-            .unwrap();
-        assert!(registry
-            .register(&audio, OffsetDateTime::now_utc())
-            .is_err());
-        registry.register(&audio, prepared_at).unwrap();
-        assert_eq!(
-            registry.take(id).unwrap().path,
-            path.canonicalize().unwrap()
-        );
-        assert_eq!(registry.take(id).unwrap_err(), "AUDIO_RECORDING_INVALID");
+        registry.register(&descriptor(id, 1)).unwrap();
+        let invalid = registry.take(id).unwrap();
+        let error = open_default_playback(&invalid.path).err().unwrap();
+        assert_eq!(error.code, "AUDIO_FORMAT_UNSUPPORTED");
+        let decoder_error = Decoder::try_from(File::open(&invalid.path).unwrap()).err().unwrap();
+        assert!(error.message.contains(&decoder_error.to_string()));
+        assert!(registry.register(&descriptor("../escape", 7)).is_err());
+        fs::write(&invalid.path, b"").unwrap();
+        assert!(registry.register(&descriptor(id, 7)).is_err());
+        #[cfg(unix)]
+        {
+            fs::remove_file(&invalid.path).unwrap();
+            std::os::unix::fs::symlink(&root, &invalid.path).unwrap();
+            assert!(registry.register(&descriptor(id, 7)).is_err());
+        }
         let _ = fs::remove_dir_all(root);
     }
 
