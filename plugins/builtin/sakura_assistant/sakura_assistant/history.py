@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-import json
-from pathlib import Path
+import logging
 from typing import Any, Callable, Iterator, Mapping
 
 from sakura_context import ContextHistorySource, ContextSnapshot, ContextTurn, ContextTurnDecision
@@ -73,8 +72,6 @@ class PagedHistory:
         self._character_id = character_id
         self._snapshot_cursor = snapshot_cursor
         self._now = now
-        self._artifacts = artifacts
-        self._history_token = history_token
         self._cancel_checker = cancel_checker
         self._pages = {category: _HistoryPage() for category in ("conversation", "observation", "proactive")}
         self._turns: dict[str, _ProjectedTurn] = {}
@@ -156,27 +153,10 @@ class PagedHistory:
         page = self._pages[category]
         result = self._timeline.read_turn_page({
             "characterId": self._character_id, "category": category, "limit": 16,
-            "historyToken": self._history_token,
             "beforeCursor": page.cursor, "snapshotCursor": self._snapshot_cursor,
             "observationSince": (self._now - timedelta(seconds=RECENT_OBSERVATION_TTL_SECONDS)).isoformat(),
             "proactiveSince": (self._now - timedelta(seconds=RECENT_PROACTIVE_TTL_SECONDS)).isoformat(),
         })
-        if "artifact" in result:
-            descriptor = result["artifact"]
-            artifact_id = descriptor["artifactId"]
-            if self._artifacts is None:
-                raise ValueError("TIMELINE_ARTIFACT_UNAVAILABLE")
-            try:
-                self._check_cancelled()
-                artifact = self._artifacts.resolve(artifact_id)
-                if artifact["mediaType"] != "application/json" or artifact["byteLength"] != descriptor["byteLength"]:
-                    raise ValueError("TIMELINE_ARTIFACT_INVALID")
-                payload = Path(artifact["path"]).read_bytes()
-                if len(payload) != artifact["byteLength"]:
-                    raise ValueError("TIMELINE_ARTIFACT_INVALID")
-                result = json.loads(payload)
-            finally:
-                self._artifacts.release_received(artifact_id)
         self._check_cancelled()
         snapshot = result["snapshotCursor"]
         if not isinstance(snapshot, str) or not snapshot or (
@@ -188,17 +168,25 @@ class PagedHistory:
             not isinstance(next_cursor, str) or not next_cursor or next_cursor == page.cursor
         ):
             raise ValueError("TIMELINE_CURSOR_INVALID")
-        records = [[record_from_mapping(value) for value in turn] for turn in result["turns"]]
-        if next_cursor is not None and not records:
-            raise ValueError("TIMELINE_CURSOR_INVALID")
-        for entries in records:
-            if not entries or any(
-                entry.character_id != self._character_id or entry.turn_id != entries[0].turn_id
-                for entry in entries
-            ):
-                raise ValueError("TIMELINE_ROW_INVALID")
         self._snapshot_cursor = snapshot
-        for entries in records:
+        for turn in result["turns"]:
+            if not isinstance(turn, list):
+                continue
+            entries = []
+            for value in turn:
+                try:
+                    entry = record_from_mapping(value)
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    logging.getLogger(__name__).warning("跳过无效的对话条目", exc_info=True)
+                    continue
+                if (entry.character_id != self._character_id or not isinstance(entry.payload, Mapping)
+                        or entry.kind not in {"human", "assistant", "observation", "system"}
+                        or (entries and entry.turn_id != entries[0].turn_id)):
+                    logging.getLogger(__name__).warning("跳过不匹配的对话条目 entry_id=%s", entry.entry_id)
+                    continue
+                entries.append(entry)
+            if not entries:
+                continue
             turn_id = entries[0].turn_id
             projection = self._projections.get(turn_id)
             if projection is None:

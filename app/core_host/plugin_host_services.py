@@ -106,22 +106,20 @@ class _LoggingHostService:
         if (not isinstance(batch, list) or not 1 <= len(batch) <= 8
                 or type(dropped) is not int or not 0 <= dropped <= 2**63 - 1):
             raise HostServiceError("LOG_PAYLOAD_INVALID")
-        for item in batch:
-            if (not isinstance(item, Mapping) or set(item) != {"severity", "message", "fields"}
-                    or item["severity"] not in {"debug", "info", "warning", "error"}
-                    or not isinstance(item["message"], str) or not isinstance(item["fields"], Mapping)):
-                raise HostServiceError("LOG_PAYLOAD_INVALID")
         if dropped:
             log_message("warning", "插件日志发送拥塞或中断，部分记录已丢弃",
                 fields={"dropped_count": dropped}, component=channel, plugin_id=plugin_id, plugin_name=plugin_name or None)
         for item in batch:
-            if item["fields"].get("event") == "model.call.metric":
+            if not isinstance(item, Mapping):
+                continue
+            fields = item.get("fields") or {}
+            if isinstance(fields, Mapping) and fields.get("event") == "model.call.metric":
                 from app.core_host.runtime_logging import submit_telemetry_model_call
-                submit_telemetry_model_call(item["fields"].get("modelCall", {}))
+                submit_telemetry_model_call(fields.get("modelCall", {}))
                 # Metric fields never enter the free-form log or breadcrumbs,
                 # including rejected payloads supplied by a plugin.
                 continue
-            log_message(item["severity"], item["message"], fields=item["fields"],
+            log_message(item.get("severity", "info"), item.get("message", ""), fields=fields,
                 component=channel, plugin_id=plugin_id, plugin_name=plugin_name or None)
         # Core owns downstream loss accounting; the SDK counts transport loss only.
         return {"accepted": True}
@@ -149,74 +147,29 @@ class _TimelineHostService:
         self,
         store: object,
         current_character_id: Callable[[], str | None],
-        artifact_store: object | None = None,
     ) -> None:
         self._store = store
         self._current_character_id = current_character_id
-        self._artifact_store = artifact_store
-        self._history_lock = threading.RLock()
-        self._history: dict[str, tuple[str, str, str, set[str]]] = {}
-
-    def grant(self, plugin_id: str, character_id: str, snapshot_cursor: str | None = None) -> dict[str, str]:
-        snapshot = snapshot_cursor if snapshot_cursor is not None else self._store.latest_cursor(character_id)
-        token = secrets.token_urlsafe(24)
-        with self._history_lock:
-            self._history[token] = (plugin_id, character_id, snapshot, set())
-        return {"historyToken": token, "snapshotCursor": snapshot}
-
-    def revoke(self, token: str) -> None:
-        with self._history_lock:
-            binding = self._history.pop(token, None)
-        if binding is not None and self._artifact_store is not None:
-            for artifact_id in binding[3]:
-                self._artifact_store.release(binding[0], artifact_id)
-
-    def revoke_scope(self, plugin_id: str) -> None:
-        with self._history_lock:
-            tokens = [token for token, binding in self._history.items() if binding[0] == plugin_id]
-        for token in tokens:
-            self.revoke(token)
 
     def _read_turn_page(self, request: Mapping[str, Any]) -> object:
         from datetime import datetime
 
-        token = request.get("historyToken")
-        binding = self._history.get(token) if isinstance(token, str) else None
-        if binding is None or HOST_CALLER.get() != binding[0] or (
-            request.get("characterId") != binding[1] or request.get("snapshotCursor") != binding[2]
-        ):
-            raise HostServiceError("TIMELINE_HISTORY_UNAVAILABLE")
-        page = self._store.read_turn_page(binding[1],
+        page = self._store.read_turn_page(
+            request.get("characterId") or self._current_character_id(),
             category=request.get("category"), limit=request.get("limit", 16),
-            before_cursor=request.get("beforeCursor"), snapshot_cursor=binding[2],
+            before_cursor=request.get("beforeCursor"), snapshot_cursor=request.get("snapshotCursor"),
             observation_since=datetime.fromisoformat(request["observationSince"]),
             proactive_since=datetime.fromisoformat(request["proactiveSince"]),
-            max_bytes=_TIMELINE_RESPONSE_ENTRY_BYTES)
-        result = {"turns": [[{**_timeline_entry_mapping(entry), "sequence": entry.seq} for entry in turn]
-                            for turn in page.turns],
-                  "nextCursor": page.next_cursor, "snapshotCursor": page.snapshot_cursor}
-        payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(payload) <= _TIMELINE_RESPONSE_ENTRY_BYTES:
-            return result
-        if self._artifact_store is None:
-            raise HostServiceError("TIMELINE_ARTIFACT_UNAVAILABLE")
-        allocation = self._artifact_store.allocate(binding[0], {"mediaType": "application/json", "suffix": ".json"})
-        artifact_id = allocation["artifactId"]
-        try:
-            Path(allocation["path"]).write_bytes(payload)
-            descriptor = self._artifact_store.commit(binding[0], artifact_id)
-        except Exception:
-            self._artifact_store.release(binding[0], artifact_id)
-            raise
-        binding[3].add(artifact_id)
-        return {"artifact": descriptor}
+        )
+        return {"turns": [[{**_timeline_entry_mapping(entry), "sequence": entry.seq} for entry in turn]
+                          for turn in page.turns],
+                "nextCursor": page.next_cursor, "snapshotCursor": page.snapshot_cursor}
 
     def call(self, method: str, args: Sequence[Any]) -> object:
         if method == "read_turn_page" and len(args) == 1:
             try:
                 request = _mapping(args[0], "TIMELINE_ARGUMENTS_INVALID")
-                with self._history_lock:
-                    return self._read_turn_page(request)
+                return self._read_turn_page(request)
             except HostServiceError:
                 raise
             except Exception as exc:
@@ -1959,7 +1912,7 @@ class PluginHostServices:
                                      usage_store=usage_store)
         self._diagnostics = _DiagnosticsHostService()
         self._character = _CharacterHostService(character_store)
-        self._timeline = _TimelineHostService(timeline_store, current_character_id, artifact_store)
+        self._timeline = _TimelineHostService(timeline_store, current_character_id)
         self._tools = _ToolsHostService(
             tool_registry,
             invoke_callback,
@@ -2010,12 +1963,6 @@ class PluginHostServices:
 
     def model_catalog(self):
         return self._model_slots.catalog()
-
-    def grant_history(self, plugin_id: str, character_id: str, snapshot_cursor: str | None = None) -> dict[str, str]:
-        return self._timeline.grant(plugin_id, character_id, snapshot_cursor)
-
-    def revoke_history(self, history_token: str) -> None:
-        self._timeline.revoke(history_token)
 
     def decorate_settings_snapshot(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
         return {

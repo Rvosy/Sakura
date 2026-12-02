@@ -8,6 +8,7 @@ from app.plugins.visuals import VisualCapability
 
 
 PLUGIN_API_V4_VERSION = 4
+PLUGIN_RUNTIME_MODES = ("in_process", "subprocess")
 
 
 @dataclass(frozen=True)
@@ -30,3 +31,4 @@ class PluginSpec:
     plugin_root: Path | None = None
     source: str = "manifest"
     visuals: tuple[VisualCapability, ...] = ()
+    runtime: str | None = None

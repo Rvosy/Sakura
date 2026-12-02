@@ -7,7 +7,7 @@ from app.plugins.runtime_v4 import PluginRuntimeError
 from tests.integration.test_context_plugin_chat import chat
 
 
-@pytest.mark.parametrize("failure", ["descriptor", "timeline_read", "timeline_write", "artifact", "begin_rejected"])
+@pytest.mark.parametrize("failure", ["descriptor", "timeline_read", "timeline_write", "input", "begin_rejected", "wrapped_rejection"])
 def test_failure_before_begin_keeps_healthy_assistant_and_next_turn_usable(chat, monkeypatch, failure):
     application = chat.application
     identity = application.service_identity("sakura.assistant")
@@ -34,17 +34,19 @@ def test_failure_before_begin_keeps_healthy_assistant_and_next_turn_usable(chat,
             failing.setattr(chat.timeline, "latest_cursor", unavailable)
         elif failure == "timeline_write":
             failing.setattr(chat.timeline, "append_many", unavailable)
-        elif failure == "artifact":
+        elif failure == "input":
             failing.setattr(application, "create_assistant_input", unavailable)
         else:
             def reject(service, owner, method, *args, **kwargs):
                 calls.append(method)
                 assert method == "begin"
+                if failure == "wrapped_rejection":
+                    raise PluginRuntimeError("PLUGIN_CALL_FAILED", diagnostics={"cause_code": "ASSISTANT_BUSY"})
                 raise PluginRuntimeError("ASSISTANT_BUSY")
             failing.setattr(application, "call_bound_service", reject)
         assert chat.send("before-begin", "first attempt")["name"] == "chat.failed"
 
-    assert calls == (["begin"] if failure == "begin_rejected" else [])
+    assert calls == (["begin"] if failure in {"begin_rejected", "wrapped_rejection"} else [])
     if failure in {"descriptor", "timeline_read", "timeline_write"}:
         release.assert_not_called()
     abort.assert_not_called()

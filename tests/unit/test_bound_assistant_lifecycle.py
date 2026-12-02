@@ -100,7 +100,7 @@ def test_lost_begin_ack_never_replays_and_preserves_input_until_process_exit(abo
     assert application.input_released is not abort_fails
 
 
-def test_poll_failure_cancels_and_waits_before_releasing_history_grant():
+def test_poll_failure_cancels_and_waits_before_releasing_input():
     application = Application(fail_at="poll")
     with pytest.raises(PluginRuntimeError) as caught:
         assistant(application).run_turn({"operationId": "turn"}, cancel_checker=lambda: None)

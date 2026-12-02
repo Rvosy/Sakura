@@ -6,6 +6,7 @@ description: 为角色选择语音输出引擎。
 version: 0.2.0
 frontendModules:
   playback: frontend/playback.mjs
+runtime: in_process
 entry: plugin:SakuraTTSHubPlugin
 enabled: true
 priority: 100

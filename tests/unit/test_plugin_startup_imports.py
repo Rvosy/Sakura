@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import json
 import shutil
 import threading
@@ -85,7 +86,7 @@ def test_model_settings_enable_and_reload_do_not_wait_for_cold_sdk(tmp_path, ini
     roots = RuntimeRoots(distribution, user)
     PluginDesiredStateStore(user).set(plugin_id, initially_enabled)
     application = PluginApplicationHost(roots, "cold-sdk", ToolRegistry())
-    boundary = PluginSettingsBoundary("cold-sdk", "fixture", roots,
+    boundary = PluginSettingsBoundary("cold-sdk", roots,
                                       application_provider=lambda: application)
     try:
         application.start()
@@ -99,17 +100,20 @@ def test_model_settings_enable_and_reload_do_not_wait_for_cold_sdk(tmp_path, ini
                 assert current["applicationState"] == "applied", current
                 assert current["applicationReasonCode"] == "READY"
                 assert current["plugins"][0]["state"] == ("active" if enabled else "disabled")
-        before_pid = application._manager.snapshot()["plugins"][0]["pid"]
+        before_scope = application.service_identity(plugin_id)["scopeId"]
+        assert str(dependencies) in sys.path
         saved = boundary.save({"pluginId": plugin_id, "sectionId": "request",
                                "values": {"timeout_seconds": 61}})
         assert saved["applicationState"] == "applied"
         assert saved["applicationReasonCode"] == "READY"
         after = application._manager.snapshot()["plugins"][0]
         assert after["state"] == "active", after
-        assert after["pid"] != before_pid  # Configuration really restarted the worker.
+        assert after["pid"] == os.getpid()
+        assert application.service_identity(plugin_id)["scopeId"] != before_scope
         assert not (dependencies / "sdk-import-attempted").exists()
     finally:
         application.close()
+    assert str(dependencies) not in sys.path
 
 
 def test_plugin_initialization_waits_for_its_owned_work_instead_of_eight_seconds(tmp_path):

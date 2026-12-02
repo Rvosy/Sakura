@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
-from pathlib import Path
+
+import json
+import sqlite3
 
 import pytest
 
 from app.core_host.plugin_artifacts import PluginArtifactStore
-from app.core_host.plugin_host_services import HostServiceError, _TimelineHostService
-from app.plugins.host_services import HOST_CALLER
-from app.plugins.sakura_plugin_sdk import _encode_json
+from app.core_host.plugin_host_services import PluginHostServices, _TimelineHostService
 from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore
 from sakura_context import ContextRequest
 from sakura_cancellation import OperationCancelled
@@ -18,7 +18,6 @@ from sakura_assistant.llm.prompts.runtime import ContextPolicy
 
 
 NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
-OWNER = "sakura.assistant"
 
 
 def entry(index: str, turn: str, *, kind: TimelineKind = TimelineKind.HUMAN,
@@ -36,33 +35,16 @@ def entry(index: str, turn: str, *, kind: TimelineKind = TimelineKind.HUMAN,
 
 
 class TimelineProxy:
-    def __init__(self, host):
-        self.host = host
+    def __init__(self, read_page):
+        self.read_page = read_page
         self.requests = []
         self.responses = []
 
     def read_turn_page(self, request):
-        token = HOST_CALLER.set(OWNER)
-        try:
-            response = self.host.call("read_turn_page", [request])
-            _encode_json(response)  # The real RPC's frame limit applies here.
-            self.requests.append(request)
-            self.responses.append(response)
-            return response
-        finally:
-            HOST_CALLER.reset(token)
-
-
-class ArtifactProxy:
-    def __init__(self, store):
-        self.store = store
-
-    def resolve(self, artifact_id):
-        artifact = self.store.resolve_committed(OWNER, artifact_id)
-        return {"path": str(artifact.path), "mediaType": artifact.media_type, "byteLength": artifact.byte_length}
-
-    def release_received(self, artifact_id):
-        return self.store.release(OWNER, artifact_id)
+        response = self.read_page(request)
+        self.requests.append(request)
+        self.responses.append(response)
+        return response
 
 
 def history_for(tmp_path, entries):
@@ -70,12 +52,13 @@ def history_for(tmp_path, entries):
     store.initialize()
     store.append_many(entries)
     artifacts = PluginArtifactStore(tmp_path, "generation-test")
-    host = _TimelineHostService(store, lambda: "different-current-character", artifacts)
-    grant = host.grant(OWNER, "sakura")
-    proxy = TimelineProxy(host)
-    history = PagedHistory(proxy, "sakura", grant["snapshotCursor"], NOW,
-                           ArtifactProxy(artifacts), grant["historyToken"])
-    return store, artifacts, host, proxy, history, grant
+    host = PluginHostServices(None, artifact_store=artifacts, timeline_store=store,
+                              current_character_id=lambda: "different-current-character",
+                              character_store=None, invoke_callback=None)
+    cursor = store.latest_cursor("sakura")
+    proxy = TimelineProxy(lambda request: host.call("sakura.host.timeline", "read_turn_page", [request]))
+    history = PagedHistory(proxy, "sakura", cursor, NOW)
+    return store, artifacts, proxy, history
 
 
 def select(history, budget):
@@ -86,7 +69,7 @@ def select(history, budget):
 
 def test_real_paged_history_replays_cache_and_reads_more_only_for_a_larger_budget(tmp_path):
     text = "x" * 2_048
-    store, _, _, proxy, history, _ = history_for(
+    store, _, proxy, history = history_for(
         tmp_path, [entry(str(index), str(index), text=text) for index in range(2_000)],
     )
     cost = next(iter(history.source().conversations)).estimated_tokens
@@ -106,21 +89,21 @@ def test_real_paged_history_replays_cache_and_reads_more_only_for_a_larger_budge
     assert all(message["role"] == "user" and message["content"] == text for message in messages[1::2])
 
 
-def test_large_complete_turn_uses_artifact_and_releases_it_after_reading(tmp_path):
+def test_large_complete_turn_returns_every_entry_inline(tmp_path):
     entries = [entry("human", "large")]
     entries.extend(entry(f"system-{index}", "large", kind=TimelineKind.SYSTEM, text="x" * 65_536) for index in range(20))
-    _, artifacts, _, proxy, history, _ = history_for(tmp_path, entries)
+    _, artifacts, proxy, history = history_for(tmp_path, entries)
     snapshot = select(history, 1_000_000)
     assert [turn.turn_id for turn in snapshot.selected_turns] == ["large"]
     messages = history.messages(snapshot)
     assert len(messages) == 22
     assert messages[-1]["content"] == "[Host fact] " + "x" * 65_536
-    assert any("artifact" in response for response in proxy.responses)
+    assert [row["entryId"] for row in proxy.responses[0]["turns"][0]] == [item.entry_id for item in entries]
     assert artifacts.count == 0
 
 
 def test_multiple_large_turns_use_bounded_pages_without_splitting_or_losing_them(tmp_path):
-    _, artifacts, _, proxy, history, _ = history_for(
+    _, artifacts, proxy, history = history_for(
         tmp_path, [entry(str(index), str(index), text="x" * 65_536) for index in range(20)],
     )
     snapshot = select(history, 1_000_000)
@@ -139,7 +122,7 @@ def test_proactive_limit_ttl_and_observation_reply_do_not_duplicate_context(tmp_
         entry("observation", "observation", kind=TimelineKind.OBSERVATION, origin=origin, semantic=True, text="semantic observation"),
         entry("observed-reply", "observation", kind=TimelineKind.ASSISTANT, origin="proactive", text="observed reply"),
     ])
-    _, _, _, _, history, _ = history_for(tmp_path, entries)
+    _, _, _, history = history_for(tmp_path, entries)
     proactive = history.proactive_messages()
     assert len(proactive) == 1
     content = proactive[0]["content"]
@@ -162,7 +145,7 @@ def test_plugin_visual_history_filters_invalid_and_expired_summaries_and_keeps_s
     unanalyzed = replace(observation("unanalyzed"), payload={**valid.payload, "visual": {
         "imageCount": 1, "capturedAt": NOW.isoformat(),
     }})
-    store, _, _, _, history, _ = history_for(tmp_path, [
+    store, _, _, history = history_for(tmp_path, [
         valid,
         observation("boundary", created_at=NOW - timedelta(hours=2)),
         observation("expired", created_at=NOW - timedelta(hours=2, seconds=1)),
@@ -182,7 +165,7 @@ def test_plugin_visual_history_filters_invalid_and_expired_summaries_and_keeps_s
 
 
 def test_corrupt_projected_turn_is_diagnosed_without_preventing_older_valid_turn(tmp_path):
-    _, _, _, _, history, _ = history_for(tmp_path, [
+    _, _, _, history = history_for(tmp_path, [
         entry("valid", "valid"), entry("broken-a", "broken"), entry("broken-b", "broken"),
     ])
     snapshot = select(history, 100)
@@ -190,50 +173,16 @@ def test_corrupt_projected_turn_is_diagnosed_without_preventing_older_valid_turn
     assert [(turn.turn_id, turn.drop_reason) for turn in snapshot.dropped_turns] == [("broken", "corrupt_or_empty")]
 
 
-@pytest.mark.parametrize("change", ["caller", "character", "snapshot", "revoke"])
-def test_frozen_history_authority_rejects_mismatched_or_revoked_requests(tmp_path, change):
-    _, _, host, _, _, grant = history_for(tmp_path, [entry("human", "chat")])
-    request = {"characterId": "sakura", "snapshotCursor": grant["snapshotCursor"],
-               "historyToken": grant["historyToken"], "category": "conversation",
-               "observationSince": NOW.isoformat(), "proactiveSince": NOW.isoformat()}
-    caller = "other" if change == "caller" else OWNER
-    if change == "character":
-        request["characterId"] = "other"
-    if change == "snapshot":
-        request["snapshotCursor"] = "forged"
-    if change == "revoke":
-        host.revoke(grant["historyToken"])
-    token = HOST_CALLER.set(caller)
-    try:
-        with pytest.raises(HostServiceError, match="TIMELINE_HISTORY_UNAVAILABLE"):
-            host.call("read_turn_page", [request])
-    finally:
-        HOST_CALLER.reset(token)
-
-
-def test_history_revocation_releases_unconsumed_large_page_artifact(tmp_path):
-    _, artifacts, host, proxy, _, grant = history_for(tmp_path, [
-        entry("human", "large"),
-        *[entry(f"system-{index}", "large", kind=TimelineKind.SYSTEM, text="x" * 65_536) for index in range(20)],
-    ])
-    response = proxy.read_turn_page({"characterId": "sakura", "snapshotCursor": grant["snapshotCursor"],
-        "historyToken": grant["historyToken"], "category": "conversation",
-        "observationSince": NOW.isoformat(), "proactiveSince": NOW.isoformat()})
-    assert "artifact" in response and artifacts.count == 1
-    host.revoke_scope(OWNER)
-    assert artifacts.count == 0
-
-
-def test_cancellation_after_receiving_a_large_page_releases_its_artifact(tmp_path):
-    _, artifacts, _, proxy, _, grant = history_for(tmp_path, [
+def test_cancellation_after_receiving_a_large_page_stops_projection(tmp_path):
+    store, artifacts, proxy, _ = history_for(tmp_path, [
         entry("human", "large"),
         *[entry(f"system-{index}", "large", kind=TimelineKind.SYSTEM, text="x" * 65_536) for index in range(20)],
     ])
     def cancel_after_response():
         if proxy.responses:
             raise OperationCancelled()
-    history = PagedHistory(proxy, "sakura", grant["snapshotCursor"], NOW,
-                           ArtifactProxy(artifacts), grant["historyToken"], cancel_after_response)
+    history = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW,
+                           cancel_checker=cancel_after_response)
     with pytest.raises(OperationCancelled):
         select(history, 1_000_000)
     assert artifacts.count == 0
@@ -259,7 +208,7 @@ def test_next_day_model_request_keeps_history_times_and_session_boundaries(tmp_p
         replace(entry("opened", "opened", kind=TimelineKind.SYSTEM, created_at=reopened),
                 origin="host", payload={"text": "桌宠已启动，这是本次运行会话的开始。", "eventType": "app.started"}),
     ]
-    store, _, _, _, history, _ = history_for(tmp_path, entries)
+    store, _, _, history = history_for(tmp_path, entries)
     before = store.read_all("sakura")
     client = AssistantModelClient(DialogueSettings(model="model"), model_client=LocalModelClient())
     captured = []
@@ -294,3 +243,60 @@ def test_next_day_model_request_keeps_history_times_and_session_boundaries(tmp_p
     assert {row.entry_id for row in store.read_context_candidates(
         "sakura", observation_since=NOW - timedelta(hours=2), proactive_since=NOW - timedelta(hours=1),
     )} == {item.entry_id for item in entries}
+
+def test_sqlite_upgrade_keeps_extended_and_long_turns_across_all_history_readers(tmp_path, caplog):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    segments = [{"text": f"段{i}", "future": 1, "control": "obsolete"} for i in range(80)]
+    rows = [
+        ("h", "long", "human", {"text": "问题", "oldVersion": 1}),
+        ("bad", "long", "assistant", "{broken"),
+        ("obs", "long", "observation", {"text": "观察", "obsolete": True, "notificationKind": "future",
+            "visual": {"analysisStatus": "future", "images": [None, {"id": "0" * 32, "future": 5}]}}),
+        ("a", "long", "assistant", {"segments": segments, "future": True}),
+        ("s", "system", "system", {"text": "系统事实", "extra": True}),
+        ("h2", "old", "human", {"text": "旧问题"}),
+        ("a2", "old", "assistant", {"text": "旧回复"}),
+        ("bad-list", "broken", "human", []),
+        ("bad-kind", "broken", "future", {}),
+    ]
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("PRAGMA ignore_check_constraints=ON")
+        connection.executemany(
+            "INSERT INTO timeline_entries(entry_id, turn_id, character_id, kind, origin, created_at, payload_json) "
+            "VALUES (?, ?, 'sakura', ?, 'chat', ?, ?)",
+            [(eid, turn, kind, NOW.isoformat(), raw if isinstance(raw, str) else json.dumps(raw))
+             for eid, turn, kind, raw in rows],
+        )
+    entries, _, _, _ = store.read_history_page("sakura", 20)
+    assert [row.entry_id for row in entries] == ["h", "obs", "a", "s", "h2", "a2"]
+    assert entries[0].payload == {"text": "问题"}
+    assert entries[1].payload["visual"]["images"] == [{"id": "0" * 32}]
+    assert len(entries[2].payload["segments"]) == 80
+    assert entries[2].payload["segments"][-1] == {
+        "text": "段79", "translation": "", "portrait": "", "tone": "", "suppressTts": False,
+    }
+    assert entries[-1].payload["segments"][0]["text"] == "旧回复"
+    assert "entry_id=bad seq=2" in caplog.text
+    assert [e.entry_id for e in store.read_history_page("sakura", 5, query="段79")[0]] == ["a"]
+    bounds = {"observation_since": NOW, "proactive_since": NOW}
+    page = store.read_turn_page("sakura", category="conversation", **bounds)
+    assert [[e.entry_id for e in turn] for turn in page.turns] == [["h2", "a2"], ["s"], ["h", "obs", "a"]]
+    host = _TimelineHostService(store, lambda: "sakura")
+    proxy = TimelineProxy(lambda request: host.call("read_turn_page", [request]))
+    history = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    messages = history.recent_messages(50)
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == [
+        "\n".join(item["text"] for item in segments), "旧回复",
+    ]
+
+def test_mixed_plugin_page_retains_healthy_rows_and_ignores_empty_turns(tmp_path):
+    _, _, proxy, history = history_for(tmp_path, [entry("healthy", "turn")])
+    read_page = proxy.read_turn_page
+    def mixed_page(request):
+        page = read_page(request)
+        turn = page["turns"][0]
+        page["turns"] = [[], [None, {**turn[0], "characterId": "other"}, *turn, {"sequence": "bad"}]]
+        return page
+    proxy.read_turn_page = mixed_page
+    assert [m["content"] for m in history.recent_messages() if m["role"] == "user"] == ["hello"]

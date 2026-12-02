@@ -85,13 +85,13 @@ Responses 适配可复用 [`sakura_openai_responses`](../../app/plugin_sdk/sakur
 | 导出方法 | 输入与结果 |
 |---|---|
 | `prepare(session)` | 返回 `state: ready/degraded/setup_required/failed`、`code/message/retryable`，可附 modelBindings |
-| `begin({operationId, input})` | input 为已交付的 JSON Artifact，返回 operationId |
+| `begin({operationId, input})` | input 为请求对象。外部子进程的输入超过 RPC 帧上限的一半时，Core 交付 JSON Artifact。返回 operationId |
 | `poll(operationId, afterSequence=0, waitMs=500)` | 返回 `state/sequence/progress`，失败可附 failure |
-| `result(operationId)` | 返回已提交的 JSON Artifact |
+| `result(operationId)` | 返回结果对象，也支持外部提供方返回已提交的 JSON Artifact |
 | `cancel(operationId)` | 请求取消，返回 `{cancelled: true}` |
 | `release(operationId, terminalStatus)` | 告知 Core 裁决并回收；`released: false` 表示工作仍在退出 |
 
-输入含 `operationId/session/turnId/message/historyCursor/historyNow/entryIds/historyToken`，可带 `event/attachment/humanEntryId/observationEntryIds`。session 含角色、循环设置、应用版本、模型引用、绑定及 `replyVisual`；不携带模型凭据。结果形状为：
+输入含 `operationId/session/turnId/message/historyCursor/historyNow/entryIds`，可带 `event/attachment/humanEntryId/observationEntryIds`。session 含角色、循环设置、应用版本、模型引用、绑定及 `replyVisual`；不携带模型凭据。结果形状为：
 
 ```json
 {
@@ -101,7 +101,7 @@ Responses 适配可复用 [`sakura_openai_responses`](../../app/plugin_sdk/sakur
 }
 ```
 
-`sakura.host.timeline.read_turn_page(request)` 为 Assistant 提供完整轮次。request 必须包含 `historyToken/characterId/snapshotCursor/category/limit/observationSince/proactiveSince`，可带 `beforeCursor`。`observationSince` 与 `proactiveSince` 使用 ISO 日期时间字符串；category 为 `conversation/observation/proactive`。返回 `turns/nextCursor/snapshotCursor`，大结果通过 Artifact 返回。一次聊天固定历史快照，分页不混入后来的消息。
+`sakura.host.timeline.read_turn_page(request)` 为 Assistant 提供完整轮次。request 包含 `category/observationSince/proactiveSince`。省略 `characterId` 时使用当前角色，`limit` 默认为 16。后续页沿用首次返回的 `snapshotCursor`，并传入 `beforeCursor`。`observationSince` 与 `proactiveSince` 使用 ISO 日期时间字符串；category 为 `conversation/observation/proactive`。返回 `turns/nextCursor/snapshotCursor`，完整轮次直接包含在 turns 中。一次聊天固定历史快照，分页不混入后来的消息。
 
 可选上下文失败是否跳过由其已声明策略决定；取消不能变成空回复成功，也不暗中换回另一套 Assistant。参考[默认 Assistant](../../plugins/builtin/sakura_assistant/plugin.py)。
 
@@ -145,7 +145,7 @@ operation = mcp.begin(handle, "tools/list", {})
 
 TTS Hub `sakura.tts` 和 ASR Hub `sakura.asr` 分别负责提供方选择与任务管理，具体引擎提供独立服务。提供方使用 `registerProvider({providerId, serviceKey, label})` 登记，退出时 `unregisterProvider(providerId, serviceKey)`。ASR descriptor 还声明 `processingLocation: local/remote`，让用户知道录音在哪里处理。
 
-TTS 提供方导出 `status()`、`warmup(characterId)`、`begin(request)`、`poll(jobId)`、`cancel(jobId)`。begin 返回 jobId，合成结果交给 Hub；播放、历史留存与任务文件各有自己的所有者，不能把播放结束当作可以删除历史录音。外部 TTS 服务不归 Sakura 回收，也不由连接测试擅自切换模型或声线。预热只准备所选引擎与资源，不合成伪造句子。
+TTS 提供方导出 `status()`、`warmup(characterId)`、`begin(request)`、`wait(jobId)`、`poll(jobId)`、`cancel(jobId)`。begin 返回 jobId，Hub 通过 wait 等待终态。旧提供方仅导出 poll 时由 Hub 查询进度；播放、历史留存与任务文件各有自己的所有者，不能把播放结束当作可以删除历史录音。外部 TTS 服务不归 Sakura 回收，也不由连接测试擅自切换模型或声线。预热只准备所选引擎与资源，不合成伪造句子。
 
 支持后台补全时读取 `options.background`；前台繁忙可以返回 `TTS_BACKGROUND_DEFERRED`。支持资源原位更新的引擎可提供 `prepareResourceUpdate/finishResourceUpdate` 并返回 true，让角色编辑保留推理进程。失败和取消的后台收尾不依赖界面继续轮询。参考[SakuraTTS](../../plugins/builtin/sakura_sakuratts/plugin.py)与[TTS Hub](../../plugins/builtin/sakura_tts_hub/plugin.py)。
 
@@ -165,7 +165,7 @@ ASR poll 返回 running、succeeded（text/language）、failed（errorCode/diag
 
 回复在播放前被新输入打断或从队列移除时，会收到 `sakura.host.chat.presentation.cancelled`，同样通过 `operationId` 对应操作。已经开始播放的动作不因后续取消撤销。
 
-需要回复录音时使用 `sakura.host.speech.begin(character_id, history_entry_id, segment_index, options=None)` 取得 jobId，再 poll/cancel。poll 返回 `status: running` 或 `status: completed` 与 result。result 含 `recordingId/characterId/historyEntryId/segmentIndex`，仅在 `exportAudio` 为 true 时附带 artifact，默认导出。它读取已经保存的历史段落，不接受任意待合成文本，也不触发桌面播放。Artifact 是导出副本，接收者读完 release_received，不删除历史原录音。
+需要回复录音时使用 `sakura.host.speech.begin(character_id, history_entry_id, segment_index, options=None)` 取得 jobId，调用 wait(jobId) 等待完成，也可调用 cancel(jobId) 取消或 poll(jobId) 查询。poll 返回 `status: running` 或 `status: completed` 与 result。result 含 `recordingId/characterId/historyEntryId/segmentIndex`，仅在 `exportAudio` 为 true 时附带 artifact，默认导出。它读取已经保存的历史段落，不接受任意待合成文本，也不触发桌面播放。Artifact 是导出副本，接收者读完 release_received，不删除历史原录音。
 
 后台补全可以传 `{background: true, exportAudio: false}`。`cache_status(headroom=0)` 返回当前角色、idleFill/busy/hasRoom/latestCursor；`cache_page(character_id, before_cursor, limit)` 返回 entries/nextCursor/hasMore，各段标明 hasText/suppressed/recorded。消费者按需要补全，不重新合成已有录音。
 

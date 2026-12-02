@@ -257,7 +257,6 @@ def _start_host(
     )
     process._stderr_thread.start()
     assert process.stdin is not None
-    process.stdin.write(bytes.fromhex(GENERATION_CREDENTIAL))
     process.stdin.flush()
     return process
 
@@ -427,7 +426,6 @@ def test_chat_never_applies_or_retries_a_previous_settings_save(tmp_path: Path) 
     )
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=_activated_timeline(tmp_path / "timeline.sqlite3"),
@@ -439,7 +437,6 @@ def test_chat_never_applies_or_retries_a_previous_settings_save(tmp_path: Path) 
 
     tools = ToolSettingsBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         runtime_apply=lambda limits: boundary.apply_runtime_update(
             lambda: apply_tools(limits)
@@ -513,7 +510,6 @@ def test_start_send_acknowledges_before_slow_pipeline_terminal(tmp_path: Path, m
     )
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=_activated_timeline(tmp_path / "timeline.sqlite3"),
@@ -592,7 +588,7 @@ def test_chat_finished_bridge_records_only_the_resolved_terminal_failure(
             raise OSError("history file unreadable")
         monkeypatch.setattr(timeline, "latest_cursor", fail_history)
     boundary = RealChatBoundary(
-        GENERATION_ID, GENERATION_CREDENTIAL, tmp_path, session_provider=lambda: session,
+        GENERATION_ID, tmp_path, session_provider=lambda: session,
         timeline_store=timeline, event_publisher=events.append,
     )
     request = _request(operation_id, "chat.send", {"message": "private user message", "operationId": operation_id})
@@ -648,7 +644,7 @@ def test_started_worker_failure_logs_and_releases_chat_execution(
         ), commit_result=lambda commit: commit()),
     )
     boundary = RealChatBoundary(
-        GENERATION_ID, GENERATION_CREDENTIAL, tmp_path, session_provider=lambda: session,
+        GENERATION_ID, tmp_path, session_provider=lambda: session,
         timeline_store=_activated_timeline(tmp_path / "timeline.sqlite3"),
     )
     drop_execution = boundary._drop_execution
@@ -746,7 +742,6 @@ def test_completed_history_notifies_mem0_after_saving_the_reply(tmp_path: Path) 
     worker = Worker()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,
@@ -819,7 +814,6 @@ def test_completed_terminal_claim_rejects_late_cancel_before_plugin_delivery(
     worker = Worker()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,
@@ -882,7 +876,6 @@ def test_next_chat_waits_for_terminal_publication_and_execution_release(
 
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=_activated_timeline(tmp_path / "timeline.sqlite3"),
@@ -964,7 +957,6 @@ def test_assistant_history_failure_does_not_emit_completed_chat_fact(tmp_path: P
     worker = Worker()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,
@@ -1029,7 +1021,6 @@ def test_manual_screen_attachment_is_one_shot_multimodal_and_history_safe(
     )
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=_activated_timeline(tmp_path / "timeline.sqlite3"),
@@ -1143,7 +1134,7 @@ def test_image_save_rolls_back_on_failed_or_cancelled_input_commit(tmp_path, mon
     session = _SessionDouble(character=SimpleNamespace(id="sakura", display_name="Sakura"),
         runtime=SimpleNamespace(finish_trace_operation=lambda *_args, **_kwargs: True),
         assistant=_AssistantDouble(), tool_actions=None, memory_boundary=None)
-    boundary = RealChatBoundary(GENERATION_ID, GENERATION_CREDENTIAL, tmp_path,
+    boundary = RealChatBoundary(GENERATION_ID, tmp_path,
         session_provider=lambda: session, timeline_store=timeline)
 
     def fail_commit(_entries):
@@ -1178,7 +1169,6 @@ def test_manual_screen_attachment_items_can_be_removed_and_are_capped(
     monkeypatch.setattr("app.core_host.screen_capture.tempfile.gettempdir", lambda: str(tmp_path))
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: object(),
         timeline_store=_activated_timeline(tmp_path / "timeline.sqlite3"),
@@ -1302,7 +1292,6 @@ def test_timeline_deleted_during_runtime_fails_without_recreating_or_writing_jso
     timeline = _activated_timeline(tmp_path / "timeline.sqlite3")
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=timeline,
@@ -1354,7 +1343,6 @@ def test_plugin_completion_failure_does_not_block_committed_chat(tmp_path: Path)
     worker = Worker()
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,
@@ -1443,7 +1431,6 @@ def test_plugin_image_batch_is_multimodal_and_history_safe(
     events = []
     boundary = RealChatBoundary(
         GENERATION_ID,
-        GENERATION_CREDENTIAL,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=timeline,
@@ -2149,7 +2136,7 @@ def test_studio_publish_updates_live_character_without_restarting_core_or_plugin
     stderr = process._stderr_lines
     drain = process._stderr_thread
     def plugin_process_ids():
-        return {child.pid for child in psutil.Process(process.pid).children()
+        return {child.cmdline()[child.cmdline().index("--plugin-id") + 1]: child.pid for child in psutil.Process(process.pid).children()
                 if "--plugin-id" in child.cmdline() and "fixture.role" not in child.cmdline()}
     try:
         _wait_ready(process, ["transport.concurrent-router", "assistant.plugins-v1"])
@@ -2168,7 +2155,7 @@ def test_studio_publish_updates_live_character_without_restarting_core_or_plugin
             assert time.monotonic() < deadline, [(item["pluginId"], item["state"], item["reasonCode"]) for item in plugins]
             index += 1
         plugin_pids = plugin_process_ids()
-        assert len(plugin_pids) == len(expected_plugins - {"fixture.role"})
+        assert set(plugin_pids) == {"sakura.visual.spine", "sakura.tts.gpt-sovits"}
         opened = _exchange(process, _request("open-role", "studio.character.open", {"characterId": "sakura"}))["payload"]
         doc = opened["doc"]
         doc["displayName"] = "更新后的角色"

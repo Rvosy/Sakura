@@ -4,6 +4,7 @@ name: 语音输入
 author: Rvosy
 description: 管理麦克风、录音和语音识别引擎。
 version: 0.2.0
+runtime: in_process
 entry: plugin:SakuraASRHubPlugin
 enabled: true
 priority: 100

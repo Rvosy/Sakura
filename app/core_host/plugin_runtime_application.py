@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from app.config.model_references import (
     EMPTY_REFERENCE, ModelReferenceRepository, migrate_legacy_model_configuration, model_reference,
 )
 from app.plugins.inventory import PluginInventory, PluginInventorySnapshot, RuntimePluginSpec
+from app.plugins.sakura_plugin_sdk import MAX_FRAME_BYTES
 from app.plugins.runtime_v4 import PluginRuntimeError, PluginRuntimeManager
 from app.storage.paths import StoragePaths
 from app.storage.runtime_roots import RuntimeRoots
@@ -126,6 +128,7 @@ class PluginRuntimeApplication:
         self._generation_id = generation_id
         self._tool_registry = tool_registry
         self._assistant_inputs = {}
+        self._timeline_store = TimelineStore(StoragePaths(roots.user_root).timeline_database())
         self._assistant_input_lock = threading.Lock()
         self._session: object | None = None
         self._chat_boundary: object | None = None
@@ -181,7 +184,7 @@ class PluginRuntimeApplication:
             tool_registry,
             artifact_store=PluginArtifactStore(roots.user_root, generation_id),
             character_store=self._character_store,
-            timeline_store=TimelineStore(StoragePaths(roots.user_root).timeline_database()),
+            timeline_store=self._timeline_store,
             current_character_id=self._current_character_id,
             invoke_callback=self._manager.invoke_callback,
             storage_root=roots.user_root,
@@ -409,7 +412,7 @@ class PluginRuntimeApplication:
     def abort_bound_service(self, service_key, identity, *, reason):
         stopped = self._manager.abort_bound_service(service_key, identity, reason=reason)
         with self._assistant_input_lock:
-            artifact_ids = [artifact_id for artifact_id, (owner, _) in self._assistant_inputs.items()
+            artifact_ids = [artifact_id for artifact_id, owner in self._assistant_inputs.items()
                             if owner == identity]
         for artifact_id in artifact_ids:
             self.release_assistant_input(artifact_id)
@@ -468,20 +471,19 @@ class PluginRuntimeApplication:
         self._bound.set()
 
     def create_assistant_input(self, identity, payload):
-        import json
         if self.service_identity("sakura.assistant") != identity:
             raise PluginRuntimeError("SERVICE_BINDING_EXPIRED")
         request = dict(payload)
-        grant = self._host_services.grant_history(identity["providerId"], request["session"]["character"]["id"], request.get("historyCursor"))
-        request["historyToken"] = grant["historyToken"]
-        request["historyCursor"] = grant["snapshotCursor"]
-        try:
-            descriptor = self._host_services.create_json_artifact(identity["providerId"], request)
-        except BaseException:
-            self._host_services.revoke_history(grant["historyToken"])
-            raise
+        if "session" in request and not request.get("historyCursor"):
+            request["historyCursor"] = self._timeline_store.latest_cursor(request["session"]["character"]["id"])
+        if self._manager.service_in_process("sakura.assistant"):
+            return request
+        size = len(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if size <= MAX_FRAME_BYTES // 2:
+            return request
+        descriptor = self._host_services.create_json_artifact(identity["providerId"], request)
         with self._assistant_input_lock:
-            self._assistant_inputs[descriptor["artifactId"]] = (dict(identity), grant["historyToken"])
+            self._assistant_inputs[descriptor["artifactId"]] = dict(identity)
         return descriptor
 
     def run_hook(self, name, data, metadata=None, *, cancel_checker=None):
@@ -492,7 +494,7 @@ class PluginRuntimeApplication:
         if not model:
             raise ValueError("请先在模型设置中选择支持图片的对话模型或视觉对话模型。")
         identity = self.service_identity("sakura.assistant")
-        descriptor = self._host_services.create_json_artifact(identity["providerId"], {
+        descriptor = self.create_assistant_input(identity, {
             "characterName": character_name, "imageUrl": image_url, "model": model,
         })
         terminal = "cancelled"
@@ -523,22 +525,23 @@ class PluginRuntimeApplication:
                     log_event("Theme", "AI 配色任务回收失败", exception_diagnostics(
                         error, reason_code="THEME_RELEASE_FAILED", stage="theme.release",
                     ), event="theme.release.failed", severity="warning")
-            self._host_services.release_owned_artifact(identity["providerId"], descriptor["artifactId"])
+            self.release_assistant_input(descriptor)
 
-    def read_assistant_result(self, descriptor):
-        import json
-        artifact = self._host_services.resolve_committed_artifact(descriptor["artifactId"])
-        payload = artifact.path.read_bytes()
-        if len(payload) != descriptor["byteLength"]:
-            raise PluginRuntimeError("ASSISTANT_RESULT_INVALID")
-        return json.loads(payload)
+    def read_assistant_result(self, result):
+        if "artifactId" not in result:
+            return result
+        artifact = self._host_services.resolve_committed_artifact(result["artifactId"])
+        return json.loads(artifact.path.read_bytes())
 
     def release_assistant_input(self, artifact_id):
+        if isinstance(artifact_id, Mapping):
+            artifact_id = artifact_id.get("artifactId")
+        if artifact_id is None:
+            return
         with self._assistant_input_lock:
-            identity = self._assistant_inputs.pop(artifact_id, None)
-        if identity is not None:
-            self._host_services.revoke_history(identity[1])
-            self._host_services.release_owned_artifact(identity[0]["providerId"], artifact_id)
+            owner = self._assistant_inputs.pop(artifact_id, None)
+        if owner is not None:
+            self._host_services.release_owned_artifact(owner["providerId"], artifact_id)
 
     def bind_visual_character(self, character) -> None:
         candidate = self.prepare_character(character)

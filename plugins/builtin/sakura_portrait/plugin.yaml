@@ -4,6 +4,7 @@ name: 立绘
 author: Sakura
 description: 显示、控制和编辑角色立绘。
 version: 1.0.0
+runtime: in_process
 entry: plugin:PortraitPlugin
 enabled: true
 provides:

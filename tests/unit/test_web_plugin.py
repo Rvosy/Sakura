@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from importlib.metadata import distribution
 import shutil
 import sys
@@ -15,27 +16,28 @@ from packaging.requirements import Requirement
 from app.plugin_sdk.sakura_tools import Tool, ToolRegistry
 from app.core_host.plugin_application import PluginApplicationHost
 from app.plugins.inventory import PluginDesiredStateStore
-from app.storage.runtime_roots import RuntimeRoots
+from app.storage.paths import StoragePaths
+from app.storage.runtime_roots import DistributionPaths, RuntimeRoots
 from plugins.builtin.sakura_web import web
 
 SOURCE = Path(__file__).parents[2] / "plugins/builtin/sakura_web"
 NAMES = {"web__web_search", "web__fetch_url"}
 
 
-def roots(tmp_path: Path, *, fixture_network: bool = True) -> RuntimeRoots:
+def roots(tmp_path: Path, *, fixture_network: bool = True, external: bool = False) -> RuntimeRoots:
     distribution = tmp_path / "distribution"
-    plugin = distribution / "plugins/builtin/sakura_web"
+    user = tmp_path / "user"
+    user.mkdir()
+    plugin = user / "plugins/user/sakura_web" if external else distribution / "plugins/builtin/sakura_web"
     shutil.copytree(SOURCE, plugin)
     # Most cases replace network I/O. Supply the distribution marker without
     # installing packages; the proxy regression below supplies the real client.
-    dependency = distribution / "plugins/dependencies/sakura.web"
+    dependency = (StoragePaths(user) if external else DistributionPaths(distribution)).plugin_dependency_root_for("sakura.web")
     dependency.mkdir(parents=True)
     (dependency / ".sakura-dependencies.json").write_text(json.dumps({
         "schemaVersion": 1, "kind": "requirements.txt",
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
     }), encoding="utf-8")
-    user = tmp_path / "user"
-    user.mkdir()
     if fixture_network:
         with (plugin / "web.py").open("a", encoding="utf-8") as stream:
             stream.write(NETWORK_FIXTURE)
@@ -80,11 +82,12 @@ def _request_public_url_once(url, max_bytes):
 '''
 
 
-def test_proxy_fetch_in_isolated_worker(tmp_path: Path, monkeypatch) -> None:
-    runtime_roots = roots(tmp_path, fixture_network=False)
-    dependency = runtime_roots.distribution_root / "plugins/dependencies/sakura.web"
-    # Copy only the client's packages into a private distribution root. The
-    # Worker must never gain access to the test process's site-packages.
+@pytest.mark.parametrize("external", [False, True])
+def test_proxy_fetch_in_both_runtime_modes(tmp_path: Path, monkeypatch, external) -> None:
+    runtime_roots = roots(tmp_path, fixture_network=False, external=external)
+    package_root = runtime_roots.user_root if external else runtime_roots.distribution_root
+    dependency = (StoragePaths(package_root) if external else DistributionPaths(package_root)).plugin_dependency_root_for("sakura.web")
+    # The external installation resolves its HTTP client from this private root.
     pending = [Requirement("httpx[socks]")]
     copied = set()
     while pending:
@@ -107,7 +110,7 @@ def test_proxy_fetch_in_isolated_worker(tmp_path: Path, monkeypatch) -> None:
                 for extra in {"", *requirement.extras}
             ):
                 pending.append(required)
-    plugin = runtime_roots.distribution_root / "plugins/builtin/sakura_web"
+    plugin = package_root / ("plugins/user/sakura_web" if external else "plugins/builtin/sakura_web")
     with (plugin / "web.py").open("a", encoding="utf-8") as stream:
         # Destination DNS must belong to the proxy, even in the isolated worker.
         # Request selection, proxy transport and tool RPC use production code.
@@ -144,9 +147,9 @@ def test_proxy_fetch_in_isolated_worker(tmp_path: Path, monkeypatch) -> None:
         assert fetched.content["title"] == "Proxy fixture"
         assert "isolated worker response" in fetched.content["text"]
         assert requests == [("http://public.example/article", "public.example")]
-        process = application._manager._records["sakura.web"].process._process
-        assert process.args[1:3] == ["-I", "-S"]
-        assert str(dependency) in process.args
+        pid = application._manager.snapshot()["plugins"][0]["pid"]
+        assert (pid != os.getpid()) == external
+        assert (str(dependency) in sys.path) != external
     finally:
         application.close()
         server.shutdown()
@@ -190,8 +193,8 @@ def test_real_plugin_calls_and_disable(tmp_path: Path) -> None:
     assert not (runtime_roots.user_root / "config/mcp.yaml").exists()
 
 
-def test_disable_cancels_pending_worker_and_withdraws_tools(tmp_path: Path) -> None:
-    runtime_roots = roots(tmp_path)
+def test_disabling_external_web_cancels_pending_worker_and_withdraws_tools(tmp_path: Path) -> None:
+    runtime_roots = roots(tmp_path, external=True)
     registry = ToolRegistry()
     application = PluginApplicationHost(runtime_roots, "web-cancel", registry)
     result = []
@@ -230,7 +233,7 @@ def test_production_initialization_offers_plugin_without_legacy_setup(tmp_path: 
         seen.append(tools)
         initializer_created.set()
         return Initializer()
-    controller = ReadinessController(HostConfig(runtime_roots, "web-production", "a" * 32), initializer_factory=factory)
+    controller = ReadinessController(HostConfig(runtime_roots, "web-production"), initializer_factory=factory)
     controller.enable_plugins()
     try:
         deadline = time.monotonic() + 8
@@ -246,9 +249,9 @@ def test_production_initialization_offers_plugin_without_legacy_setup(tmp_path: 
         controller.close()
 
 
-def test_worker_exit_withdraws_tools_without_automatic_restart(tmp_path: Path) -> None:
+def test_external_worker_exit_withdraws_tools_without_automatic_restart(tmp_path: Path) -> None:
     registry = ToolRegistry()
-    app = PluginApplicationHost(roots(tmp_path), "web-crash", registry)
+    app = PluginApplicationHost(roots(tmp_path, external=True), "web-crash", registry)
     try:
         app.start()
         process = app._manager._records["sakura.web"].process._process

@@ -119,7 +119,7 @@ class BoundAssistant:
 
     def run_turn(self, descriptor, *, cancel_checker, progress_callback=None):
         operation_id = descriptor["operationId"]
-        artifact = self.application.create_assistant_input(self.identity, descriptor)
+        request = self.application.create_assistant_input(self.identity, descriptor)
         attempted = False
         started = False
         stopped = False
@@ -128,9 +128,11 @@ class BoundAssistant:
             cancel_checker()
             attempted = True
             try:
-                self.call("begin", {"operationId": operation_id, "input": artifact})
+                self.call("begin", {"operationId": operation_id, "input": request})
             except Exception as error:
-                if getattr(error, "code", "") in {"ASSISTANT_BUSY", "ASSISTANT_CLOSED", "ASSISTANT_INPUT_INVALID"}:
+                rejections = {"ASSISTANT_BUSY", "ASSISTANT_CLOSED", "ASSISTANT_INPUT_INVALID"}
+                if (getattr(error, "code", None) in rejections or
+                        getattr(error, "diagnostics", {}).get("cause_code") in rejections):
                     attempted = False
                 raise
             started = True
@@ -148,13 +150,13 @@ class BoundAssistant:
                     break
             cancel_checker()
             try:
-                result_artifact = self.call("result", operation_id)
+                output = self.call("result", operation_id)
             except Exception as error:
                 failure = state.get("failure")
                 if failure:
                     raise AssistantFailure(failure) from error
                 raise
-            result = self.application.read_assistant_result(result_artifact)
+            result = self.application.read_assistant_result(output)
             try:
                 segments = result["reply"]["segments"]
                 actions = result["actions"]
@@ -171,7 +173,7 @@ class BoundAssistant:
                 if started:
                     try:
                         self._cleanup_call("cancel", operation_id)
-                        # Keep admission and history grants until the worker exits.
+                        # Keep admission and input until the worker exits.
                         # A tool already executing is never sent a second time.
                         while self._cleanup_call("poll", operation_id, sequence, 500)["state"] == "running":
                             pass
@@ -190,7 +192,7 @@ class BoundAssistant:
         finally:
             if not attempted or stopped:
                 try:
-                    self.application.release_assistant_input(artifact["artifactId"])
+                    self.application.release_assistant_input(request)
                 except Exception as error:
                     report_assistant_failure(error, stage="input_release", code="ASSISTANT_CLEANUP_FAILED")
 
@@ -278,7 +280,6 @@ def report_assistant_failure(error: Exception, *, stage: str, code: str) -> None
             diagnostic_attributes(error, reason_code=code, stage=stage),
             event="assistant.resource.close_failed" if cleanup else "assistant.initialization.failed",
             severity="error",
-            verbosity=0,
         )
     except Exception:
         # A broken diagnostic sink must not replace the operation's failure.

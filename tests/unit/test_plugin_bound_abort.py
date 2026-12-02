@@ -137,8 +137,8 @@ def _application():
     application._host_services = Mock()
     application._assistant_input_lock = threading.Lock()
     application._assistant_inputs = {
-        "old-input": ({"providerId": "fixture.provider", "scopeId": "old"}, "old-token"),
-        "new-input": ({"providerId": "fixture.provider", "scopeId": "new"}, "new-token"),
+        "old-input": {"providerId": "fixture.provider", "scopeId": "old"},
+        "new-input": {"providerId": "fixture.provider", "scopeId": "new"},
     }
     return application
 
@@ -152,11 +152,10 @@ def test_application_abort_reclaims_only_confirmed_lifetime_inputs(cleanup_fails
         with pytest.raises(PluginRuntimeError, match="PLUGIN_CLEANUP_FAILED"):
             application.abort_bound_service("sakura.assistant", identity, reason="UNCERTAIN")
         assert "old-input" in application._assistant_inputs
-        application._host_services.revoke_history.assert_not_called()
+        application._host_services.release_owned_artifact.assert_not_called()
     else:
         application.abort_bound_service("sakura.assistant", identity, reason="UNCERTAIN")
         assert set(application._assistant_inputs) == {"new-input"}
-        application._host_services.revoke_history.assert_called_once_with("old-token")
         application._host_services.release_owned_artifact.assert_called_once_with("fixture.provider", "old-input")
 
 
@@ -186,4 +185,55 @@ def test_application_close_reclaims_inputs_after_manager_cleanup(cleanup_fails):
     else:
         application.close()
         assert not application._assistant_inputs
-        assert application._host_services.revoke_history.call_count == 2
+        assert application._host_services.release_owned_artifact.call_count == 2
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_assistant_input_transport_and_result_cleanup(tmp_path, external):
+    from app.core_host.plugin_application import PluginApplicationHost
+    from app.plugin_sdk.sakura_tools import ToolRegistry
+    from app.plugins.sakura_plugin_sdk import MAX_FRAME_BYTES
+
+    roots = RuntimeRoots(tmp_path / "distribution", tmp_path / "user")
+    root = (roots.user_root / "plugins/user" if external else roots.distribution_root / "plugins/builtin") / "assistant"
+    root.mkdir(parents=True)
+    (root / "plugin.yaml").write_text("api: 4\nid: fixture.assistant\nentry: plugin:Plugin\n"
+                                      "runtime: in_process\nprovides: [sakura.assistant]\n")
+    (root / "plugin.py").write_text("""
+import json
+from pathlib import Path
+class Plugin:
+    def setup(self, context):
+        self.artifacts = context.get("sakura.host.artifacts")
+        context.provide("sakura.assistant", self, exports=("read", "output"))
+    def read(self, request):
+        if "artifactId" in request:
+            file = self.artifacts.resolve(request["artifactId"])
+            request = json.loads(Path(file["path"]).read_bytes())
+        return [len(request["message"]), request["historyCursor"]]
+    def output(self):
+        allocation = self.artifacts.allocate({"mediaType": "application/json", "suffix": ".json"})
+        Path(allocation["path"]).write_text('{"value": 42}')
+        return self.artifacts.commit(allocation["artifactId"])
+""")
+    app = PluginApplicationHost(roots, "assistant-transport", ToolRegistry())
+    try:
+        app.start()
+        identity = app.service_identity("sakura.assistant")
+        app._timeline_store.initialize()
+        cursor = app._timeline_store.latest_cursor("sakura")
+        for large in (False, True):
+            message = "雪" * (MAX_FRAME_BYTES // 2 if large else 2)
+            request = app.create_assistant_input(identity, {"session": {"character": {"id": "sakura"}}, "message": message})
+            assert ("artifactId" in request) == (external and large)
+            assert app._host_services.artifact_count == int(external and large)
+            assert app.call_bound_service("sakura.assistant", identity, "read", request) == [len(message), cursor]
+            app.release_assistant_input(request)
+            assert app._host_services.artifact_count == 0
+        assert app.read_assistant_result({"value": 42}) == {"value": 42}
+        artifact = app.call_bound_service("sakura.assistant", identity, "output")
+        assert app.read_assistant_result({"artifactId": artifact["artifactId"]}) == {"value": 42}
+        app.release_committed_artifact(artifact["artifactId"])
+        assert app._host_services.artifact_count == 0
+    finally:
+        app.close()

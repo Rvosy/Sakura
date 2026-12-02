@@ -169,17 +169,6 @@ def _write_gpt_character(user: Path, character_id: str) -> None:
     )
 
 
-def _poll(application: PluginRuntimeApplication, request_id: str) -> dict[str, object]:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        result = application.call_service("sakura.tts", "poll", request_id)
-        assert isinstance(result, dict)
-        if result["state"] != "running":
-            return result
-        time.sleep(0.02)
-    raise AssertionError("TTS job did not reach a terminal state")
-
-
 def _request(name: str, payload: dict[str, object]) -> dict[str, object]:
     return {
         "protocolMajor": 2,
@@ -193,7 +182,7 @@ def _request(name: str, payload: dict[str, object]) -> dict[str, object]:
     }
 
 
-def test_official_tts_v4_uses_three_processes_descriptor_and_job_ids(
+def test_in_process_hub_waits_for_both_external_tts_providers(
     tmp_path: Path,
 ) -> None:
     genie = _TtsServer("genie")
@@ -225,7 +214,7 @@ def test_official_tts_v4_uses_three_processes_descriptor_and_job_ids(
         assert all(item["state"] == "active" for item in records.values())
         pids = {item["pid"] for item in records.values()}
         assert len(pids) == 3
-        assert os.getpid() not in pids
+        assert records["sakura.tts"]["pid"] == os.getpid()
 
         providers = application.call_service("sakura.tts", "listProviders")
         assert providers == [
@@ -260,7 +249,7 @@ def test_official_tts_v4_uses_three_processes_descriptor_and_job_ids(
                     else "sakura.tts.gpt-sovits"
                 ),
             }
-            terminal = _poll(application, request_id)
+            terminal = application.call_service("sakura.tts", "wait", request_id)
             assert terminal["state"] == "succeeded"
             application.release_committed_artifact(terminal["artifact"]["artifactId"])
 
@@ -276,17 +265,7 @@ def test_official_tts_v4_uses_three_processes_descriptor_and_job_ids(
         )
         assert isinstance(provider_job_id, str) and provider_job_id.startswith("job_")
         application.call_service("sakura.tts.provider.genie", "cancel", provider_job_id)
-        deadline = time.monotonic() + 2
-        while True:
-            terminal = application.call_service(
-                "sakura.tts.provider.genie",
-                "poll",
-                provider_job_id,
-            )
-            if terminal["state"] != "running":
-                break
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        terminal = application.call_service("sakura.tts.provider.genie", "wait", provider_job_id)
         assert terminal == {"state": "cancelled"}
     finally:
         application.close()
@@ -469,8 +448,14 @@ class Hub:
         }
 
     def poll(self, request_id):
+        return self.result(request_id, "poll")
+
+    def wait(self, request_id):
+        return self.result(request_id, "wait")
+
+    def result(self, request_id, method):
         service_key, job_id = self.jobs[request_id]
-        result = self.context.get(service_key).poll(job_id)
+        result = getattr(self.context.get(service_key), method)(job_id)
         value = {
             **result,
             "requestId": request_id,
@@ -498,6 +483,7 @@ class Plugin:
                 "status",
                 "begin",
                 "poll",
+                "wait",
                 "cancel",
             ),
         )
@@ -526,7 +512,6 @@ class Plugin:
     )
     boundary = TTSBoundary(
         "generation-third-party-hub",
-        _CREDENTIAL,
         roots.user_root,
         session_provider=lambda: session,
         plugin_application_provider=lambda: application,

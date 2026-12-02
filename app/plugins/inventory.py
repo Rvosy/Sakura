@@ -2,7 +2,7 @@
 
 Discovery deliberately keeps every installation record, including malformed and
 duplicate user directories.  Only validated, uniquely selected records are
-projected into ``RuntimePluginSpec`` objects for per-plugin processes.
+projected into ``RuntimePluginSpec`` objects for the runtime.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any, Mapping, Sequence
 import yaml
 
 from app.plugins.app_compatibility import app_version_reason
-from app.plugins.models import PLUGIN_API_V4_VERSION, PluginSpec
+from app.plugins.models import PLUGIN_API_V4_VERSION, PLUGIN_RUNTIME_MODES, PluginSpec
 from app.core.diagnostics import exception_diagnostics, safe_diagnostic_text
 from app.config.plugin_requirements import tts_resource_types
 from app.plugins.visuals import VisualCapability, visual_capabilities_from_manifest
@@ -63,6 +63,7 @@ class RuntimePluginSpec:
     source: str
     directory_name: str
     visuals: tuple[VisualCapability, ...] = ()
+    runtime: str | None = None
 
     def to_plugin_spec(self, roots: RuntimeRoots | Path) -> PluginSpec:
         resolved = coerce_runtime_roots(roots)
@@ -87,6 +88,7 @@ class RuntimePluginSpec:
             plugin_root=root,
             source=self.source,
             visuals=self.visuals,
+            runtime=self.runtime,
         )
 
 
@@ -115,6 +117,7 @@ class InstalledPluginRecord:
     tts_resources: tuple[str, ...] = ()
     capability_issues: tuple[dict[str, str], ...] = ()
     visuals: tuple[VisualCapability, ...] = ()
+    runtime: str | None = None
     diagnostics: dict[str, object] = field(default_factory=dict)
 
     @property
@@ -140,6 +143,7 @@ class InstalledPluginRecord:
             source=self.source,
             directory_name=self.directory_name,
             visuals=self.visuals,
+            runtime=self.runtime,
         )
 
 
@@ -370,6 +374,9 @@ class PluginInventory:
             "version": raw.get("version", "0.0.0"),
         }
         invalid = []
+        runtime = raw.get("runtime")
+        if "runtime" in raw and runtime not in PLUGIN_RUNTIME_MODES:
+            invalid.append("runtime 必须为 in_process 或 subprocess")
         if not isinstance(entry, str) or not _valid_entry(entry, directory):
             invalid.append(f"entry 无效或对应模块不存在：{entry!r}")
         if isinstance(api_version, bool) or not isinstance(api_version, int):
@@ -440,6 +447,7 @@ class PluginInventory:
             presentation_category=category if category in ("model", "voice", "memory", "visual", "tools", "connectivity", "other") else "other",
             presentation_icon=icon if isinstance(icon, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", icon) else "",
             visuals=visuals,
+            runtime=runtime,
         )
 
     @staticmethod
