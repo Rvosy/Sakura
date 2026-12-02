@@ -614,7 +614,7 @@ def test_long_legacy_memory_round_trips_through_generic_collection(tmp_path: Pat
     from app.core_host.plugin_host_services import _SettingsHostService
 
     runtime, boundary = _runtime(tmp_path)
-    long_content = "🌸" * 20_000
+    long_content = "🌸" * 150_000
     boundary.memory_store.memories.append(
         {
             "id": "memory-long",
@@ -659,6 +659,33 @@ def test_long_legacy_memory_round_trips_through_generic_collection(tmp_path: Pat
         {"cursor": None, "limit": 25, "search": "🌸", "filters": {}},
     )
     assert result["items"][0]["values"]["content"] == long_content
+
+
+def test_collection_cursor_pages_fit_sdk_frames_without_splitting_memories(tmp_path):
+    from app.plugins.sakura_plugin_sdk import MAX_FRAME_BYTES, _encode_json
+
+    runtime, boundary = _runtime(tmp_path)
+    content = "樱" * 15_000
+    ids = [f"memory-{index:02}" for index in range(25)]
+    boundary.memory_store.memories = [
+        {"id": item_id, "content": content, "metadata": {"scope": "sakura"}} for item_id in ids
+    ]
+    seen = []
+    cursor = None
+    while True:
+        page = runtime.query_collection({"cursor": cursor, "limit": 25})
+        frame = _encode_json({"type": "response", "id": "query", "pluginId": "sakura.memory.mem0",
+                              "generationId": "mem0-page", "ok": True, "result": page})
+        assert len(frame) <= MAX_FRAME_BYTES
+        assert page["total"] == 25 and 0 < len(page["items"]) < 25
+        for item in page["items"]:
+            assert item["values"]["content"] == content
+            seen.append(item["itemId"])
+        cursor = page["nextCursor"]
+        if cursor is None:
+            break
+        assert cursor == str(len(seen))
+    assert seen == sorted(ids, reverse=True)
 
 
 def test_completed_fact_uses_timeline_service_and_ignores_other_character(

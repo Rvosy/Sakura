@@ -3042,6 +3042,75 @@ class Plugin:
         manager.close()
 
 
+@pytest.mark.parametrize("action", ["reload", "reload_after_timeout", "enable_after_timeout"])
+def test_assistant_reload_waits_for_begin_worker_and_reclaims_its_scope(
+    tmp_path, monkeypatch, assistant_dependencies, action,
+):
+    from app.plugins.dependencies import PluginDependencyRoots
+
+    roots = _roots(tmp_path)
+    assistant = Path(__file__).parents[2] / "plugins/builtin/sakura_assistant"
+    shutil.copytree(assistant, roots.distribution_root / "plugins/builtin/sakura_assistant",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(PluginDependencyRoots, "verified_root", lambda *_args, **_kwargs: assistant_dependencies)
+    host = PluginApplicationHost(roots, "assistant-reload", ToolRegistry())
+    entered, release = threading.Event(), threading.Event()
+    try:
+        host.start()
+        assert host.wait_until_loaded(timeout=5)
+        manager = host._manager
+        key = "sakura.assistant.default"
+        process = manager._records[key].process
+        assert process is not None, manager.snapshot()
+        service = process._context._services["sakura.assistant"][0]
+        module = type(service).__module__
+        host.call_service("sakura.assistant", "begin", {"operationId": "finished", "input": {}})
+        finished = service.operations["finished"]
+        finished.worker.join(2)
+        assert not finished.worker.is_alive()
+
+        def slow_input(operation):
+            entered.set()
+            assert operation.cancelled.wait(5)
+            if action != "reload":
+                assert release.wait(5)
+            time.sleep(0.65)
+            return {}
+
+        monkeypatch.setattr(service, "_read_input", slow_input)
+        host.call_service("sakura.assistant", "begin", {"operationId": "slow", "kind": "theme", "input": {}})
+        assert entered.wait(2)
+        worker = service.operations["slow"].worker
+        if action != "reload":
+            monkeypatch.setattr("app.plugins.runtime_v4.CLOSE_TIMEOUT_SECONDS", 0.1)
+            with pytest.raises(PluginRuntimeError) as timed_out:
+                if action == "enable_after_timeout":
+                    host.set_plugin_enabled(key, False)
+                else:
+                    manager.reload_plugin(key)
+            assert timed_out.value.code == "PLUGIN_CLEANUP_FAILED"
+            assert isinstance(timed_out.value.__cause__, TimeoutError)
+            assert manager._draining_processes[key].process is process
+            assert worker.is_alive() and module in sys.modules
+            assert process._cleanup_error is None
+            release.set()
+
+        monkeypatch.setattr("app.plugins.runtime_v4.CLOSE_TIMEOUT_SECONDS", 3)
+        if action == "enable_after_timeout":
+            worker.join(2)
+            assert not worker.is_alive()
+            host.set_plugin_enabled(key, True)
+        else:
+            manager.reload_plugin(key)
+        assert not worker.is_alive() and module not in sys.modules
+        assert not service.operations
+        assert key not in manager._draining_processes
+        assert manager.service_identity("sakura.assistant")["scopeId"] != process.scope_id
+    finally:
+        release.set()
+        host.close()
+
+
 @pytest.mark.parametrize("invalid", ["null", "embedded", "[]"])
 def test_invalid_runtime_declaration_is_reported(tmp_path, invalid):
     roots = _roots(tmp_path)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -27,6 +28,7 @@ MEMORY_SETTINGS_SECTION_ID = "memory"
 MEMORY_COMPONENT_SECTION_ID = "memory_embedding_component"
 MEMORY_MANAGEMENT_SECTION_ID = "memory_management"
 MEMORY_COLLECTION_ID = "memories"
+COLLECTION_PAGE_BYTES = 512 * 1024
 HOST_CHAT_COMPLETED_EVENT = "sakura.host.chat.completed"
 
 
@@ -418,8 +420,18 @@ class SakuraMem0Runtime:
             raise ValueError("MEMORY_CURSOR_INVALID") from error
         if offset < 0:
             raise ValueError("MEMORY_CURSOR_INVALID")
-        limit = int(request.get("limit", 25))
-        page = [_collection_item(item) for item in records[offset:offset + limit]]
+        limit = max(1, int(request.get("limit", 25)))
+        page = []
+        page_bytes = 2  # JSON array brackets
+        for index in range(offset, min(offset + limit, len(records))):
+            item = _collection_item(records[index])
+            item_bytes = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            if page:
+                item_bytes += 1  # Comma between items
+            if page and page_bytes + item_bytes > COLLECTION_PAGE_BYTES:
+                break
+            page_bytes += item_bytes
+            page.append(item)
         next_offset = offset + len(page)
         return {
             "items": page,

@@ -1669,11 +1669,15 @@ def run_host(
                         elif name == "host.interaction.state":
                             result = application.chat.set_ui_state(payload)
                         elif name == "host.interaction.presented":
+                            operation_id = payload.get("operationId")
+                            if payload.get("status") in ("completed", "cancelled") and isinstance(operation_id, str) and operation_id:
+                                tts_boundary.release_unstarted(operation_id)
                             result = application.chat.presentation_changed(payload)
                         elif name == "host.interaction.detach":
                             if payload:
                                 raise ValueError("INVALID_REQUEST")
                             application.chat.invalidate_session()
+                            tts_boundary.release_unstarted()
                             application.screen.invalidate_session()
                             application.visual_controls.invalidate_activity()
                             result = {"accepted": True}

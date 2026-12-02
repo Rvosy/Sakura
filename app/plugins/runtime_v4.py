@@ -531,7 +531,7 @@ class _PluginProcess:
     def close(self, *, deadline: float | None = None) -> None:
         snapshot = self._snapshot_for_close()
         if snapshot is None:
-            self.wait_for_cleanup()
+            self.wait_for_cleanup(deadline=deadline)
             return
         self._run_cleanup(lambda: self._close_owned_process(snapshot, deadline))
 
@@ -620,9 +620,12 @@ class _PluginProcess:
             # Completion means the attempt returned, not that stopping succeeded.
             self._cleanup_complete.set()
 
-    def wait_for_cleanup(self) -> None:
+    def wait_for_cleanup(self, *, deadline: float | None = None) -> None:
         """A removed Service is not evidence that its owned process has stopped."""
-        self._cleanup_complete.wait()
+        timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        if not self._cleanup_complete.wait(timeout):
+            raise PluginRuntimeError("PLUGIN_CLEANUP_FAILED", plugin_id=self._spec.plugin_id) from TimeoutError(
+                "插件进程清理尚未结束")
         if self._cleanup_error is not None:
             raise PluginRuntimeError("PLUGIN_CLEANUP_FAILED", plugin_id=self._spec.plugin_id) from self._cleanup_error
 
@@ -1266,7 +1269,7 @@ class PluginRuntimeManager:
                 if not enabled:
                     consumers = self._hard_dependents_locked(plugin_id)
                 else:
-                    consumers = []
+                    draining = plugin_id in self._draining_processes
             if not enabled:
                 for consumer_id in consumers:
                     self._stop_process(
@@ -1276,6 +1279,12 @@ class PluginRuntimeManager:
                     )
                 self._stop_process(plugin_id, reason="PLUGIN_DISABLED", failed=False)
                 return self.snapshot()
+            if draining:
+                try:
+                    self._stop_process(plugin_id, reason="PLUGIN_DISABLED", failed=False)
+                except PluginRuntimeError:
+                    # _stop_process retains the scope and its cleanup diagnostics.
+                    return self.snapshot()
             if record.compatibility_reason != "READY":
                 with self._lock:
                     record.state = "failed"
@@ -1752,7 +1761,7 @@ class PluginRuntimeManager:
                 record.reason_code = record.compatibility_reason
                 return False
             if spec.plugin_id in self._draining_processes:
-                # A failed stop retains its exact process until Core shutdown.
+                # A new scope can start only after the previous cleanup completes.
                 record.state = "failed"
                 record.reason_code = "PLUGIN_CLEANUP_FAILED"
                 return False
@@ -2284,13 +2293,13 @@ class PluginRuntimeManager:
             if record is None:
                 return
             process = record.process
+            close_deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS if deadline is None else deadline
             already_draining = process is None
             if already_draining:
                 draining = self._draining_processes.get(plugin_id)
                 process = draining.process if draining is not None else None
-            else:
-                deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS if deadline is None else deadline
-                self._draining_processes[plugin_id] = _DrainingProcess(process, deadline)
+            if process is not None:
+                self._draining_processes[plugin_id] = _DrainingProcess(process, close_deadline)
             record.process = None
             record.pid = None
             record.state = "failed" if failed else "disabled"
@@ -2305,9 +2314,9 @@ class PluginRuntimeManager:
         if process is not None:
             try:
                 if already_draining:
-                    process.wait_for_cleanup()
+                    process.wait_for_cleanup(deadline=close_deadline)
                 else:
-                    process.close(deadline=deadline)
+                    process.close(deadline=close_deadline)
             except BaseException as error:
                 from app.core.diagnostics import exception_diagnostics
 

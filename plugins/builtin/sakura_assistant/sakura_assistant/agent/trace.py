@@ -7,7 +7,7 @@ import os
 import re
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -28,6 +28,7 @@ TRACE_MAX_FILE_BYTES = 32 * 1024 * 1024
 TRACE_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 TRACE_RETENTION_DAYS = 30
 TRACE_TEXT_VALUE_MAX_BYTES = 1024 * 1024
+_MAX_TRACE_DEPTH = 32
 
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(api[_-]?key|authorization|cookie|password|passwd|secret|credential|"
@@ -226,17 +227,16 @@ class AgentTraceRecorder:
         with self._lock:
             self._ensure_operation(resolved)
         token = _BOUND_OPERATION.set(resolved)
+        status = "failed"
         try:
             yield resolved
-        except BaseException:
-            if owns or finalize_external:
-                self.finish_operation(resolved, status="failed")
-            raise
-        else:
-            if owns or finalize_external:
-                self.finish_operation(resolved, status="completed")
+            status = "completed"
         finally:
-            _BOUND_OPERATION.reset(token)
+            try:
+                if owns or finalize_external:
+                    self.finish_operation(resolved, status=status)
+            finally:
+                _BOUND_OPERATION.reset(token)
 
     def start_model_call(
         self,
@@ -250,29 +250,30 @@ class AgentTraceRecorder:
         auto_operation = not operation_id
         operation_id = operation_id or f"api-{uuid.uuid4().hex}"
         with self._lock:
-            operation = self._ensure_operation(operation_id)
-            operation.calls += 1
-            call = TraceCall(
-                operation_id, operation.trace, operation.calls, metadata.purpose if metadata else "agent_step",
-                str(model or payload.get("model") or ""), auto_operation,
-            )
-            summary = summarize_prompt_payload(payload, prompt_provenance)
-            if metadata and metadata.snapshot:
-                snapshot = metadata.snapshot
-                summary.update(
-                    context_window_tokens=snapshot.context_window_tokens, input_target=snapshot.input_target,
-                    output_reserve=snapshot.output_reserve, selected_turns=len(snapshot.selected_turns),
-                    dropped_turns=len(snapshot.dropped_turns),
+            with suppress(Exception):
+                operation = self._ensure_operation(operation_id)
+                operation.calls += 1
+                call = TraceCall(
+                    operation_id, operation.trace, operation.calls, metadata.purpose if metadata else "agent_step",
+                    str(model or payload.get("model") or ""), auto_operation,
                 )
-            if self._call_event(
-                call, "request", payload=payload, summary=summary,
-                provenance=[asdict(item) if item else None for item in prompt_provenance],
-                curation_turn_ids=metadata.curation_turn_ids if metadata else (),
-                curation_evidence_kinds=metadata.curation_evidence_kinds if metadata else (),
-            ):
-                return call
+                summary = summarize_prompt_payload(payload, prompt_provenance)
+                if metadata and metadata.snapshot:
+                    snapshot = metadata.snapshot
+                    summary.update(
+                        context_window_tokens=snapshot.context_window_tokens, input_target=snapshot.input_target,
+                        output_reserve=snapshot.output_reserve, selected_turns=len(snapshot.selected_turns),
+                        dropped_turns=len(snapshot.dropped_turns),
+                    )
+                if self._call_event(
+                    call, "request", payload=payload, summary=summary,
+                    provenance=[asdict(item) if item else None for item in prompt_provenance],
+                    curation_turn_ids=metadata.curation_turn_ids if metadata else (),
+                    curation_evidence_kinds=metadata.curation_evidence_kinds if metadata else (),
+                ):
+                    return call
             if auto_operation:
-                self._operations.pop(operation_id)
+                self._operations.pop(operation_id, None)
             return None
 
     def record_model_reply(
@@ -287,14 +288,15 @@ class AgentTraceRecorder:
         if call is None:
             return
         with self._lock:
-            operation = self._operations.get(call.operation_id)
-            if operation and self._call_event(
-                call, "reply", message=raw_message, usage=usage or {},
-                tool_calls=[_tool_call_value(item) for item in parsed_tool_calls],
-                pseudo_tool_calls=pseudo_tool_calls,
-                summary={"tool_count": len(parsed_tool_calls), "content_chars": len(str(raw_message.get("content") or ""))},
-            ):
-                call.reply_index = operation.events - 1
+            with suppress(Exception):
+                operation = self._operations.get(call.operation_id)
+                if operation and self._call_event(
+                    call, "reply", message=raw_message, usage=usage or {},
+                    tool_calls=[_tool_call_value(item) for item in parsed_tool_calls],
+                    pseudo_tool_calls=pseudo_tool_calls,
+                    summary={"tool_count": len(parsed_tool_calls), "content_chars": len(str(raw_message.get("content") or ""))},
+                ):
+                    call.reply_index = operation.events - 1
             if call.auto_operation:
                 self.finish_operation(call.operation_id)
 
@@ -304,14 +306,13 @@ class AgentTraceRecorder:
         effective_reply: Mapping[str, Any],
         changes: Sequence[str],
     ) -> None:
-        if call is None or call.reply_index is None or not changes:
-            return
-        with self._lock:
-            self._call_event(call, "effective_reply", effective_reply=effective_reply, changes=changes)
+        with suppress(Exception), self._lock:
+            if call is not None and call.reply_index is not None and changes:
+                self._call_event(call, "effective_reply", effective_reply=effective_reply, changes=changes)
 
     def mark_repair_requested(self, call: TraceCall | None, reason: str) -> None:
-        if call is not None and call.reply_index is not None:
-            with self._lock:
+        with suppress(Exception), self._lock:
+            if call is not None and call.reply_index is not None:
                 self._call_event(call, "repair_requested", reason=reason)
 
     def _call_event(self, call: TraceCall, kind: str, **fields: Any) -> bool:
@@ -319,14 +320,15 @@ class AgentTraceRecorder:
                             model=call.model, purpose=call.purpose, **fields)
 
     def finish_operation(self, operation_id: str = "", *, status: str = "completed") -> bool:
-        resolved = (operation_id or _BOUND_OPERATION.get() or get_interaction_id()).strip()
-        with self._lock:
+        with suppress(Exception), self._lock:
+            resolved = (operation_id or _BOUND_OPERATION.get() or get_interaction_id()).strip()
             if resolved not in self._operations:
                 return True
-            if not self._append(resolved, "operation_finished", status=status):
-                return False
-            del self._operations[resolved]
-            return True
+            try:
+                return self._append(resolved, "operation_finished", status=status)
+            finally:
+                del self._operations[resolved]
+        return False
 
     def _ensure_operation(self, operation_id: str) -> _TraceOperation:
         if operation_id not in self._operations:
@@ -338,12 +340,12 @@ class AgentTraceRecorder:
         operation = self._operations.get(operation_id)
         if operation is None:
             return False
-        now = self._now()
-        event = dict(type=kind, ts=now.isoformat(), trace_id=operation.trace,
-                     operation_id=operation_id, **fields)
-        safe = _sanitize_trace_value(event, self._known_secrets)
-        line = (json.dumps(safe, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "backslashreplace")
         try:
+            now = self._now()
+            event = dict(type=kind, ts=now.isoformat(), trace_id=operation.trace,
+                         operation_id=operation_id, **fields)
+            safe = _sanitize_trace_value(event, self._known_secrets)
+            line = (json.dumps(safe, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "backslashreplace")
             self.log_dir.mkdir(parents=True, exist_ok=True)
             size = self.path.stat().st_size if self.path.exists() else 0
             rotate = size and size + len(line) > self.max_file_bytes
@@ -357,13 +359,11 @@ class AgentTraceRecorder:
             with open(self.path, "ab", opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
                 handle.write(line)
             operation.events += 1
-        except OSError:
+        except Exception:
             return False
         if rotate or self._check_legacy_file:
-            try:
+            with suppress(Exception):
                 self._apply_retention(now)
-            except OSError:
-                pass
         self._check_legacy_file = False
         return True
 
@@ -428,13 +428,16 @@ def _tool_call_value(item: Any) -> dict[str, Any]:
     }
 
 
-def _sanitize_trace_value(value: Any, secrets: Sequence[str]) -> Any:
+def _sanitize_trace_value(value: Any, secrets: Sequence[str], depth: int = 0) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, bytes):
         return {"type": "binary", "bytes": len(value)}
+    if depth >= _MAX_TRACE_DEPTH and isinstance(value, (Mapping, list, tuple, set, frozenset)):
+        # A container's raw repr could expose values under sensitive keys.
+        value = "[REDACTED]"
     if isinstance(value, str):
         data_url = _DATA_URL_RE.match(value)
         if data_url:
@@ -448,19 +451,20 @@ def _sanitize_trace_value(value: Any, secrets: Sequence[str]) -> Any:
                 "mime": data_url.group("mime") or "application/octet-stream",
                 "bytes": len(body),
             }
-        if value.lstrip().startswith(("{", "[")):
+        if depth < _MAX_TRACE_DEPTH and value.lstrip().startswith(("{", "[")):
             try:
                 parsed = json.loads(value)
+            except RecursionError:
+                value = "[REDACTED]"
             except ValueError:
                 pass
             else:
-                cleaned = _sanitize_trace_value(parsed, secrets)
+                cleaned = _sanitize_trace_value(parsed, secrets, depth + 1)
                 if cleaned != parsed:
                     value = json.dumps(cleaned, ensure_ascii=False)
-        sanitized = _sanitize_text(value, secrets)
-        if len(sanitized.encode("utf-8", "surrogatepass")) > TRACE_TEXT_VALUE_MAX_BYTES:
-            return {"head": sanitized[:131072], "tail": sanitized[-131072:], "chars": len(sanitized), "truncated": True}
-        return sanitized
+        elif depth >= _MAX_TRACE_DEPTH and value.lstrip().startswith(("{", "[")):
+            value = "[REDACTED]"
+        return _bounded_trace_text(value, secrets)
     if isinstance(value, Mapping):
         output: dict[str, Any] = {}
         for raw_key, child in value.items():
@@ -468,11 +472,18 @@ def _sanitize_trace_value(value: Any, secrets: Sequence[str]) -> Any:
             if _SENSITIVE_KEY_RE.search(key):
                 output[key] = "[REDACTED]"
             else:
-                output[key] = _sanitize_trace_value(child, secrets)
+                output[key] = _sanitize_trace_value(child, secrets, depth + 1)
         return output
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_sanitize_trace_value(item, secrets) for item in value]
-    return _sanitize_text(str(value), secrets)
+        return [_sanitize_trace_value(item, secrets, depth + 1) for item in value]
+    return _bounded_trace_text(str(value), secrets)
+
+
+def _bounded_trace_text(value: str, secrets: Sequence[str]) -> str | dict[str, Any]:
+    sanitized = _sanitize_text(value, secrets)
+    if len(sanitized.encode("utf-8", "surrogatepass")) > TRACE_TEXT_VALUE_MAX_BYTES:
+        return {"head": sanitized[:131072], "tail": sanitized[-131072:], "chars": len(sanitized), "truncated": True}
+    return sanitized
 
 
 def _sanitize_text(text: str, secrets: Sequence[str]) -> str:

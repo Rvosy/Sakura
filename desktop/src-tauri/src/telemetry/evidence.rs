@@ -5,10 +5,13 @@ use std::sync::LazyLock;
 pub(super) type ErrorEvidence = Map<String, Value>;
 
 /// Runtime attributes also feed the local log, which may contain arbitrary user text.
-/// Measurements can grow freely. Strings cross the network only in diagnostic roles.
+/// V3 evidence retains scalar measurements. DiagnosticDetail follows the ingestion schema.
 pub(super) fn project(fields: &Map<String, Value>, details: bool) -> ErrorEvidence {
-    let mut result = Map::new();
     let secrets = crate::runtime_log::environment_secrets();
+    if details {
+        return diagnostic_details(fields, &secrets);
+    }
+    let mut result = Map::new();
     for (key, value) in fields {
         let name = camel_case(key);
         if private_field(&name, value) {
@@ -68,9 +71,6 @@ pub(super) fn project(fields: &Map<String, Value>, details: bool) -> ErrorEviden
                 | "applicationStateType"
                 | "providerErrorType"
         );
-        if details && evidence_only {
-            continue;
-        }
         let label = matches!(
             name.as_str(),
             "severity"
@@ -110,9 +110,112 @@ pub(super) fn project(fields: &Map<String, Value>, details: bool) -> ErrorEviden
             }
             _ => continue,
         };
-        result.insert(if details { name } else { key.clone() }, projected);
+        result.insert(key.clone(), projected);
     }
     result
+}
+
+// The wire schema is DiagnosticDetail in services/sakura/v2_models.py.
+fn diagnostic_details(fields: &Map<String, Value>, secrets: &[String]) -> ErrorEvidence {
+    let mut result = Map::new();
+    let mut aliases = Map::new();
+    let nested = fields.get("diagnostic_detail").and_then(Value::as_object);
+    for (key, value) in fields.iter().chain(nested.into_iter().flatten()) {
+        let name = camel_case(key);
+        let target = match name.as_str() {
+            "sourceFile" => "file",
+            "sourceLine" => "line",
+            "windowLabel" => "surface",
+            "deadlineMs" => "timeoutMs",
+            "durationMs" => "elapsedMs",
+            "returnCode" => "exitCode",
+            "providerErrorCode" => "reasonCode",
+            other => other,
+        };
+        if let Some(value) = detail_value(target, value, secrets) {
+            if target == name {
+                result.insert(name, value);
+            } else {
+                aliases.insert(target.into(), value);
+            }
+        }
+    }
+    for (target, value) in aliases {
+        result.entry(target).or_insert(value);
+    }
+    if !result.contains_key("file") {
+        result.remove("line");
+        result.remove("column");
+    }
+    result
+}
+
+fn detail_value(key: &str, value: &Value, secrets: &[String]) -> Option<Value> {
+    let valid = match key {
+        "timeoutMs" | "elapsedMs" | "occurrenceCount" | "dropped" | "failed" | "rejected"
+        | "gpuMemoryMib" | "textChars" => value.as_u64().is_some_and(|n| n < (1 << 53)),
+        "line" | "column" => value
+            .as_u64()
+            .is_some_and(|n| (1..=10_000_000).contains(&n)),
+        "exitCode" => value
+            .as_i64()
+            .is_some_and(|n| (i32::MIN as i64..=u32::MAX as i64).contains(&n)),
+        "queueMs" | "requestMs" | "engineTotalMs" | "inferenceMs" | "referenceMs"
+        | "frontendMs" | "gptMs" | "sovitsMs" | "audioSeconds" => {
+            value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+        }
+        "childExited" | "sourceExists" | "stagedExists" | "backupExists" => value.is_boolean(),
+        _ => {
+            let text = value.as_str()?;
+            if !valid_detail_string(key, text) {
+                return None;
+            }
+            let mut safe = value.clone();
+            clean_strings(&mut safe, secrets);
+            // Redaction can turn an otherwise valid token into "[REDACTED]".
+            return (safe == *value || valid_detail_string(key, safe.as_str()?)).then_some(safe);
+        }
+    };
+    valid.then(|| value.clone())
+}
+
+fn valid_detail_string(key: &str, text: &str) -> bool {
+    static SAFE_TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").unwrap());
+    static ERROR_CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,127}$").unwrap());
+    match key {
+        "stage" | "causeType" | "surface" | "fingerprint" | "repairReason" | "language" => {
+            SAFE_TOKEN.is_match(text)
+        }
+        "reasonCode" | "primaryCode" | "recoveryCode" => ERROR_CODE.is_match(text),
+        "file" => {
+            text.len() <= 240
+                && text.split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                })
+        }
+        "severity" => matches!(text, "warning" | "error" | "critical"),
+        "impact" => matches!(text, "unavailable" | "degraded" | "diagnostic"),
+        "probeOutcome" => matches!(
+            text,
+            "ready" | "timeout" | "spawn_failed" | "exited" | "invalid_output" | "unavailable"
+        ),
+        "recoveryOutcome" => matches!(text, "success" | "failed" | "skipped" | "unknown"),
+        "outcome" => matches!(
+            text,
+            "success" | "failed" | "cancelled" | "degraded" | "skipped"
+        ),
+        "repairOutcome" => matches!(text, "valid" | "invalid" | "request_failed" | "cancelled"),
+        "referenceCache" => matches!(text, "memory" | "disk" | "package" | "miss"),
+        "synthesisStatus" => matches!(text, "completed" | "stopped_at_limit"),
+        "providerId" | "bundleVersion" | "bundleSourceCommit" | "requestedBackend" | "backend"
+        | "profile" | "runtimeMode" | "gpuName" | "gpuDriver" => text.chars().count() <= 128,
+        _ => false,
+    }
 }
 
 fn private_field(name: &str, value: &Value) -> bool {

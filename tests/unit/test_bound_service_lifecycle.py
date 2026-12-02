@@ -75,10 +75,10 @@ def test_manager_close_waits_for_cleanup_already_started_elsewhere(
             assert release.wait(5)
             cleanup(*args)
 
-        def observed_wait():
+        def observed_wait(*, deadline=None):
             waiting.set()
             observed.set()
-            wait()
+            wait(deadline=deadline)
 
         def invoke(operation, *, final=False):
             try:
@@ -98,6 +98,10 @@ def test_manager_close_waits_for_cleanup_already_started_elsewhere(
         worker.start()
         assert entered.wait(2)
         assert PLUGIN in manager._draining_processes
+        with pytest.raises(PluginRuntimeError) as timed_out:
+            wait(deadline=0)
+        assert timed_out.value.code == "PLUGIN_CLEANUP_FAILED"
+        assert isinstance(timed_out.value.__cause__, TimeoutError)
         worker = threading.Thread(target=invoke, args=(manager.close,), kwargs={"final": True})
         workers.append(worker)
         worker.start()
@@ -209,12 +213,12 @@ def test_repeated_stop_waits_for_removed_process_cleanup(
             assert release_cleanup.wait(5)
             return original_cleanup(*args, **kwargs)
 
-        original_wait = getattr(process, "wait_for_cleanup", lambda: None)
+        original_wait = process.wait_for_cleanup
 
-        def observed_wait():
+        def observed_wait(*, deadline=None):
             wait_entered.set()
             observed.set()
-            original_wait()
+            original_wait(deadline=deadline)
 
         monkeypatch.setattr(process, method, gated_cleanup)
         monkeypatch.setattr(process, "wait_for_cleanup", observed_wait, raising=False)
@@ -420,6 +424,7 @@ def test_cleanup_failure_wakes_waiters_and_blocks_same_id_restart(
         state = manager.set_enabled(PLUGIN, True)["plugins"][0]
         assert state["state"] == "failed"
         assert state["reasonCode"] == "PLUGIN_CLEANUP_FAILED"
+        assert str(failure) in state["diagnostics"]["exception_stack"]
         assert manager._records[PLUGIN].process is None
         with pytest.raises(PluginRuntimeError, match="PLUGIN_CLEANUP_FAILED"):
             manager.reload_plugin(PLUGIN)

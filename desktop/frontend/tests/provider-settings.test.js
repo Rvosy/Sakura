@@ -2,8 +2,55 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createProviderSettingsFeature } from "../settings/provider-settings.js";
+import { createConnectionEditor } from "../settings/provider-editor.js";
+import { browserFixture as editorBrowserFixture } from "./fixtures/plugin-settings-fixture.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("opening Add cancels discovery and only the current provider dialog can dismiss itself", async () => {
+  const { document, window } = editorBrowserFixture();
+  let resolveProbe;
+  let cancellations = 0;
+  const editor = createConnectionEditor({ document, window,
+    read: () => [{ id: "local", base_url: "http://localhost/v1", models: [] }],
+    write() {}, notify() {}, onError: assert.fail,
+    probe: () => new Promise(resolve => { resolveProbe = resolve; }),
+    cancel: () => { cancellations++; },
+  });
+  document.body.append(editor.element);
+  const dialogs = () => document.querySelectorAll(".provider-dialog");
+  const add = editor.element.querySelector("#addProviderButton");
+  const fetch = editor.element.querySelectorAll("button").find(button => button.textContent === "获取模型列表");
+  const fetching = fetch.fire("click");
+  await add.click();
+  assert.equal(cancellations, 1);
+  const first = document.querySelector(".provider-add-dialog");
+  resolveProbe({ models: ["late-model"] });
+  await fetching;
+  assert.deepEqual(dialogs(), [first]);
+  assert.equal(first.open, true);
+
+  await add.click();
+  const second = document.querySelector(".provider-add-dialog");
+  assert.notEqual(second, first);
+  assert.equal(first.open, false);
+  await first.fire("cancel"); // A queued Escape from the replaced panel.
+  assert.deepEqual(dialogs(), [second]);
+  await second.querySelector(".confirm-actions button").click();
+  assert.equal(dialogs().length, 0);
+  assert.equal(second.open, false);
+
+  await add.click();
+  const escapePanel = document.querySelector(".provider-add-dialog");
+  await escapePanel.fire("cancel");
+  assert.equal(dialogs().length, 0);
+  assert.equal(escapePanel.open, false);
+  await add.click();
+  const last = document.querySelector(".provider-add-dialog");
+  editor.dispose();
+  assert.equal(dialogs().length, 0);
+  assert.equal(last.open, false);
+});
 
 // The boundary supplies DOM controls and IPC. All rendering, event handling,
 // draft collection, validation and protocol calls use the production feature.

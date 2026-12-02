@@ -120,6 +120,43 @@ def test_concurrent_requests_keep_independent_results_and_release(job_provider):
         finish.set()
 
 
+def test_close_joins_released_model_worker_until_output_artifact_disposal_finishes(job_provider, tmp_path):
+    from unittest.mock import Mock
+
+    allocating, allocated = threading.Event(), threading.Event()
+    disposing, disposed = threading.Event(), threading.Event()
+    def allocate(_request):
+        allocating.set()
+        assert allocated.wait(5)
+        return {"artifactId": "output", "path": str(tmp_path / "output.json")}
+
+    def release_delivered(*_args):
+        disposing.set()
+        assert disposed.wait(5)
+
+    job_provider.artifacts = Mock()
+    job_provider.artifacts.allocate.side_effect = allocate
+    job_provider.artifacts.release_delivered.side_effect = release_delivered
+    job_provider.execute = lambda *_args, **_kwargs: {"content": "x" * 40_000}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            job_provider.begin({"operationId": "large", "profileId": "profile", "modelId": "model"})
+            assert allocating.wait(2)
+            assert not job_provider.release("large")["released"]
+            allocated.set()
+            assert disposing.wait(2)
+            closing = pool.submit(job_provider.close)
+            with job_provider.changed:
+                assert job_provider.changed.wait_for(lambda: job_provider.closed, timeout=2)
+            with pytest.raises(TimeoutError):
+                closing.result(timeout=0.05)
+        finally:
+            allocated.set()
+            disposed.set()
+        closing.result(timeout=2)
+    job_provider.artifacts.release_received.assert_called_once_with("output")
+
+
 def test_cancel_before_start_is_idempotent_and_leaves_next_request_usable(job_provider):
     calls = []
     def respond(_settings, request, **_kwargs):

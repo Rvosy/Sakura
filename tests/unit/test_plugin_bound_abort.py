@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -80,9 +81,9 @@ def test_bound_abort_joins_existing_cleanup_before_releasing_readable_artifact(t
             assert artifact.read_text(encoding="utf-8") == '{"input":"still needed"}'
             complete.set()
 
-        def wait_for_cleanup(self):
+        def wait_for_cleanup(self, *, deadline=None):
             joined.set()
-            assert complete.wait(5)
+            assert complete.wait(max(0, deadline - time.monotonic()))
 
     process = Process()
     record = manager._records["fixture.provider"]

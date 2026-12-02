@@ -724,7 +724,11 @@ impl TelemetryService {
             arch: std::env::consts::ARCH.into(),
             event: name.into(),
             feature: None,
-            duration_ms: details.get("elapsedMs").and_then(Value::as_u64),
+            // TelemetryEventItem.durationMs has a narrower range than DiagnosticDetail.elapsedMs.
+            duration_ms: details
+                .get("elapsedMs")
+                .and_then(Value::as_u64)
+                .filter(|n| *n <= 604_800_000),
             from_version: None,
             to_version: None,
             error_code: None,
@@ -935,6 +939,7 @@ impl TelemetryService {
     }
 
     fn submit_error_candidate(&self, mut candidate: TelemetryErrorCandidate) -> Result<bool, ()> {
+        candidate.details = evidence::project(&candidate.details, true);
         if candidate.details.get("stage").and_then(Value::as_str) != Some("cleanup")
             && [
                 Some(candidate.code.as_str()),
@@ -963,7 +968,6 @@ impl TelemetryService {
             return Err(());
         }
         candidate.evidence = evidence::project(&candidate.evidence, false);
-        candidate.details = evidence::project(&candidate.details, true);
         candidate
             .details
             .entry("severity")
@@ -1654,22 +1658,6 @@ fn details_from_attributes(severity: &str, attributes: Option<&Value>) -> Diagno
     let mut detail = DiagnosticDetail::new();
     if let Some(fields) = attributes.and_then(Value::as_object) {
         detail = evidence::project(fields, true);
-        if let Some(nested) = fields.get("diagnostic_detail").and_then(Value::as_object) {
-            detail.extend(evidence::project(nested, true));
-        }
-        for (source, target) in [
-            ("sourceFile", "file"),
-            ("sourceLine", "line"),
-            ("windowLabel", "surface"),
-            ("deadlineMs", "timeoutMs"),
-            ("durationMs", "elapsedMs"),
-            ("returnCode", "exitCode"),
-            ("providerErrorCode", "reasonCode"),
-        ] {
-            if let Some(value) = detail.remove(source) {
-                detail.entry(target).or_insert(value);
-            }
-        }
     }
     if matches!(severity, "warning" | "error" | "critical") {
         detail.insert("severity".into(), json!(severity));
@@ -2449,10 +2437,10 @@ mod tests {
         };
         let mut error = json!({
             "component": "new.plugin", "event": "plugin.Operation-failed", "code": "new-code",
-            "details": {"buffer_fill_ratio": 0.625, "userInput": "private-body",
+            "details": {"buffer_fill_ratio": 0.625, "providerErrorCode": "BUFFER_FULL", "userInput": "private-body",
                 "replyText": "private-body", "authorization": "private-key"},
             "evidence": {"diagnostic": "read failed token=private-key", "messages": ["private-body"],
-                "unknownNote": "private-body", "memory": "private-body", "prediction_count": 8,
+                "unknownNote": "private-body", "memory": "private-body", "prediction_count": 8, "buffer_fill_ratio": 0.625,
                 "recovery_diagnostic": "decode failed: {\"messages\":[{\"content\":\"private-body\"}]}"},
             "stack": [{"file": "/Users/private/project.py", "function": "Worker<T>::run"}]
         });
@@ -2467,7 +2455,9 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(endpoint, "/v3/errors");
         assert_eq!(body["error"]["code"], "new-code");
-        assert_eq!(body["details"]["bufferFillRatio"], 0.625);
+        assert!(body["details"].get("bufferFillRatio").is_none());
+        assert_eq!(body["details"]["reasonCode"], "BUFFER_FULL");
+        assert_eq!(body["evidence"]["buffer_fill_ratio"], 0.625);
         assert_eq!(body["evidence"]["prediction_count"], 8);
         assert_eq!(body["stack"][0]["function"], "Worker<T>::run");
         assert!(body["evidence"]["diagnostic"]
@@ -2928,6 +2918,44 @@ mod tests {
         assert_eq!(detail["referenceMs"], 0.25);
         for key in ["requestMs", "audioSeconds", "gptMs"] {
             assert!(!detail.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn detail_schema_validates_aliases_types_and_location_as_one_record() {
+        let attributes = json!({
+            "source_file": "app/worker.py", "windowLabel": "settings", "deadline_ms": 4,
+            "durationMs": 55, "elapsed_ms": 16, "return_code": u32::MAX,
+            "provider_error_code": "TTS_FAILED", "sourceLine": 12, "line": 0, "column": 10_000_001,
+            "diagnostic_detail": {"source_line": 37, "child_exited": false},
+            "stage": "not a token", "recovery_code": "BadCode", "probe_outcome": "unknown",
+            "outcome": "none", "repair_outcome": "success", "referenceCache": "unknown",
+            "synthesisStatus": "ready", "severity": "debug", "impact": "high",
+            "recoveryOutcome": "error", "failed": 1.5, "textChars": true, "gpu_memory_mib": -1,
+            "profile": "界".repeat(129), "staged_exists": 1, "occurrence_count": 1_u64 << 53,
+            "audio_seconds": 0.25, "bytes": 256, "segment_index": 0, "cache_hit": true,
+        });
+        let details = details_from_attributes("info", Some(&attributes));
+        assert_eq!(
+            json!(details),
+            json!({
+                "file":"app/worker.py", "line":37, "surface":"settings", "timeoutMs":4,
+                "elapsedMs":16, "exitCode":u32::MAX, "reasonCode":"TTS_FAILED",
+                "childExited":false, "audioSeconds":0.25
+            })
+        );
+        let original = evidence::project(attributes.as_object().unwrap(), false);
+        for key in ["segment_index", "bytes", "cache_hit"] {
+            assert_eq!(original[key], attributes[key]);
+        }
+        for file in ["/tmp/log", "C:/local/file", "../other", "a//b"] {
+            assert!(details_from_attributes(
+                "info",
+                Some(&json!({
+                    "source_file":file, "source_line":1, "column":2, "returnCode":-2147483649_i64
+                }))
+            )
+            .is_empty());
         }
     }
 
@@ -3415,6 +3443,25 @@ mod tests {
         captured.push(
             json!({"endpoint":endpoint,"body":serde_json::from_slice::<Value>(&body).unwrap()}),
         );
+        service.observe_runtime_event(
+            "core",
+            "info",
+            "tts",
+            "tts.synthesis.ready",
+            Some(&operation),
+            Some(&json!({"segment_index":1, "segment_count":3, "bytes":4096, "elapsed_ms":25})),
+        );
+        let (endpoint, body) = server.next_request(&service);
+        assert_eq!(endpoint, "/v2/events");
+        let batch: Value = serde_json::from_slice(&body).unwrap();
+        let event = &batch["items"][0];
+        assert_eq!(event["event"], "tts.finished");
+        assert_eq!(event["durationMs"], 25);
+        assert_eq!(
+            event["details"],
+            json!({"elapsedMs":25, "outcome":"success"})
+        );
+        captured.push(json!({"endpoint":endpoint, "body":batch}));
         if let Ok(path) = std::env::var("SAKURA_ACCEPTANCE_WIRE_OUTPUT") {
             fs::write(path, serde_json::to_vec_pretty(&captured).unwrap()).unwrap();
         }

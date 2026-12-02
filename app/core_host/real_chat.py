@@ -539,7 +539,7 @@ class RealChatBoundary:
                 if not segment["text"].strip():
                     continue
                 execution.cancel.throw_if_cancelled()
-                if self._segment_authorizer is not None:
+                if self._segment_authorizer is not None and segment.get("suppressTts") is not True:
                     tts_authorized = self._segment_authorizer(
                         operation_id=operation_id,
                         segment_index=segment_index,

@@ -213,16 +213,24 @@ export function createConnectionEditor({
   }
 
   function openDialog(className, title, ...contents) {
+    closeDialog();
     const panel = el("dialog", `provider-dialog ${className}`);
     panel.setAttribute("aria-label", title);
     const body = el("div", "confirm-dialog");
     body.append(el("h2", "", title), ...contents);
     panel.append(body);
-    panel.addEventListener("cancel", event => { event.preventDefault(); closeDialog(); });
+    function dismissPanel() {
+      if (dialog === panel) closeDialog();
+      else {
+        panel.close();
+        panel.remove();
+      }
+    }
+    panel.addEventListener("cancel", event => { event.preventDefault(); dismissPanel(); });
     panel.addEventListener("click", event => {
       if (event.target !== panel) return;
       const box = panel.getBoundingClientRect();
-      if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) closeDialog();
+      if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) dismissPanel();
     });
     document.body.append(panel);
     dialog = panel;
@@ -654,6 +662,7 @@ export function createConnectionEditor({
   }
 
   function openAddDialog() {
+    if (request) cancelRequest();
     const grid = el("div", "provider-preset-grid");
     for (const preset of presets) {
       const option = el("button", "provider-preset-option");

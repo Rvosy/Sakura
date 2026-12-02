@@ -997,6 +997,7 @@ test("unchanged legacy model connections do not block global save or disabling t
     ] },
   }];
   const calls = [];
+  const mounted = Promise.withResolvers();
   const ui = featureFixture(async (command, args) => {
     if (command === "settings_plugins_enabled_set") {
       calls.push(args);
@@ -1005,11 +1006,11 @@ test("unchanged legacy model connections do not block global save or disabling t
         pluginId: data.plugins[0].pluginId, applicationState: "applied" };
     }
     return structuredClone(data);
-  });
+  }, { onModelCatalogChanged: mounted.resolve });
   t.after(() => ui.feature.dispose());
   ui.feature.initialize(structuredClone(data));
   await ui.openSettings();
-  await settle();
+  await mounted.promise;
   assert.ok(ui.document.querySelector(".connection-editor"), ui.errors.map(String).join("\n"));
   assert.equal(ui.feature.isDirty(), false);
   assert.doesNotThrow(() => ui.feature.validate());
@@ -1033,9 +1034,10 @@ test("edited model connection still validates its submitted address", async t =>
     presentation: { component: "module", source }, fields: [field("connections", { type: "data", default: [] })],
     values: { connections: [{ id: "active", alias: "Current", base_url: "https://example.test/v1", models: [] }] },
   }];
-  const ui = featureFixture(async () => structuredClone(data));
+  const mounted = Promise.withResolvers();
+  const ui = featureFixture(async () => structuredClone(data), { onModelCatalogChanged: mounted.resolve });
   t.after(() => ui.feature.dispose());
-  ui.feature.initialize(structuredClone(data)); await ui.openSettings(); await settle();
+  ui.feature.initialize(structuredClone(data)); await ui.openSettings(); await mounted.promise;
   const address = ui.document.querySelectorAll(".connection-editor input").find(input => input.value === "https://example.test/v1");
   assert.ok(address);
   address.value = "invalid";

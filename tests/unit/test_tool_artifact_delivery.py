@@ -25,7 +25,7 @@ class Process:
     def close(self, *, deadline):
         self.closed = True
 
-    def wait_for_cleanup(self):
+    def wait_for_cleanup(self, *, deadline=None):
         assert self.closed
 
     def emit(self, name, payload):

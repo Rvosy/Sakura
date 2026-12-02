@@ -5,12 +5,16 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from sakura_assistant.agent.trace import (
     AgentTraceRecorder,
     MessageProvenance,
     traced_message, message_provenance, strip_message_provenance, TRACE_PROVENANCE_KEY,
 )
+from sakura_assistant.llm.api_client import AssistantModelClient, DialogueSettings
 
 
 
@@ -168,6 +172,47 @@ def test_large_trace_value_preserves_both_ends_without_filling_the_log(tmp_path:
     assert "消息开头" in text and "消息末尾" in text
     assert "中间原文应省略" not in text
     assert recorder.path.stat().st_size < len(long_value.encode("utf-8"))
+
+
+@pytest.mark.parametrize("content", [
+    "[" * 1100 + "0" + "]" * 1100,
+    "[" * 40 + '{"password":"trace-only-password","text":"token=trace-only-token"}' + "]" * 40,
+    "[" * 1100 + '{"password":"trace-only-password"}' + "]" * 1100,
+])
+def test_deep_json_in_model_request_and_reply_is_isolated_and_redacted(tmp_path, content):
+    recorder = AgentTraceRecorder(tmp_path)
+    provider = Mock()
+    provider.complete.return_value = {"message": {"content": content}, "finishReason": "stop"}
+    client = AssistantModelClient(DialogueSettings("m"), provider, agent_trace_recorder=recorder)
+    assert client.complete_raw("system", [{"role": "user", "content": content}]) == content
+    provider.complete.assert_called_once()
+    assert provider.complete.call_args.args[0]["messages"][-1]["content"] == content
+    request, reply, finished = _documents(recorder)
+    assert [event["type"] for event in (request, reply, finished)] == ["request", "reply", "operation_finished"]
+    for value in (request["payload"]["messages"][-1]["content"], reply["message"]["content"]):
+        if "trace-only" in content:
+            assert "[REDACTED]" in value
+        assert "trace-only" not in value
+
+
+def test_trace_serialization_failure_preserves_business_exception_and_releases_operation(tmp_path, monkeypatch):
+    recorder = AgentTraceRecorder(tmp_path)
+    error = ValueError("model request failed")
+    def fail_serialization(*_args):
+        raise RuntimeError("trace serialization failed")
+
+    with pytest.raises(ValueError) as caught:
+        with recorder.operation("failed", finalize_external=True):
+            call = recorder.start_model_call(model="m", payload={}, prompt_provenance=())
+            recorder.record_model_reply(call, raw_message={"content": "ok"})
+            monkeypatch.setattr("sakura_assistant.agent.trace._sanitize_trace_value", fail_serialization)
+            recorder.record_model_reply(call, raw_message={"content": "second"})
+            recorder.mark_repair_requested(call, "invalid JSON")
+            recorder.record_effective_reply(call, {"content": "fixed"}, ["repair"])
+            assert recorder.start_model_call(model="m", payload={}, prompt_provenance=()) is None
+            raise error
+    assert caught.value is error
+    assert not recorder._operations
 
 
 def test_write_failures_do_not_affect_model_boundary(tmp_path: Path) -> None:

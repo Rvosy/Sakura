@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from weakref import WeakSet
 
 from sakura_cancellation import OperationCancelled
 from sakura_model import ModelError
@@ -42,6 +42,8 @@ class ModelProvider:
         self.artifacts = context.get("sakura.host.artifacts")
         self.changed = threading.Condition()
         self.jobs = {}
+        # A released job can leave the lookup table while its worker still disposes artifacts.
+        self._workers = WeakSet()
         self.revoked = set()
         self.released_ids = {}
         self.closed = False
@@ -97,6 +99,7 @@ class ModelProvider:
             except BaseException:
                 self.jobs.pop(key, None)
                 raise
+            self._workers.add(job.worker)
         return {"operationId": identity}
 
     def _job(self, owner, identity):
@@ -245,15 +248,14 @@ class ModelProvider:
         with self.changed:
             self.closed = True
             jobs = list(self.jobs.values())
+            workers = tuple(self._workers)
             for job in jobs:
                 job.cancelled.set()
                 job.released = True
             self.changed.notify_all()
-        deadline = time.monotonic() + 2
+        for worker in workers:
+            if worker is not threading.current_thread():
+                worker.join()
         for job in jobs:
-            if job.worker:
-                job.worker.join(max(0, deadline - time.monotonic()))
             if job.state != "running":
                 self._dispose(job)
-        if any(job.worker and job.worker.is_alive() for job in jobs):
-            raise ModelError("MODEL_CLEANUP_PENDING")

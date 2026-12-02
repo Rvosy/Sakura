@@ -114,7 +114,7 @@ def _boundary(
     return boundary, store, events
 
 
-def test_generation_is_one_assistant_entry_and_all_segments_share_authorization_id(
+def test_generation_keeps_suppressed_segments_in_history_without_tts_authorization(
     tmp_path: Path,
 ) -> None:
     authorized: list[dict[str, object]] = []
@@ -138,7 +138,7 @@ def test_generation_is_one_assistant_entry_and_all_segments_share_authorization_
     assert [entry.kind for entry in entries] == [TimelineKind.HUMAN, TimelineKind.ASSISTANT]
     assert entries[0].turn_id == entries[1].turn_id
     assert entries[1].payload["segments"] == events[-1]["payload"]["reply"]["segments"]
-    assert len(authorized) == 2
+    assert [item["segment_index"] for item in authorized] == [0]
     assert {item["history_entry_id"] for item in authorized} == {entries[1].entry_id}
     boundary.close()
 

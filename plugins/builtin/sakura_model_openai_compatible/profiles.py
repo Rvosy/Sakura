@@ -114,11 +114,11 @@ class ProviderProfiles:
 
     def close(self):
         with self._lock:
-            operation, worker = self._probe, self._probe_thread
-        if operation:
+            self._service = None
             self._probe_cancel.set()
+            worker = self._probe_thread
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=2)
+            worker.join()
 
     def _start_probe(self, values, *, operation):
         with self._lock:
@@ -148,52 +148,54 @@ class ProviderProfiles:
             self._probe_result = {"requestId": values.get("requestId", ""), "state": "running"}
             self._probe_cancel.clear()
 
-        def run():
-            failure_code = ""
-            failure_message = ""
-            diagnostics = {}
-            try:
-                sequence = 0
-                while True:
-                    if self._probe_cancel.is_set():
-                        bound.invoke("cancel", operation_id)
-                    result = bound.invoke("poll", operation_id, sequence, 500)
-                    sequence = result["sequence"]
-                    if result["state"] != "running":
-                        break
-                completed = bound.invoke("result", operation_id)
-                result = decode_model_result(completed, self._context.get("sakura.host.artifacts"), bound.identity, operation_id)
-                if operation == "list_models":
-                    result = {"models": _models(result["models"])}
-            except Exception as error:
-                result = {}
-                code = getattr(error, "code", "MODEL_PROBE_FAILED")
-                failure_code = code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,80}", code) else "MODEL_PROBE_FAILED"
-                diagnostics = provider_failure(failure_code, error, secrets=secrets)["diagnostics"]
-                failure_message = diagnostics["diagnostic"]
-            finally:
-                try:
-                    bound.invoke("release", operation_id)
-                except Exception as error:
-                    cleanup = provider_failure("MODEL_PROBE_CLEANUP_FAILED", error, secrets=secrets)["diagnostics"]
-                    diagnostics["recovery_diagnostic"] = cleanup.get("exception_stack", cleanup["diagnostic"])
-                    self._context.get("sakura.host.logging").warning("模型测试任务回收失败", fields={
-                        "operation_id": operation_id, "profile_id": values.get("profileId", ""), **cleanup})
-                finally:
-                    with self._lock:
-                        self._probe = None
-                        self._probe_result = {"requestId": values.get("requestId", ""),
-                                              "state": "failed" if failure_code else "completed",
-                                              "code": failure_code,
-                                              "message": failure_message,
-                                              "diagnostics": diagnostics,
-                                              "models": result.get("models", [])}
-
-        worker = threading.Thread(target=run, name="model-settings-probe", daemon=True)
-        with self._lock:
+            worker = threading.Thread(
+                target=self._run_probe, args=(bound, operation_id, operation, values, secrets),
+                name="model-settings-probe", daemon=True,
+            )
             self._probe_thread = worker
-        worker.start()
+            worker.start()
         return self.editor_probe_status({})
+
+    def _run_probe(self, bound, operation_id, operation, values, secrets):
+        failure_code = ""
+        failure_message = ""
+        diagnostics = {}
+        try:
+            sequence = 0
+            while True:
+                if self._probe_cancel.is_set():
+                    bound.invoke("cancel", operation_id)
+                result = bound.invoke("poll", operation_id, sequence, 500)
+                sequence = result["sequence"]
+                if result["state"] != "running":
+                    break
+            completed = bound.invoke("result", operation_id)
+            result = decode_model_result(completed, self._context.get("sakura.host.artifacts"), bound.identity, operation_id)
+            if operation == "list_models":
+                result = {"models": _models(result["models"])}
+        except Exception as error:
+            result = {}
+            code = getattr(error, "code", "MODEL_PROBE_FAILED")
+            failure_code = code if isinstance(code, str) and re.fullmatch(r"[A-Z_]{1,80}", code) else "MODEL_PROBE_FAILED"
+            diagnostics = provider_failure(failure_code, error, secrets=secrets)["diagnostics"]
+            failure_message = diagnostics["diagnostic"]
+        finally:
+            try:
+                bound.invoke("release", operation_id)
+            except Exception as error:
+                cleanup = provider_failure("MODEL_PROBE_CLEANUP_FAILED", error, secrets=secrets)["diagnostics"]
+                diagnostics["recovery_diagnostic"] = cleanup.get("exception_stack", cleanup["diagnostic"])
+                self._context.get("sakura.host.logging").warning("模型测试任务回收失败", fields={
+                    "operation_id": operation_id, "profile_id": values.get("profileId", ""), **cleanup})
+            finally:
+                with self._lock:
+                    self._probe = None
+                    self._probe_result = {"requestId": values.get("requestId", ""),
+                                          "state": "failed" if failure_code else "completed",
+                                          "code": failure_code,
+                                          "message": failure_message,
+                                          "diagnostics": diagnostics,
+                                          "models": result.get("models", [])}
 
     def catalog(self):
         public_keys = {"modelId", "label", "contextWindowTokens", "inputModalities", "supportsTools"}

@@ -311,6 +311,14 @@ class TTSBoundary:
             )
         return True
 
+    def release_unstarted(self, operation_id: str | None = None) -> None:
+        with self._lock:
+            for key, item in tuple(self._segments.items()):
+                if item.state == "pending" and (
+                    item.operation_id == operation_id if operation_id is not None else not item.background
+                ):
+                    del self._segments[key]
+
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
         try:
             self._validate_generation(request)
@@ -602,6 +610,8 @@ class TTSBoundary:
                     self._publish(request, "tts.synthesis.ready", {**descriptor, "operationId": operation_id, "segmentIndex": segment_index})
             return recording if recording_only else descriptor
         except TTSBoundaryError as error:
+            if error.code == "TTS_DISABLED" and not reuse_recording and not recording_only:
+                self.release_unstarted(operation_id)
             if error.code in {"TTS_DISABLED", "TTS_BACKGROUND_DEFERRED"}:
                 self._log_synthesis_terminal(
                     segment, error.code, started_at, "skipped",

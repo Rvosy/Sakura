@@ -407,11 +407,14 @@ class AssistantPlugin:
             for operation in operations:
                 operation.cancelled.set()
                 operation.release_status = "cancelled"
+            self.changed.notify_all()
         for operation in operations:
-            if operation.worker is not None:
-                operation.worker.join(timeout=0.5)
-        if any(operation.worker and operation.worker.is_alive() for operation in operations):
-            raise AssistantError("ASSISTANT_CLEANUP_PENDING")
+            if operation.worker is not None and operation.worker is not threading.current_thread():
+                operation.worker.join()
+        with self.changed:
+            remaining = tuple(op for op in self.operations.values() if op.state != "running")
+        for operation in remaining:
+            self._dispose(operation)
 
 
 def classify_failure(error):

@@ -955,7 +955,7 @@ def _safe_prompt_runtime_summary(
 def _is_valid_json(value: str) -> bool:
     try:
         json.loads(value)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return False
     return True
 

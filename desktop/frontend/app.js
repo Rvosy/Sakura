@@ -1256,8 +1256,12 @@ const typewriter = createTypewriter({
   },
   onSegmentComplete: (_segment, index) => ttsController.afterSegment(index),
   onComplete: () => {
+    const before = presentation.current();
     const result = presentation.finishTyping();
-    if (result.applied) render(result.state);
+    if (result.applied) {
+      render(result.state);
+      if (before.operationId) notifyReplyPresentation(before, "completed");
+    }
     replyQueue.flush();
   },
 });
