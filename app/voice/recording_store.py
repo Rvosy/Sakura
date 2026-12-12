@@ -57,6 +57,15 @@ class VoiceCacheSnapshot:
 
 
 @dataclass(frozen=True)
+class _CacheLocation:
+    root: Path
+    max_bytes: int | None
+
+    def for_character(self, character_id: str) -> Path:
+        return self.root / sanitize_directory_component(character_id)
+
+
+@dataclass(frozen=True)
 class RecordingDiagnostic:
     recording_id: str
     character_id: str
@@ -86,8 +95,7 @@ class VoiceRecordingStore:
             raise ValueError("non_favorite_limit must not be negative")
         self.paths = StoragePaths(Path(app_root))
         self.non_favorite_limit = non_favorite_limit
-        self.max_bytes: int | None = None
-        self._recordings_root: Path | None = None
+        self._cache = _CacheLocation(self.paths.voice_recordings_dir, None)
         self._diagnostic_sink = diagnostic_sink
         self._diagnostics: list[RecordingDiagnostic] = []
         self._retention_lock = RLock()
@@ -97,40 +105,46 @@ class VoiceRecordingStore:
         return tuple(self._diagnostics)
 
     def apply_cache_settings(self, directory: Path | None, max_bytes: int | None) -> None:
-        self._recordings_root = directory
-        self.max_bytes = max_bytes
+        # 同一次读取或写入固定使用一组目录与容量。切换设置无需等待磁盘操作。
+        self._cache = _CacheLocation(directory or self.paths.voice_recordings_dir, max_bytes)
+
+    @property
+    def max_bytes(self) -> int | None:
+        return self._cache.max_bytes
+
+    @max_bytes.setter
+    def max_bytes(self, value: int | None) -> None:
+        self._cache = replace(self._cache, max_bytes=value)
 
     def recordings_root(self) -> Path:
-        if self._recordings_root is not None:
-            return self._recordings_root
-        return self.paths.voice_recordings_dir
+        return self._cache.root
 
     def recordings_for(self, character_id: str) -> Path:
-        return self.recordings_root() / sanitize_directory_component(character_id)
+        return self._cache.for_character(character_id)
 
     def has_room(self, character_id: str, *, headroom: int = 0) -> bool:
         return self.cache_snapshot(character_id, headroom=headroom).has_room
 
     def cache_snapshot(self, character_id: str, *, headroom: int = 0) -> VoiceCacheSnapshot:
         """一次校验当前目录，容量与已录段落使用同一批有效文件。"""
-        max_bytes = self.max_bytes
+        cache = self._cache
         used = non_favorite = 0
         recorded = set()
-        for record in self._character_records(character_id):
+        for record in self._character_records(cache, character_id):
             used += record.byte_length
             if not record.favorite:
                 non_favorite += 1
             recorded.add((record.history_entry_id, record.segment_index or 0))
         has_room = (non_favorite < self.non_favorite_limit
-                    and (max_bytes is None or used + headroom <= max_bytes))
+                    and (cache.max_bytes is None or used + headroom <= cache.max_bytes))
         return VoiceCacheSnapshot(has_room, frozenset(recorded))
 
     def scan_and_prune(self) -> tuple[VoiceRecording, ...]:
         healthy: list[VoiceRecording] = []
-        root = self.recordings_root()
-        if not root.is_dir():
+        cache = self._cache
+        if not cache.root.is_dir():
             return ()
-        for character_dir in sorted(root.iterdir(), key=lambda item: item.name):
+        for character_dir in sorted(cache.root.iterdir(), key=lambda item: item.name):
             if character_dir.is_symlink() or not character_dir.is_dir():
                 continue
             # Windows 保留名和不区分大小写的文件系统都可能让多个角色共用目录。
@@ -140,7 +154,7 @@ class VoiceRecordingStore:
                     healthy.append(record)
                     by_character.setdefault(record.character_id, []).append(record)
                 for records in by_character.values():
-                    self._prune_records(records)
+                    self._prune_records(records, max_bytes=cache.max_bytes)
         return tuple(record for record in healthy if record.directory.is_dir())
 
     def commit(
@@ -156,6 +170,7 @@ class VoiceRecordingStore:
         recording_id: str | None = None,
         created_at: str | None = None,
     ) -> VoiceRecording:
+        cache = self._cache
         source_wav = Path(source_wav)
         stage = "validate_source"
         staging: Path | None = None
@@ -173,7 +188,7 @@ class VoiceRecordingStore:
             _parse_timestamp(created_at)
 
             stage = "create_staging"
-            character_dir = self.recordings_for(character_id)
+            character_dir = cache.for_character(character_id)
             character_dir.mkdir(parents=True, exist_ok=True)
             final_dir = character_dir / recording_id
             temporary = character_dir / f".staging-{recording_id}-{uuid.uuid4().hex}"
@@ -218,7 +233,7 @@ class VoiceRecordingStore:
                 staging = None
                 _sync_directory(character_dir)
                 stage = "prune"
-                self.prune_character(character_id, committed=record)
+                self._prune_character(cache, character_id, committed=record)
                 return record
         except VoiceRecordingError as exc:
             if exc.stage == "unknown":
@@ -239,8 +254,15 @@ class VoiceRecordingStore:
 
     def prune_character(self, character_id: str, *, committed: VoiceRecording | None = None) -> tuple[str, ...]:
         with self._retention_lock:
-            records = self._character_records(character_id, committed=committed)
-            return self._prune_records(records, protect=committed.recording_id if committed else None)
+            return self._prune_character(self._cache, character_id, committed=committed)
+
+    def _prune_character(
+        self, cache: _CacheLocation, character_id: str, *, committed: VoiceRecording | None = None,
+    ) -> tuple[str, ...]:
+        records = self._character_records(cache, character_id, committed=committed)
+        return self._prune_records(
+            records, max_bytes=cache.max_bytes, protect=committed.recording_id if committed else None,
+        )
 
     def latest_for_history(self, history_entry_id: str) -> VoiceRecording | None:
         candidates = [
@@ -253,11 +275,13 @@ class VoiceRecordingStore:
         return max(candidates, key=lambda item: (_timestamp(item.created_at), item.recording_id))
 
     def get(self, recording_id: str) -> VoiceRecording | None:
+        return self._find_recording(self._cache, recording_id)
+
+    def _find_recording(self, cache: _CacheLocation, recording_id: str) -> VoiceRecording | None:
         _require_safe_id(recording_id, "recording_id")
-        root = self.recordings_root()
-        if not root.is_dir():
+        if not cache.root.is_dir():
             return None
-        for character_dir in root.iterdir():
+        for character_dir in cache.root.iterdir():
             if character_dir.is_symlink() or not character_dir.is_dir():
                 continue
             candidate = character_dir / recording_id
@@ -270,7 +294,7 @@ class VoiceRecordingStore:
     ) -> VoiceRecording | None:
         """Find an exact segment; legacy recordings without an index stay readable."""
         candidates = (
-            record for record in self._character_records(character_id)
+            record for record in self._character_records(self._cache, character_id)
             if record.history_entry_id == history_entry_id
             and (record.segment_index or 0) == segment_index
         )
@@ -280,7 +304,8 @@ class VoiceRecordingStore:
 
     def set_favorite(self, recording_id: str, favorite: bool) -> VoiceRecording:
         with self._retention_lock:
-            record = self.get(recording_id)
+            cache = self._cache
+            record = self._find_recording(cache, recording_id)
             if record is None:
                 raise VoiceRecordingError("AUDIO_RECORDING_INVALID", "recording is unavailable")
             metadata_path = record.directory / "record.json"
@@ -293,7 +318,7 @@ class VoiceRecordingStore:
                 backup=False,
             )
             updated = replace(record, favorite=bool(favorite))
-            self.prune_character(record.character_id)
+            self._prune_character(cache, record.character_id)
             return updated
 
     def create_playback_copy(
@@ -330,10 +355,10 @@ class VoiceRecordingStore:
             shutil.rmtree(generation_dir)
 
     def _character_records(
-        self, character_id: str, *, committed: VoiceRecording | None = None,
+        self, cache: _CacheLocation, character_id: str, *, committed: VoiceRecording | None = None,
     ) -> Iterable[VoiceRecording]:
         return self._scan_directory(
-            self.recordings_for(character_id), expected_character_id=character_id, committed=committed,
+            cache.for_character(character_id), expected_character_id=character_id, committed=committed,
         )
 
     def _scan_directory(
@@ -384,6 +409,7 @@ class VoiceRecordingStore:
         self,
         records: Iterable[VoiceRecording],
         *,
+        max_bytes: int | None,
         protect: str | None = None,
     ) -> tuple[str, ...]:
         all_records = list(records)
@@ -401,13 +427,13 @@ class VoiceRecordingStore:
             shutil.rmtree(record.directory)
             removed.append(record.recording_id)
             excess -= 1
-        if self.max_bytes is None:
+        if max_bytes is None:
             return tuple(removed)
         removed_ids = set(removed)
         remaining = [record for record in all_records if record.recording_id not in removed_ids]
         total = sum(record.byte_length for record in remaining)
         for record in candidates:
-            if total <= self.max_bytes:
+            if total <= max_bytes:
                 break
             if record.recording_id in removed_ids or record.recording_id == protect or record.favorite:
                 continue

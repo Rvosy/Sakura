@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -129,6 +130,33 @@ def test_duplicate_recording_never_replaces_existing_audio_or_leaves_staging(tmp
     assert store.get(original.recording_id) == original
     assert original.audio_path.read_bytes() == (tmp_path / "one.wav").read_bytes()
     assert not list(original.directory.parent.glob(".staging-*"))
+
+
+def test_changing_cache_during_copy_never_prunes_the_new_directory(tmp_path, monkeypatch):
+    store = VoiceRecordingStore(tmp_path)
+    source = _wav(tmp_path / "source.wav")
+    first, second = tmp_path / "first", tmp_path / "second"
+
+    def save(index):
+        return store.commit(source, character_id="sakura", history_entry_id=str(index), provider="test",
+                            created_at=_stamp(index))
+
+    store.apply_cache_settings(second, None)
+    untouched = [save(0), save(1)]
+    store.apply_cache_settings(first, 2 * source.stat().st_size)
+    old, recent = save(2), save(3)
+    copy = shutil.copyfileobj
+
+    def switch_during_copy(reader, writer):
+        copy(reader, writer)
+        store.apply_cache_settings(second, source.stat().st_size)
+
+    monkeypatch.setattr("shutil.copyfileobj", switch_during_copy)
+    new = save(4)
+    assert new.directory.parent == first / "sakura"
+    assert new.audio_path.exists() and recent.audio_path.exists() and not old.directory.exists()
+    assert all(record.audio_path.exists() for record in untouched)
+    assert store.for_segment("sakura", "0", 0) == untouched[0]
 
 
 def test_characters_sharing_a_directory_have_independent_cache_and_retention(tmp_path: Path) -> None:
