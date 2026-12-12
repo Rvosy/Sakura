@@ -742,8 +742,6 @@ class _PluginImports:
     def open(self, dependency_root):
         packages = {p.name for p in self.root.iterdir() if (p / "__init__.py").is_file()}
         self._local_names = packages | {p.stem for p in self.root.glob("*.py")}
-        if packages:
-            self._resources.enter_context(_import_path(self.root))
         if dependency_root is not None:
             for path in dependency_import_paths(dependency_root, windows=os.name == "nt"):
                 self._resources.enter_context(_import_path(path))

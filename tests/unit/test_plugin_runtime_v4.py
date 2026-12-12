@@ -2875,23 +2875,25 @@ def test_in_process_modules_and_siblings_reload_in_their_own_scope(tmp_path):
 import os
 import settings
 from . import sibling
+from helpers import label
 class Plugin:
     def setup(self, context):
         context.provide("{key}", self, exports=("versions",))
     def versions(self):
-        return [os.getpid(), __package__, settings.label, sibling.label]
+        return [os.getpid(), __package__, settings.label, sibling.label, label]
 """)
         with (root / "plugin.yaml").open("a") as manifest:
             manifest.write("runtime: in_process\n")
-        for file in ("sibling.py", "settings.py"):
+        (root / "helpers").mkdir()
+        for file in ("sibling.py", "settings.py", "helpers/__init__.py"):
             (root / file).write_text(f"label = '{name}'\n")
         directories.append(root)
     manager = PluginRuntimeManager(roots, "local-reload", PluginInventory(roots).scan().runtime_specs)
     try:
         manager.start()
         first, second = [manager.call_service("fixture." + name, "versions") for name in ("first", "second")]
-        assert first == [os.getpid(), first[1], "first", "first"]
-        assert second == [os.getpid(), second[1], "second", "second"]
+        assert first == [os.getpid(), first[1], "first", "first", "first"]
+        assert second == [os.getpid(), second[1], "second", "second", "second"]
         assert first[1] != second[1]
         assert all(str(path) not in sys.path for path in directories)
         identity = manager.service_identity("fixture.first")
@@ -2899,7 +2901,7 @@ class Plugin:
         manager.reload_plugin("fixture.first")
         assert manager.service_identity("fixture.first")["scopeId"] != identity["scopeId"]
         updated = manager.call_service("fixture.first", "versions")
-        assert updated[1] != first[1] and updated[2:] == ["first", "fresh"]
+        assert updated[1] != first[1] and updated[2:] == ["first", "fresh", "first"]
         assert not any(name.startswith(first[1] + ".") or name == first[1] for name in sys.modules)
         assert manager.call_service("fixture.second", "versions") == second
     finally:

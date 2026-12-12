@@ -6,7 +6,7 @@ ADR 说明项目当前采用的技术选择、要解决的问题，以及随之�
 
 | 决策 | 解决的问题 | 主要规格 |
 |---|---|---|
-| [Core 与插件独立进程](process-plugin-isolation.md) | 依赖冲突、原生库故障、可替换能力 | [运行时](../specs/desktop-runtime.md)、[插件](../specs/plugin-runtime.md) |
+| [插件运行模式与进程隔离](process-plugin-isolation.md) | 依赖冲突、原生库故障、可替换能力 | [运行时](../specs/desktop-runtime.md)、[插件](../specs/plugin-runtime.md) |
 | [唯一聊天受理与普通 Assistant](single-chat-boundary.md) | 多入口取消、历史写入和生成策略耦合 | [聊天](../specs/conversation.md)、[模型](../specs/model-services.md) |
 | [局部应用与明确重试](explicit-lifecycle.md) | 整体重启、迟到结果、重复副作用 | [运行时](../specs/desktop-runtime.md)、[设置](../specs/settings.md) |
 | [配置归属与页面分开](settings-ownership.md) | 插件化造成重复编辑和保存时机变化 | [设置](../specs/settings.md) |
