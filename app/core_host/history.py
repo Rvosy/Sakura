@@ -248,12 +248,9 @@ class HistoryBoundary:
         log_event("History", "正在处理聊天记录文件", {"character_id": character_id, "action": action},
                   event="history.transfer.started")
         if action == "export":
-            records = [timeline_record(entry) for entry in self._timeline.read_all(character_id)]
-            start, end = payload.get("startDate", ""), payload.get("endDate", "")
-            if start or end:
-                records = [item for item in records if
-                           (not start or item["created_at"][:10] >= start) and
-                           (not end or item["created_at"][:10] <= end)]
+            records = [timeline_record(entry) for entry in self._timeline.read_all(
+                character_id, start_date=payload.get("startDate"), end_date=payload.get("endDate"),
+            )]
             result = write_archive(payload["path"], kind="history", provider="sakura.timeline",
                                    character_id=character_id, records=records, format=payload["format"])
         elif action in {"preview", "import"}:

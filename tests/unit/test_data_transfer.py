@@ -5,7 +5,7 @@ import pytest
 from app.core_host.history import HistoryBoundary
 from app.plugin_sdk.sakura_data_transfer import read_archive, write_archive
 from app.storage.paths import StoragePaths
-from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore, timeline_record
+from app.storage.timeline import NewTimelineEntry, TimelineDataError, TimelineKind, TimelineStore, timeline_record
 
 
 def entry(identity, date, *, turn=None, kind=TimelineKind.HUMAN):
@@ -33,6 +33,24 @@ def test_history_date_range_covers_all_records_of_current_character(tmp_path):
     store.append(NewTimelineEntry("other", "other", "other", TimelineKind.HUMAN, "chat",
                                  "2020-01-01T00:00:00+00:00", {"text": "其他角色"}))
     assert boundary._transfer(request) == {"startDate": "2024-02-29", "endDate": "2026-10-20"}
+
+
+def test_export_filters_inclusive_original_dates_across_timezones(tmp_path):
+    store, exporter = history(tmp_path)
+    store.append_many([
+        entry("before", "2024-02-28T23:59:59-12:00"),
+        entry("start", "2024-02-29T00:00:00+14:00"),
+        entry("end", "2024-03-01T23:59:59-12:00"),
+        entry("after", "2024-03-02T00:00:00+14:00"),
+    ])
+    file = tmp_path / "range.json"
+    result = exporter._transfer({
+        "action": "export", "format": "json", "path": str(file), "expectedCharacterId": "sakura",
+        "expectedGenerationId": "gen", "startDate": "2024-02-29", "endDate": "2024-03-01",
+    })
+    assert result["exported"] == 2
+    archive = read_archive(file, kind="history", provider="sakura.timeline", character_id="sakura")
+    assert [item["entry_id"] for item in archive["records"]] == ["start", "end"]
 
 
 def test_history_roundtrip_merge_and_text(tmp_path):
@@ -100,6 +118,26 @@ def test_history_invalid_batch_keeps_existing_and_conflicts_keep_local(tmp_path)
     with pytest.raises(ValueError):
         store.import_records("sakura", [timeline_record(entry("new", "2025-01-01T00:00:00Z")), invalid], preview=False)
     assert [timeline_record(item) for item in store.read_all("sakura")] == original
+
+
+def test_preview_and_import_resolve_only_new_records_against_turn_owners(tmp_path):
+    store, _ = history(tmp_path)
+    date = "2026-01-01T00:00:00Z"
+    store.append(NewTimelineEntry("other", "private", "navi", TimelineKind.HUMAN, "chat", date, {"text": "私有"}))
+    first = timeline_record(entry("first", date))
+    duplicate = {**first, "turn_id": "private"}
+    records = [first, first, duplicate, timeline_record(entry("other", date))]
+    expected = {"added": 1, "identical": 1, "conflicts": 2}
+    assert store.import_records("sakura", records, preview=True) == expected
+    assert store.read_all("sakura") == []
+    assert store.import_records("sakura", records, preview=False) == expected
+    assert [timeline_record(item) for item in store.read_all("sakura")] == [first]
+    assert store.get_entry("navi", "other").payload["text"] == "私有"
+    for preview in (True, False):
+        with pytest.raises(TimelineDataError, match="TIMELINE_TURN_CHARACTER_MISMATCH"):
+            store.import_records("sakura", [timeline_record(entry("new", date)),
+                                            timeline_record(entry("another", date, turn="private"))], preview=preview)
+    assert store.get_entry("sakura", "new") is None
 
 
 def test_copied_chat_ids_survive_retries(tmp_path):

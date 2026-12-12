@@ -149,23 +149,28 @@ class TimelineStore:
     def import_records(self, character_id: str, records: list[dict], *, preview: bool) -> dict:
         from app.plugin_sdk.sakura_data_transfer import plan_merge
 
-        entries = [NewTimelineEntry(character_id=character_id, **{
-            **record, "kind": TimelineKind(record["kind"]),
-        }) for record in records]
-        for entry in entries:
+        entries = {}
+        for record in records:
+            entry = NewTimelineEntry(character_id=character_id, **{
+                **record, "kind": TimelineKind(record["kind"]),
+            })
             _validated_row(entry)
+            entries.setdefault(entry.entry_id, entry)
         with self._connect_existing() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN" if preview else "BEGIN IMMEDIATE")
+            _assert_activated_connection(connection)
+            # entry_id 全库唯一。只比对文件中出现的记录，不读取其他角色的正文。
             existing = []
             for row in connection.execute(
-                "SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json "
-                "FROM timeline_entries WHERE character_id = ?", (character_id,),
+                """SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at,
+                          CASE WHEN character_id = ? THEN payload_json END
+                   FROM timeline_entries WHERE entry_id IN (SELECT value FROM json_each(?))""",
+                (character_id, json.dumps(list(entries), ensure_ascii=False)),
             ):
-                entry = _entry_from_row(row, archive=True)
+                entry = _entry_from_row(row, archive=True) if row[3] == character_id else None
                 existing.append(timeline_record(entry) if entry is not None else {"entry_id": row[1]})
             additions, counts = plan_merge(records, existing, key="entry_id")
-            added_ids = {item["entry_id"] for item in additions}
-            pending = [entry for entry in entries if entry.entry_id in added_ids]
+            pending = [entries[item["entry_id"]] for item in additions]
             _assert_turn_ownership(connection, pending)
             if not preview:
                 for item in additions:
@@ -280,7 +285,10 @@ class TimelineStore:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
         return [row[0] for row in rows]
 
-    def read_all(self, character_id: str) -> list[TimelineEntry]:
+    def read_all(
+        self, character_id: str, *, start_date: str | None = None, end_date: str | None = None,
+    ) -> list[TimelineEntry]:
+        """按写入顺序读取记录。导出范围沿用记录原始时区的日期。"""
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
         if not self.path.is_file():
             raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
@@ -292,10 +300,12 @@ class TimelineStore:
                     SELECT seq, entry_id, turn_id, character_id, kind, origin,
                            created_at, payload_json
                     FROM timeline_entries
-                    WHERE character_id = ?
+                    WHERE character_id = :character
+                      AND (:start IS NULL OR substr(created_at, 1, 10) >= :start)
+                      AND (:end IS NULL OR substr(created_at, 1, 10) <= :end)
                     ORDER BY seq
                     """,
-                    (character_id,),
+                    {"character": character_id, "start": start_date or None, "end": end_date or None},
                 ).fetchall()
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
