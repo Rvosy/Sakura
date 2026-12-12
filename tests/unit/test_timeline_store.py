@@ -328,6 +328,11 @@ def test_activated_store_does_not_recreate_database_deleted_during_runtime(tmp_p
         store.read_all("sakura")
     with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
         store.append(_entry(TimelineKind.HUMAN, {"text": "again"}))
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.import_records("sakura", [], preview=False)
+    assert store.usage_summary(None, NOW, hourly=True) == {
+        "turns": 0, "messages": 0, "characters": 0, "daily": [], "hourly": [],
+    }
     assert not store.path.exists()
 
 
@@ -340,6 +345,8 @@ def test_activated_store_rejects_database_replaced_with_empty_sqlite(tmp_path: P
         pass
 
     with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.initialize()
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
         store.read_all("sakura")
     with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
         store.append(_entry(TimelineKind.HUMAN, {"text": "again"}))
@@ -347,6 +354,57 @@ def test_activated_store_rejects_database_replaced_with_empty_sqlite(tmp_path: P
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='timeline_entries'"
         ).fetchone() is None
+
+
+def test_foreign_database_version_is_not_read_or_migrated(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    store.append(_entry(TimelineKind.HUMAN, {"text": "旧数据"}))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("PRAGMA user_version = 2")
+    previous = store.path.read_bytes()
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.usage_summary(None, NOW)
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.initialize()
+    assert store.path.read_bytes() == previous
+
+
+def test_damaged_database_is_preserved_with_original_error(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    previous = b"damaged file contents"
+    store.path.write_bytes(previous)
+    for operation in (store.initialize, lambda: store.usage_summary(None, NOW),
+                      lambda: store.import_records("sakura", [], preview=True)):
+        with pytest.raises(TimelineDataError, match="TIMELINE_DATABASE_INVALID") as error:
+            operation()
+        assert isinstance(error.value.__cause__, sqlite3.DatabaseError)
+        assert store.path.read_bytes() == previous
+
+
+def test_conflict_rolls_back_all_prior_entries_in_batch(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    entry = _entry(TimelineKind.HUMAN, {"text": "已保存"})
+    existing = store.append(entry)
+    cursor = store.latest_cursor("sakura")
+    with pytest.raises(TimelineDataError, match="TIMELINE_ENTRY_CONFLICT") as error:
+        store.append_many([replace(entry, entry_id="pending"), entry])
+    assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
+    assert store.read_all("sakura") == [existing]
+    assert store.latest_cursor("sakura") == cursor
+
+
+def test_import_preview_uses_committed_data_while_writer_is_active(tmp_path):
+    from app.storage.timeline import timeline_record
+
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    record = timeline_record(store.append(_entry(TimelineKind.HUMAN, {"text": "已提交"})))
+    with sqlite3.connect(store.path) as writer:
+        writer.execute("DELETE FROM timeline_entries")
+        assert store.import_records("sakura", [record], preview=True)["identical"] == 1
+    assert not store.read_all("sakura")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows extended path contract")
