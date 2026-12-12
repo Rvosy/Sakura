@@ -590,6 +590,41 @@ def test_history_pages_walk_backwards_without_exposing_sequence_numbers(tmp_path
     assert [entry.payload["text"] for entry in forward] == ["1", "2", "3"]
 
 
+def test_unreadable_legacy_times_remain_reachable_across_pages_and_turns(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    question = _entry(TimelineKind.HUMAN, {"text": "问题"})
+    store.append_many([
+        replace(question, entry_id="oldest"),
+        replace(question, entry_id="other", turn_id="turn-2"),
+        _entry(TimelineKind.ASSISTANT, {"segments": [_segment("回答")]}),
+        replace(question, entry_id="newest", turn_id="turn-3"),
+    ])
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE timeline_entries SET created_at = 'bad' WHERE entry_id IN ('oldest', 'other')")
+
+    latest, previous, _, _ = store.read_history_page("sakura", 2)
+    assert [item.entry_id for item in latest] == ["entry-assistant", "newest"]
+    older, previous, _, _ = store.read_history_page("sakura", 1, before_cursor=previous)
+    assert [item.entry_id for item in older] == ["other"]
+    first, previous, following, _ = store.read_history_page("sakura", 1, before_cursor=previous)
+    assert previous is None and following is not None
+    assert [item.entry_id for item in first] == ["oldest"]
+    forward, _, _, _ = store.read_history_page("sakura", 2, after_cursor=following)
+    assert [item.entry_id for item in forward] == ["other", "entry-assistant"]
+    located, _, _, _ = store.read_history_page("sakura", 1, from_entry_id="oldest")
+    assert located == first
+
+    now = datetime.fromisoformat(NOW)
+    options = dict(category="conversation", observation_since=now, proactive_since=now, limit=1)
+    before = snapshot = None
+    for expected in (["newest"], ["other"], ["oldest", "entry-assistant"]):
+        page = store.read_turn_page("sakura", **options, before_cursor=before, snapshot_cursor=snapshot)
+        assert [[item.entry_id for item in turn] for turn in page.turns] == [expected]
+        before, snapshot = page.next_cursor, page.snapshot_cursor
+    assert before is None
+
+
 @pytest.mark.parametrize("direction", ["before_cursor", "after_cursor"])
 def test_history_page_cursor_is_bound_to_character_and_database(tmp_path: Path, direction: str) -> None:
     first = TimelineStore(tmp_path / "first.sqlite3")

@@ -98,8 +98,9 @@ class TimelineStore:
             connection.execute("DROP INDEX IF EXISTS timeline_character_turn_seq")
             connection.execute("CREATE INDEX IF NOT EXISTS timeline_turn_character_seq "
                                "ON timeline_entries(turn_id, character_id, seq)")
-            connection.execute("CREATE INDEX IF NOT EXISTS timeline_character_time "
-                               "ON timeline_entries(character_id, julianday(created_at), seq)")
+            connection.execute("DROP INDEX IF EXISTS timeline_character_time")
+            connection.execute("CREATE INDEX IF NOT EXISTS timeline_character_order "
+                               f"ON timeline_entries(character_id, {_time_key()}, seq)")
             connection.execute(f"""CREATE INDEX IF NOT EXISTS timeline_human_size
                 ON timeline_entries(character_id, {_HUMAN_SIZE}, seq)
                 WHERE kind = 'human'""")
@@ -236,11 +237,11 @@ class TimelineStore:
         with self._transaction() as (connection, _):
             # 时间索引是 UTC，两端各覆盖相邻一天，再按本机日期精确筛选，兼容夏令时切换。
             rows = connection.execute(
-                """SELECT DISTINCT date(created_at, 'localtime') AS day
+                f"""SELECT DISTINCT date(created_at, 'localtime') AS day
                    FROM timeline_entries
                    WHERE character_id = :character
-                     AND julianday(created_at) >= julianday(:start) - 1
-                     AND julianday(created_at) < julianday(:end) + 2
+                     AND {_time_key()} >= julianday(:start) - 1
+                     AND {_time_key()} < julianday(:end) + 2
                      AND day BETWEEN :start AND :end
                    ORDER BY day""",
                 {"character": character_id, "start": start_date, "end": end_date},
@@ -324,11 +325,11 @@ class TimelineStore:
                 turn = []
                 turn_bytes = 0
                 for row in connection.execute(
-                    """SELECT seq, entry_id, turn_id, character_id, kind, origin,
+                    f"""SELECT seq, entry_id, turn_id, character_id, kind, origin,
                               created_at, payload_json
                        FROM timeline_entries
                        WHERE character_id = ? AND turn_id = ? AND seq <= ?
-                       ORDER BY julianday(created_at), seq""",
+                       ORDER BY {_time_key()}, seq""",
                     (character_id, turn_id, high_water),
                 ):
                     entry = _entry_from_row(row)
@@ -384,14 +385,14 @@ class TimelineStore:
                     FROM timeline_entries
                     WHERE character_id = ?
                       AND {_OBSERVATION_FILTER}
-                      AND julianday(created_at) >= julianday(?)
+                      AND {_time_key()} >= julianday(?)
                     UNION
                     SELECT turn_id
                     FROM timeline_entries
                     WHERE character_id = ?
                       AND kind = 'assistant'
                       AND origin = 'proactive'
-                      AND julianday(created_at) >= julianday(?)
+                      AND {_time_key()} >= julianday(?)
                 )
                 SELECT entry.seq, entry.entry_id, entry.turn_id,
                        entry.character_id, entry.kind, entry.origin,
@@ -399,7 +400,7 @@ class TimelineStore:
                 FROM timeline_entries AS entry
                 JOIN eligible_turns USING (turn_id)
                 WHERE entry.character_id = ?
-                ORDER BY julianday(entry.created_at), entry.seq
+                ORDER BY {_time_key("entry.created_at")}, entry.seq
                 """,
                 (
                     character_id,
@@ -504,13 +505,13 @@ class TimelineStore:
                 params["anchor_seq"], params["anchor_time"] = anchor
             if from_date is not None:
                 # 本地零点只确定起点，后续记录可以跨天读取。
-                where += " AND julianday(created_at) >= julianday(:from_date, 'utc')"
+                where += f" AND {_time_key()} >= julianday(:from_date, 'utc')"
                 params["from_date"] = from_date
             order = "ASC" if forward else "DESC"
             rows = connection.execute(
                 "SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json "
                 "FROM timeline_entries WHERE " + where +
-                f" ORDER BY julianday(created_at) {order}, seq {order}",
+                f" ORDER BY {_time_key()} {order}, seq {order}",
                 params,
             )
             entries, has_more, _ = _bounded_entries(
@@ -669,10 +670,16 @@ _OBSERVATION_FILTER = """kind = 'observation' AND (origin = 'scheduled_screen' O
 ))"""
 
 
+def _time_key(value: str = "created_at") -> str:
+    # SQLite 的有效儒略日非负。旧库无法解析的时间仍排在最前，并且可以与游标比较。
+    return f"COALESCE(julianday({value}), -1)"
+
+
 def _time_bound(operator: str) -> str:
     # SQLite 的行值比较不能直接定位表达式索引。先由时间定位，再用序号区分同一时刻的记录。
-    return f"""julianday(created_at) {operator[0]}= julianday(:anchor_time)
-               AND (julianday(created_at) != julianday(:anchor_time) OR seq {operator} :anchor_seq)"""
+    anchor = _time_key(":anchor_time")
+    return f"""{_time_key()} {operator[0]}= {anchor}
+               AND ({_time_key()} != {anchor} OR seq {operator} :anchor_seq)"""
 
 
 def _turn_heads(
@@ -698,7 +705,7 @@ def _turn_heads(
         scope = f"""JOIN (
             SELECT DISTINCT turn_id FROM timeline_entries
             WHERE character_id = :character AND likely(seq <= :snapshot)
-              AND julianday(created_at) >= julianday(:cutoff) AND {match}
+              AND {_time_key()} >= julianday(:cutoff) AND {match}
         ) AS recent ON recent.turn_id = head.turn_id"""
         params["cutoff"] = cutoff
         eligibility = f"NOT {human_exists}"
@@ -717,10 +724,10 @@ def _turn_heads(
               SELECT 1 FROM timeline_entries AS earlier
               WHERE earlier.character_id = :character AND earlier.turn_id = head.turn_id
                 AND earlier.seq <= :snapshot
-                AND (julianday(earlier.created_at), earlier.seq) < (julianday(head.created_at), head.seq)
+                AND ({_time_key("earlier.created_at")}, earlier.seq) < ({_time_key("head.created_at")}, head.seq)
           )
           AND {eligibility}
-        ORDER BY julianday(head.created_at) DESC, head.seq DESC
+        ORDER BY {_time_key("head.created_at")} DESC, head.seq DESC
     """, params)
 
 
