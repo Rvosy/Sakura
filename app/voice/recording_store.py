@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import wave
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from typing import Any, Callable, Iterable
 
 from app.storage.atomic import atomic_write_text, rename_with_retry
@@ -88,6 +90,7 @@ class VoiceRecordingStore:
         self._recordings_root: Path | None = None
         self._diagnostic_sink = diagnostic_sink
         self._diagnostics: list[RecordingDiagnostic] = []
+        self._retention_lock = RLock()
 
     @property
     def diagnostics(self) -> tuple[RecordingDiagnostic, ...]:
@@ -131,12 +134,13 @@ class VoiceRecordingStore:
             if character_dir.is_symlink() or not character_dir.is_dir():
                 continue
             # Windows 保留名和不区分大小写的文件系统都可能让多个角色共用目录。
-            by_character: dict[str, list[VoiceRecording]] = {}
-            for record in self._scan_directory(character_dir):
-                healthy.append(record)
-                by_character.setdefault(record.character_id, []).append(record)
-            for records in by_character.values():
-                self._prune_records(records)
+            with self._retention_lock:
+                by_character: dict[str, list[VoiceRecording]] = {}
+                for record in self._scan_directory(character_dir):
+                    healthy.append(record)
+                    by_character.setdefault(record.character_id, []).append(record)
+                for records in by_character.values():
+                    self._prune_records(records)
         return tuple(record for record in healthy if record.directory.is_dir())
 
     def commit(
@@ -172,14 +176,9 @@ class VoiceRecordingStore:
             character_dir = self.recordings_for(character_id)
             character_dir.mkdir(parents=True, exist_ok=True)
             final_dir = character_dir / recording_id
-            if final_dir.exists():
-                raise VoiceRecordingError(
-                    "AUDIO_RECORDING_INVALID",
-                    "recording identity already exists",
-                    stage=stage,
-                )
-            staging = character_dir / f".staging-{recording_id}-{uuid.uuid4().hex}"
-            staging.mkdir()
+            temporary = character_dir / f".staging-{recording_id}-{uuid.uuid4().hex}"
+            temporary.mkdir()
+            staging = temporary
 
             stage = "copy_audio"
             staged_audio = staging / "audio.wav"
@@ -207,43 +206,41 @@ class VoiceRecordingStore:
                 backup=False,
             )
             _sync_directory(staging)
-            stage = "rename"
-            rename_with_retry(staging, final_dir)
-            staging = None
-            _sync_directory(character_dir)
+            record = _record_from_json(metadata, final_dir, byte_length)
+            # 不同段落可以同时准备音频。正式入库与清理必须使用同一份留存结果。
+            with self._retention_lock:
+                stage = "rename"
+                if final_dir.exists():
+                    raise VoiceRecordingError(
+                        "AUDIO_RECORDING_INVALID", "recording identity already exists", stage=stage,
+                    )
+                rename_with_retry(staging, final_dir)
+                staging = None
+                _sync_directory(character_dir)
+                stage = "prune"
+                self.prune_character(character_id, committed=record)
+                return record
         except VoiceRecordingError as exc:
-            if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
             if exc.stage == "unknown":
                 raise VoiceRecordingError(exc.code, exc.public_message, stage=stage) from exc
             raise
         except (OSError, ValueError, TypeError, wave.Error) as exc:
-            if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
             raise VoiceRecordingError(
                 "AUDIO_RECORDING_INVALID",
-                "recording could not be committed",
+                "recording retention could not be applied" if stage == "prune" else "recording could not be committed",
                 stage=stage,
             ) from exc
-        except BaseException:
+        finally:
             if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
-            raise
-
-        record = _record_from_json(metadata, final_dir, byte_length)
-        try:
-            self.prune_character(character_id, committed=record)
-        except (OSError, ValueError) as exc:
-            raise VoiceRecordingError(
-                "AUDIO_RECORDING_INVALID",
-                "recording retention could not be applied",
-                stage="prune",
-            ) from exc
-        return record
+                try:
+                    shutil.rmtree(staging)
+                except OSError:
+                    logging.getLogger(__name__).warning("清理临时录音失败 recording_id=%s", recording_id, exc_info=True)
 
     def prune_character(self, character_id: str, *, committed: VoiceRecording | None = None) -> tuple[str, ...]:
-        records = self._character_records(character_id, committed=committed)
-        return self._prune_records(records, protect=committed.recording_id if committed else None)
+        with self._retention_lock:
+            records = self._character_records(character_id, committed=committed)
+            return self._prune_records(records, protect=committed.recording_id if committed else None)
 
     def latest_for_history(self, history_entry_id: str) -> VoiceRecording | None:
         candidates = [
@@ -282,21 +279,22 @@ class VoiceRecordingStore:
         ))
 
     def set_favorite(self, recording_id: str, favorite: bool) -> VoiceRecording:
-        record = self.get(recording_id)
-        if record is None:
-            raise VoiceRecordingError("AUDIO_RECORDING_INVALID", "recording is unavailable")
-        metadata_path = record.directory / "record.json"
-        data = json.loads(metadata_path.read_text(encoding="utf-8"))
-        data.pop("sha256", None)  # Legacy metadata remains readable without a scan.
-        data["favorite"] = bool(favorite)
-        atomic_write_text(
-            metadata_path,
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            backup=False,
-        )
-        updated = replace(record, favorite=bool(favorite))
-        self.prune_character(record.character_id)
-        return updated
+        with self._retention_lock:
+            record = self.get(recording_id)
+            if record is None:
+                raise VoiceRecordingError("AUDIO_RECORDING_INVALID", "recording is unavailable")
+            metadata_path = record.directory / "record.json"
+            data = json.loads(metadata_path.read_text(encoding="utf-8"))
+            data.pop("sha256", None)  # Legacy metadata remains readable without a scan.
+            data["favorite"] = bool(favorite)
+            atomic_write_text(
+                metadata_path,
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                backup=False,
+            )
+            updated = replace(record, favorite=bool(favorite))
+            self.prune_character(record.character_id)
+            return updated
 
     def create_playback_copy(
         self,

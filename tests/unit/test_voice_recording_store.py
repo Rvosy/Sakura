@@ -3,10 +3,14 @@ from __future__ import annotations
 import json
 import os
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 
-from app.voice.recording_store import VoiceRecordingStore
+import pytest
+
+from app.voice.recording_store import VoiceRecordingError, VoiceRecordingStore
 
 
 def _wav(path: Path, marker: int = 1) -> Path:
@@ -91,6 +95,40 @@ def test_pruning_is_per_character_and_favorites_are_exempt(tmp_path: Path) -> No
     assert store.get("record-0003") is not None
     assert store.get("record-0004") is not None
     assert store.get(other.recording_id) is not None
+
+
+def test_parallel_commits_to_a_full_cache_retain_both_new_segments(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path, non_favorite_limit=2)
+    source = _wav(tmp_path / "parallel.wav")
+    start = Barrier(2)
+
+    def save(index):
+        return store.commit(source, character_id="sakura", history_entry_id="reply", provider="test",
+                            segment_index=index, created_at=_stamp(index))
+
+    def simultaneous(index):
+        start.wait()
+        return save(index)
+
+    save(0)
+    save(1)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for first in (2, 4, 6):
+            latest = set(workers.map(simultaneous, (first, first + 1)))
+            assert set(store.scan_and_prune()) == latest
+            assert all(record.audio_path.is_file() for record in latest)
+    assert not store.diagnostics
+
+
+def test_duplicate_recording_never_replaces_existing_audio_or_leaves_staging(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path)
+    params = dict(character_id="sakura", provider="test", recording_id="record-0001")
+    original = store.commit(_wav(tmp_path / "one.wav", 1), history_entry_id="one", **params)
+    with pytest.raises(VoiceRecordingError, match="already exists"):
+        store.commit(_wav(tmp_path / "two.wav", 2), history_entry_id="two", **params)
+    assert store.get(original.recording_id) == original
+    assert original.audio_path.read_bytes() == (tmp_path / "one.wav").read_bytes()
+    assert not list(original.directory.parent.glob(".staging-*"))
 
 
 def test_characters_sharing_a_directory_have_independent_cache_and_retention(tmp_path: Path) -> None:
