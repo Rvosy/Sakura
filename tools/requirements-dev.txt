@@ -3,6 +3,7 @@
 -r ../plugins/builtin/sakura_model_openai_compatible/requirements.txt
 -r ../plugins/builtin/sakura_assistant/requirements.txt
 -r ../plugins/builtin/sakura_web/requirements.txt
+-r ../plugins/builtin/sakura_sakuratts/requirements.txt
 
 playwright>=1.40
 pytest>=8.0.0
