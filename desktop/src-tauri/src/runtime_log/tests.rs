@@ -18,7 +18,9 @@ fn boundary_errors_keep_native_and_remote_causes_with_stable_codes() {
         })).unwrap_err();
     assert_eq!(settings_error.code, "SETTINGS_LOAD_FAILED");
     assert!(settings_error.from_core);
-    assert!(settings_error.to_string().contains("Permission denied (os error 5)"));
+    assert!(settings_error
+        .to_string()
+        .contains("Permission denied (os error 5)"));
 }
 
 #[test]

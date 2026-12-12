@@ -923,7 +923,9 @@ fn drain_stderr_text(
                 if !line_pending.starts_with(TELEMETRY_CORE_BRIDGE_PREFIX) {
                     let mut excerpt = redactor.redact(line_pending);
                     let mut end = STDERR_RECORD_LIMIT.min(excerpt.len());
-                    while !excerpt.is_char_boundary(end) { end -= 1; }
+                    while !excerpt.is_char_boundary(end) {
+                        end -= 1;
+                    }
                     excerpt.truncate(end);
                     excerpt.push('…');
                     submit_stderr(sink, &excerpt);
@@ -970,9 +972,14 @@ fn drain_valid_utf8(pending: &mut Vec<u8>, mut consume: impl FnMut(&str)) {
 }
 
 fn submit_stderr(sink: &StderrLogSink, text: &str) {
-    let event = RuntimeLogEvent::rust(Severity::Warning, "core.stderr", "core.stderr.detected", text.trim_end())
-        .from_core(&sink.context)
-        .attributes(json!({"outcome": "detected"}));
+    let event = RuntimeLogEvent::rust(
+        Severity::Warning,
+        "core.stderr",
+        "core.stderr.detected",
+        text.trim_end(),
+    )
+    .from_core(&sink.context)
+    .attributes(json!({"outcome": "detected"}));
     sink.runtime_log.submit(event);
 }
 
@@ -987,11 +994,7 @@ fn push_stderr_text(
         if let Some(sink) = log_sink {
             if sink
                 .runtime_log
-                .submit_core_telemetry_bridge(
-                    payload,
-                    &sink.context,
-                    None,
-                )
+                .submit_core_telemetry_bridge(payload, &sink.context, None)
                 .is_ok()
             {
                 if let Ok(mut state) = state.lock() {
@@ -1516,8 +1519,7 @@ impl CoreHostRuntime {
                     runtime.fail_after_spawn("Core Host stdout owner was unavailable".to_string())
                 );
             };
-            let router =
-                CoreHostRouter::new(stdin, stdout, generation_id);
+            let router = CoreHostRouter::new(stdin, stdout, generation_id);
             runtime.router = match router {
                 Ok(router) => Some(router),
                 Err(error) => return Err(runtime.fail_after_spawn(error)),
@@ -1750,8 +1752,7 @@ impl CoreHostRuntime {
             }
             self.deadline_forced = true;
             return Err(
-                "GENERATION_MISMATCH: Core Host response identity was stale or invalid"
-                    .to_string(),
+                "GENERATION_MISMATCH: Core Host response identity was stale or invalid".to_string(),
             );
         }
         if response.get("protocolMajor").and_then(Value::as_u64) != Some(PROTOCOL_MAJOR) {
@@ -2469,9 +2470,9 @@ mod tests {
     };
 
     use super::{
-        core_host_process_request, drain_stderr, lifecycle_test_lock,
-        CoreHostRuntime, CoreSnapshotCache, ShutdownPolicy, StderrDrainState, StderrDrainStats,
-        StderrDrainer, StderrLogSink, StderrRedactor, MIN_PROTOCOL_MINOR, OPTIONAL_CAPABILITIES,
+        core_host_process_request, drain_stderr, lifecycle_test_lock, CoreHostRuntime,
+        CoreSnapshotCache, ShutdownPolicy, StderrDrainState, StderrDrainStats, StderrDrainer,
+        StderrLogSink, StderrRedactor, MIN_PROTOCOL_MINOR, OPTIONAL_CAPABILITIES,
         PRODUCTION_SHUTDOWN_POLICY, PROTOCOL_MAJOR, PROTOCOL_MINOR, REQUIRED_CAPABILITIES,
         STDERR_CACHE_LIMIT,
     };
@@ -4139,12 +4140,8 @@ mod tests {
             config.level = level;
             let log = RuntimeLogService::start_with_config(config);
             // Log policy must not depend on a Python process completing its cold start.
-            let router = CoreHostRouter::new(
-                null_file(),
-                Box::new(EofPipeReader),
-                GENERATION_ID,
-            )
-            .unwrap();
+            let router =
+                CoreHostRouter::new(null_file(), Box::new(EofPipeReader), GENERATION_ID).unwrap();
             let handle = ConcurrentRequestHandle {
                 router: router.handle(),
                 generation_id: GENERATION_ID.into(),
@@ -4237,16 +4234,18 @@ mod tests {
                 );
             }
             let records = log.viewer_snapshot(None).unwrap().records;
-            assert!(records.iter().filter(|r| r.event_code == "ipc.request.completed").all(|r| r.severity == "debug" && level == Severity::Debug));
+            assert!(records
+                .iter()
+                .filter(|r| r.event_code == "ipc.request.completed")
+                .all(|r| r.severity == "debug" && level == Severity::Debug));
             let ipc: Vec<_> = records
                 .iter()
-                .filter(|record| record.event_code.starts_with("ipc.request.") && record.event_code != "ipc.request.completed")
+                .filter(|record| {
+                    record.event_code.starts_with("ipc.request.")
+                        && record.event_code != "ipc.request.completed"
+                })
                 .collect();
-            assert_eq!(
-                ipc.len(),
-                13,
-                "unexpected terminal requests"
-            );
+            assert_eq!(ipc.len(), 13, "unexpected terminal requests");
             assert!(ipc[..11]
                 .iter()
                 .all(|record| record.event_code == "ipc.request.failed"
@@ -4716,14 +4715,12 @@ mod tests {
 
         let first_generation = "00000000-0000-4000-8000-000000004001";
         let second_generation = "00000000-0000-4000-8000-000000004002";
-        let first_exit =
-            complete_assistant_lifecycle(&layout, first_generation);
+        let first_exit = complete_assistant_lifecycle(&layout, first_generation);
         assert_eq!(first_exit.root_exit_code, 0);
         assert!(first_exit.tree_empty);
         assert!(!first_exit.forced);
 
-        let second_exit =
-            complete_assistant_lifecycle(&layout, second_generation);
+        let second_exit = complete_assistant_lifecycle(&layout, second_generation);
         assert_eq!(second_exit.root_exit_code, 0);
         assert!(second_exit.tree_empty);
         assert!(!second_exit.forced);

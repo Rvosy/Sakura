@@ -1626,7 +1626,9 @@ mod tests {
         let bytes = wav_bytes();
         fs::write(root.join(format!("{id}.wav")), &bytes).unwrap();
         let registry = AudioRegistry::new(root.clone()).unwrap();
-        registry.register(&descriptor(id, bytes.len() as u64)).unwrap();
+        registry
+            .register(&descriptor(id, bytes.len() as u64))
+            .unwrap();
         let audio = registry.take(id).unwrap();
         assert_eq!(audio.segment_index, Some(1));
         assert_eq!(audio.segment_count, Some(3));
@@ -1648,7 +1650,9 @@ mod tests {
         let invalid = registry.take(id).unwrap();
         let error = open_default_playback(&invalid.path).err().unwrap();
         assert_eq!(error.code, "AUDIO_FORMAT_UNSUPPORTED");
-        let decoder_error = Decoder::try_from(File::open(&invalid.path).unwrap()).err().unwrap();
+        let decoder_error = Decoder::try_from(File::open(&invalid.path).unwrap())
+            .err()
+            .unwrap();
         assert!(error.message.contains(&decoder_error.to_string()));
         assert!(registry.register(&descriptor("../escape", 7)).is_err());
         fs::write(&invalid.path, b"").unwrap();

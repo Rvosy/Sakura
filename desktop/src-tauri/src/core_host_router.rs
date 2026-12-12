@@ -335,9 +335,7 @@ impl CoreHostRouterHandle {
         if object.get("generationId").and_then(Value::as_str)
             != Some(self.shared.generation_id.as_str())
         {
-            return Err(
-                "GENERATION_MISMATCH: request identity is stale or invalid".to_string(),
-            );
+            return Err("GENERATION_MISMATCH: request identity is stale or invalid".to_string());
         }
         let id = object
             .get("id")
@@ -511,11 +509,8 @@ fn route_message(shared: &Arc<Shared>, message: Value) -> Result<(), String> {
     let object = message
         .as_object()
         .ok_or_else(|| "INVALID_ENVELOPE: message must be an object".to_string())?;
-    if object.get("generationId").and_then(Value::as_str) != Some(shared.generation_id.as_str())
-    {
-        return Err(
-            "GENERATION_MISMATCH: response identity is stale or invalid".to_string(),
-        );
+    if object.get("generationId").and_then(Value::as_str) != Some(shared.generation_id.as_str()) {
+        return Err("GENERATION_MISMATCH: response identity is stale or invalid".to_string());
     }
     match object.get("kind").and_then(Value::as_str) {
         Some("event") => {

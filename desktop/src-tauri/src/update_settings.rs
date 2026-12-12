@@ -1456,7 +1456,8 @@ pub(crate) async fn chat_update_announce(
         .await
         .map_err(|source_error| {
             crate::runtime_log::diagnostic_error("CHAT_DISPATCH_ABORTED", source_error)
-        })?.map_err(Into::into)
+        })?
+        .map_err(Into::into)
 }
 
 #[tauri::command]

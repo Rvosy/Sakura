@@ -192,9 +192,7 @@ impl CaptureSession {
                         ("finished", "ASR_CAPTURE_STOPPED")
                     }
                     Ok(_) => ("finished", "ASR_RECORDING_LIMIT"),
-                    Err(error) if error.code == "ASR_CANCELLED" => {
-                        ("cancelled", "ASR_CANCELLED")
-                    }
+                    Err(error) if error.code == "ASR_CANCELLED" => ("cancelled", "ASR_CANCELLED"),
                     Err(error) => ("failed", error.code.as_str()),
                 };
                 log.record(&self.id, state, reason);
@@ -360,7 +358,10 @@ fn join_until(worker: JoinHandle<()>, timeout: Duration) -> bool {
     true
 }
 
-fn capture_failure(result: &Result<Value, CoreCommandError>, recording_only: bool) -> Option<String> {
+fn capture_failure(
+    result: &Result<Value, CoreCommandError>,
+    recording_only: bool,
+) -> Option<String> {
     let code = match result {
         Err(error) if !error.from_core && error.code == "COMMAND_FAILED" => "ASR_CORE_UNAVAILABLE",
         Err(error) => error.code.as_str(),
@@ -498,7 +499,11 @@ fn validate_prepare_origin(window_label: &str, payload: &Value) -> Result<(), St
     }
     Ok(())
 }
-fn core_call(handle: &ShellLifecycleHandle, name: &str, payload: Value) -> Result<Value, CoreCommandError> {
+fn core_call(
+    handle: &ShellLifecycleHandle,
+    name: &str,
+    payload: Value,
+) -> Result<Value, CoreCommandError> {
     settings_response_payload(handle.settings_request(None, name, payload)?)
 }
 async fn proxy(
@@ -712,7 +717,10 @@ pub(crate) async fn asr_capture_start(
             })? = Some(worker);
         }
         Err(error) => {
-            let error = CoreCommandError::from(crate::runtime_log::diagnostic_error("ASR_CAPTURE_FAILED", error));
+            let error = CoreCommandError::from(crate::runtime_log::diagnostic_error(
+                "ASR_CAPTURE_FAILED",
+                error,
+            ));
             session.finish(Err(error.clone()));
             let _ = proxy(
                 &lifecycle,
@@ -790,7 +798,8 @@ pub(crate) async fn settings_asr_devices(
         .await
         .map_err(|source_error| {
             crate::runtime_log::diagnostic_error("ASR_INPUT_DEVICES_UNAVAILABLE", source_error)
-        })?.map_err(Into::into)
+        })?
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -875,7 +884,8 @@ fn capture(
                 self.handle,
                 "asr.input.capture_ready",
                 json!({"recordingId":self.session.id}),
-            ).map_err(|e| e.to_string())?;
+            )
+            .map_err(|e| e.to_string())?;
             self.check_active()?;
             let handle = self.handle.clone();
             let id = self.session.id.clone();

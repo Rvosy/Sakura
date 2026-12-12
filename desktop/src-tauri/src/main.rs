@@ -3523,7 +3523,9 @@ async fn start_screen_capture(
     Ok(())
 }
 
-fn screen_session_id(handle: &shell_lifecycle::ShellLifecycleHandle) -> Result<String, CoreCommandError> {
+fn screen_session_id(
+    handle: &shell_lifecycle::ShellLifecycleHandle,
+) -> Result<String, CoreCommandError> {
     let payload =
         settings_response_payload(handle.settings_request(None, "screen.session", json!({}))?)?;
     payload
@@ -3642,13 +3644,19 @@ async fn capture_selected_region(
         Err(code) => {
             let (stable_code, public_message) = if code.code == "SCREEN_SESSION_STALE" {
                 ("SCREEN_SESSION_STALE", "角色已切换，截图已取消。")
-            } else if code.message.contains("manual screen attachment limit exceeded") {
+            } else if code
+                .message
+                .contains("manual screen attachment limit exceeded")
+            {
                 (
                     "SCREEN_ATTACHMENT_LIMIT_EXCEEDED",
                     "每条消息最多附加 6 张截图。",
                 )
             } else {
-                (code.code.as_str(), "截图失败，请检查系统屏幕录制权限后重试。")
+                (
+                    code.code.as_str(),
+                    "截图失败，请检查系统屏幕录制权限后重试。",
+                )
             };
             record_screen_capture(
                 &runtime_log,
@@ -4885,7 +4893,8 @@ async fn settings_character_delete(
         previous_generation_id,
         previous_generation_number,
         target_character_id,
-    ).map_err(Into::into)
+    )
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -4941,7 +4950,8 @@ async fn settings_character_select(
             previous_generation_number,
             target_character_id,
         );
-        return character_switch_receipt(snapshot, previous_generation_id, "requested").map_err(Into::into);
+        return character_switch_receipt(snapshot, previous_generation_id, "requested")
+            .map_err(Into::into);
     }
     let mut receipt =
         character_switch_receipt(snapshot, previous_generation_id.clone(), "not_required")?;
@@ -7433,15 +7443,10 @@ fn main() {
     install_runtime_panic_hook(runtime_log.clone());
     interaction_latency::initialize(runtime_log.clone());
     let _ = runtime_log.submit(
-        RuntimeLogEvent::rust(
-            Severity::Info,
-            "shell",
-            "shell.started",
-            "Sakura 已启动",
-        )
-        .attributes(json!({
-            "current_version": env!("CARGO_PKG_VERSION"),
-        })),
+        RuntimeLogEvent::rust(Severity::Info, "shell", "shell.started", "Sakura 已启动")
+            .attributes(json!({
+                "current_version": env!("CARGO_PKG_VERSION"),
+            })),
     );
     let first_run_guide_state =
         product_shell::FirstRunGuideState::new(ui_config_repository.clone());

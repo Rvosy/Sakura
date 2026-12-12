@@ -1420,13 +1420,22 @@ mod tests {
             }
         }}))
         .unwrap_err();
-        assert_eq!(error.to_string(), "SAVE_FAILED: PermissionError: directory is locked");
+        assert_eq!(
+            error.to_string(),
+            "SAVE_FAILED: PermissionError: directory is locked"
+        );
         assert_eq!(error.feature.as_deref(), Some("fixture"));
         assert_eq!(error.field.as_deref(), Some("path"));
         assert_eq!(error.message, "保存失败");
         let details = error.details.unwrap();
-        assert_eq!(details["diagnostics"]["exception_chain"], "SaveError caused by PermissionError");
-        assert_eq!(details["diagnostics"]["exception_stack"], "at save_settings:42 (C:/config/ui.json)");
+        assert_eq!(
+            details["diagnostics"]["exception_chain"],
+            "SaveError caused by PermissionError"
+        );
+        assert_eq!(
+            details["diagnostics"]["exception_stack"],
+            "at save_settings:42 (C:/config/ui.json)"
+        );
     }
 
     fn copy_fixture_tree(source: &std::path::Path, target: &std::path::Path) {

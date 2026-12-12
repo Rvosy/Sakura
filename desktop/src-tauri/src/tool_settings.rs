@@ -82,8 +82,10 @@ pub(crate) async fn settings_tools_get(
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
     let payload = settings_response_payload(response)?;
     validate_snapshot(&payload, false)?;
-    Ok(json!({"schemaVersion": 1, "runtimeLimits": payload["runtimeLimits"],
-              "windowGeneration": window_generation, "coreGenerationId": core_generation_id}))
+    Ok(
+        json!({"schemaVersion": 1, "runtimeLimits": payload["runtimeLimits"],
+              "windowGeneration": window_generation, "coreGenerationId": core_generation_id}),
+    )
 }
 
 #[tauri::command]
