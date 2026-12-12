@@ -81,6 +81,7 @@ class TimelineTurnPage:
     turns: tuple[tuple[TimelineEntry, ...], ...]
     next_cursor: str | None
     snapshot_cursor: str
+    min_chat_bytes: int | None = None
 
 
 class TimelineStore:
@@ -113,6 +114,9 @@ class TimelineStore:
                                    "ON timeline_entries(turn_id, character_id, seq)")
                 connection.execute("CREATE INDEX IF NOT EXISTS timeline_character_time "
                                    "ON timeline_entries(character_id, julianday(created_at), seq)")
+                connection.execute(f"""CREATE INDEX IF NOT EXISTS timeline_human_size
+                    ON timeline_entries(character_id, {_HUMAN_SIZE}, seq)
+                    WHERE kind = 'human'""")
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
 
@@ -326,6 +330,7 @@ class TimelineStore:
         before_cursor: str | None = None,
         snapshot_cursor: str | None = None,
         max_bytes: int | None = None,
+        chat_byte_budget: int | None = None,
     ) -> TimelineTurnPage:
         """Read complete context candidate turns without decoding older payloads.
 
@@ -337,6 +342,8 @@ class TimelineStore:
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
         _validated_limit(limit)
         if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+            raise TimelineDataError("TIMELINE_LIMIT_INVALID")
+        if chat_byte_budget is not None and (type(chat_byte_budget) is not int or chat_byte_budget < 0):
             raise TimelineDataError("TIMELINE_LIMIT_INVALID")
         if category not in {"conversation", "observation", "proactive"}:
             raise TimelineDataError("TIMELINE_CATEGORY_INVALID")
@@ -405,7 +412,10 @@ class TimelineStore:
                     last_head = (seq, entry_id)
                     turns.append(tuple(turn))
                     used_bytes += turn_bytes
-                return TimelineTurnPage(tuple(turns), next_cursor, snapshot_cursor)
+                minimum = None
+                if category == "conversation" and next_cursor and (before is None or chat_byte_budget is not None):
+                    minimum = _chat_byte_floor(connection, character_id, high_water, chat_byte_budget)
+                return TimelineTurnPage(tuple(turns), next_cursor, snapshot_cursor, minimum)
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
 
@@ -695,6 +705,46 @@ class TimelineStore:
                 yield connection
         finally:
             connection.close()
+
+
+# 只计入能还原的时间，旧记录缺少有效时间时仍允许选取正文。
+_TIME_SIZE = """CASE WHEN created_at >= '0001' AND julianday(created_at) IS NOT NULL
+         AND strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 19), '+0 seconds') = substr(created_at, 1, 19)
+         AND (substr(created_at, 20) = 'Z' OR substr(created_at, 20) GLOB '[+-]??:??')
+    THEN length(created_at) ELSE 0 END"""
+_HUMAN_SIZE = f"""CASE
+    WHEN NOT json_valid(payload_json) THEN 0
+    WHEN json_type(payload_json, '$.text') = 'text' AND ({_TIME_SIZE}) > 0
+    THEN length(CAST(json_extract(payload_json, '$.text') AS BLOB)) + length(created_at)
+    ELSE 0 END"""
+
+
+def _chat_byte_floor(
+    connection: sqlite3.Connection, character_id: str, snapshot: int, budget: int | None,
+) -> int:
+    """只返回快照内问答正文和时间的字节下限，不截断轮次或改变分页位置。"""
+    params = {"character": character_id, "snapshot": snapshot, "budget": budget}
+    humans = f"""SELECT turn_id AS id, {_HUMAN_SIZE} AS size FROM timeline_entries
+                 WHERE character_id = :character AND kind = 'human' AND likely(seq <= :snapshot)"""
+    shortest = connection.execute(f"{humans} ORDER BY size LIMIT 1", params).fetchone()
+    if not shortest or not shortest[1]:
+        return 0
+    if budget is None or shortest[1] > budget:
+        return shortest[1]
+
+    # 预算紧张时，仅检查短问题对应的回复。多段、旧版或损坏的回复按未知处理。
+    possible = connection.execute(f"""
+        SELECT 1 FROM ({humans}) AS human
+        WHERE human.size <= :budget AND NOT EXISTS (
+            SELECT 1 FROM timeline_entries
+            WHERE character_id = :character AND turn_id = human.id AND seq <= :snapshot
+              AND kind = 'assistant' AND json_valid(payload_json)
+              AND json_array_length(payload_json, '$.segments') = 1
+              AND json_type(payload_json, '$.segments[0].text') = 'text'
+              AND human.size + ({_TIME_SIZE})
+                  + length(CAST(json_extract(payload_json, '$.segments[0].text') AS BLOB)) > :budget
+        ) LIMIT 1""", params).fetchone()
+    return shortest[1] if possible else budget + 1
 
 
 _OBSERVATION_FILTER = """kind = 'observation' AND (origin = 'scheduled_screen' OR (

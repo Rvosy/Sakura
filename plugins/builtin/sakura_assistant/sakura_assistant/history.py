@@ -11,6 +11,7 @@ RECENT_PROACTIVE_LIMIT = 3
 RECENT_PROACTIVE_TTL_SECONDS = 60 * 60
 RECENT_PROACTIVE_UTTERANCE_CHARS = 2000
 RECENT_OBSERVATION_TTL_SECONDS = 2 * 60 * 60
+_TIME_LABELS = {"human": "用户发言", "assistant": "助手回复", "observation": "观察", "system": "系统事实"}
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class PagedHistory:
         self._turns: dict[str, _ProjectedTurn] = {}
         self._positions: dict[str, tuple[float, int]] = {}
         self._estimates: dict[str, dict[str, ContextTurn]] = {}
+        self._min_chat_bytes = 0
         self._projections: dict[str, _TurnProjection] = {}
         self._drops: list[ContextTurnDecision] = []
         self._drop_keys: set[tuple[str, str, str]] = set()
@@ -86,12 +88,14 @@ class PagedHistory:
         return self._drops
 
     def source(self, model: str = "") -> ContextHistorySource:
+        from sakura_assistant.llm.prompts.runtime import RUNTIME_FACTS_HEADER, estimate_prompt_tokens
         from sakura_assistant.llm.token_estimation import estimate_message_tokens
 
         estimates = self._estimates.setdefault(model, {})
+        chat_byte_budget = None
 
         def estimated(category: str) -> Iterator[ContextTurn]:
-            for turn in self._iter_turns(category):
+            for turn in self._iter_turns(category, byte_budget=lambda: chat_byte_budget):
                 if turn.turn_id not in estimates:
                     timestamp, sequence = self._positions[turn.turn_id]
                     estimates[turn.turn_id] = ContextTurn(
@@ -103,11 +107,26 @@ class PagedHistory:
                     )
                 yield estimates[turn.turn_id]
 
+        # 即使旧记录缺少可用时间，对话仍有时间标题和非空用户消息。系统事实和观察有独立的头部。
+        overhead = estimate_message_tokens(_turn_time_message([]), model=model) + estimate_message_tokens(
+            {"role": "user", "content": ""}, model=model,
+        )
+        minimum_fact = estimate_message_tokens({"role": "system", "content": RUNTIME_FACTS_HEADER}, model=model)
+        label_cost = estimate_prompt_tokens(_TIME_LABELS["human"] + "：")
+
+        def can_fit_turn(remaining: int) -> bool:
+            nonlocal chat_byte_budget
+            if remaining >= minimum_fact:
+                return True
+            # 事实已放不下。每个估算 Token 最多容纳 4 个 UTF-8 字节。
+            # 只有能确认每条用户输入都包含时间时，才扣除用户时间标签。
+            chat_byte_budget = max(0, remaining - overhead - label_cost) * 4
+            return self._min_chat_bytes <= chat_byte_budget
+
         return ContextHistorySource(
             conversations=estimated("conversation"), observations=estimated("observation"),
-            # Every valid turn contains at least one nonempty message: one role
-            # token, four envelope tokens and at least one content token.
-            minimum_turn_tokens=6,
+            minimum_turn_tokens=min(overhead + 1, minimum_fact),
+            can_fit_turn=can_fit_turn,
         )
 
     def messages(self, snapshot: ContextSnapshot) -> list[dict[str, Any]]:
@@ -138,9 +157,12 @@ class PagedHistory:
         messages = messages_from_turn_projection(_TurnProjection(tuple(reversed(turns)), ()))
         return messages[-limit:]
 
-    def _iter_turns(self, category: str) -> Iterator[_ProjectedTurn]:
+    def _iter_turns(
+        self, category: str, *, byte_budget: Callable[[], int | None] | None = None,
+    ) -> Iterator[_ProjectedTurn]:
         page = self._pages[category]
         index = 0
+        checked_budget = None
         while True:
             while index < len(page.turns):
                 self._check_cancelled()
@@ -148,18 +170,24 @@ class PagedHistory:
                 index += 1
             if page.finished:
                 return
-            self._read_page(category)
+            budget = byte_budget() if category == "conversation" and byte_budget else None
+            # 同一快照和剩余预算只核对一次，避免每页重新检查相同的短问题。
+            self._read_page(category, budget if budget != checked_budget else None)
+            checked_budget = budget
+            if budget is not None and self._min_chat_bytes > budget:
+                return
 
     def _check_cancelled(self) -> None:
         if self._cancel_checker is not None:
             self._cancel_checker()
 
-    def _read_page(self, category: str) -> None:
+    def _read_page(self, category: str, chat_byte_budget: int | None) -> None:
         self._check_cancelled()
         page = self._pages[category]
         result = self._timeline.read_turn_page({
             "characterId": self._character_id, "category": category, "limit": 16,
             "beforeCursor": page.cursor, "snapshotCursor": self._snapshot_cursor,
+            **({"chatByteBudget": chat_byte_budget} if chat_byte_budget is not None else {}),
             "observationSince": (self._now - timedelta(seconds=RECENT_OBSERVATION_TTL_SECONDS)).isoformat(),
             "proactiveSince": (self._now - timedelta(seconds=RECENT_PROACTIVE_TTL_SECONDS)).isoformat(),
         })
@@ -175,6 +203,8 @@ class PagedHistory:
         ):
             raise ValueError("TIMELINE_CURSOR_INVALID")
         self._snapshot_cursor = snapshot
+        if category == "conversation" and "minChatBytes" in result:
+            self._min_chat_bytes = max(self._min_chat_bytes, result["minChatBytes"])
         for turn in result["turns"]:
             if not isinstance(turn, list):
                 continue
@@ -445,11 +475,10 @@ def assemble_recent_turns(
 
 
 def _turn_time_message(entries: list[HistoryEntry]) -> dict[str, str]:
-    labels = {"human": "用户发言", "assistant": "助手回复", "observation": "观察", "system": "系统事实"}
     times = [
-        f"{labels[str(entry.kind)]}：{entry.created_at}"
+        f"{_TIME_LABELS[str(entry.kind)]}：{entry.created_at}"
         for entry in entries
-        if str(entry.kind) in labels and _timeline_entry_datetime(entry) is not None
+        if str(entry.kind) in _TIME_LABELS and _timeline_entry_datetime(entry) is not None
     ]
     return {"role": "system", "content": "【历史记录时间】\n" + "\n".join(times)}
 

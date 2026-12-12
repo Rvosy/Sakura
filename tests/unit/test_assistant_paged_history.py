@@ -134,6 +134,81 @@ def test_real_paged_history_replays_cache_and_reads_more_only_for_a_larger_budge
     assert all(message["role"] == "user" and message["content"] == text for message in messages[1::2])
 
 
+def test_tiny_remainder_stops_paging_but_a_short_older_turn_can_still_fit(tmp_path):
+    _, _, proxy, history = history_for(tmp_path, [
+        entry("short", "short", text="好"),
+        *[entry(str(index), str(index), text="长" * 100) for index in range(48)],
+    ])
+    cost = next(iter(history.source().conversations)).estimated_tokens
+    snapshot = select(history, cost * 8 + 10)
+    assert len(snapshot.selected_turns) == 8 and not snapshot.dropped_turns
+    assert len(proxy.requests) == 1
+    # 预算足以容纳旧短消息时，遇到较长的近期对话仍要继续向前找。
+    assert [turn.turn_id for turn in select(history, 50).selected_turns] == ["short"]
+
+
+def test_budget_lower_bound_uses_only_current_character_and_frozen_history(tmp_path):
+    store, _, proxy, history = history_for(tmp_path, [
+        replace(entry("other", "other", text="a"), character_id="navi"),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(64)],
+    ])
+    store.append(entry("late", "late", text="a"))
+    snapshot = select(history, 60)
+    assert not snapshot.selected_turns
+    assert len(proxy.requests) == 1
+    assert len(select(history, 20_000).selected_turns) == 64
+
+
+def test_short_questions_with_long_replies_do_not_force_full_history_replay(tmp_path):
+    entries = []
+    for index in range(80):
+        turn = str(index)
+        entries.extend([
+            entry("q" + turn, turn, text="好"),
+            entry("a" + turn, turn, kind=TimelineKind.ASSISTANT, text="长" * 100),
+        ])
+    _, _, proxy, history = history_for(tmp_path, entries)
+    assert not select(history, 50).selected_turns
+    assert len(proxy.requests) == 1
+    # 本轮的工具步骤可能获得更大的预算，之前的判断不能消耗游标。
+    assert len(select(history, 20_000).selected_turns) == 80
+
+
+def test_short_question_without_reply_stays_eligible_after_later_reply(tmp_path):
+    store, _, proxy, history = history_for(tmp_path, [
+        entry("short", "short", text="好"),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(40)],
+    ])
+    store.append(entry("reply", "short", kind=TimelineKind.ASSISTANT, text="长" * 100))
+    assert [item.turn_id for item in select(history, 50).selected_turns] == ["short"]
+    updated = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert not select(updated, 50).selected_turns
+
+
+@pytest.mark.parametrize("text", ["a", "🌸", "ABC中文", "a" * 13])
+def test_short_older_input_still_fits_at_exact_token_cost(tmp_path, text):
+    from sakura_assistant.llm.token_estimation import estimate_message_tokens
+
+    store, _, proxy, history = history_for(tmp_path, [
+        entry("short", "short", text=text),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(20)],
+    ])
+    messages = history.messages(select(history, 20_000))
+    exact = sum(estimate_message_tokens(message) for message in messages[:2])
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert [item.turn_id for item in select(fresh, exact).selected_turns] == ["short"]
+
+
+def test_unusable_legacy_timestamp_does_not_inflate_the_budget_lower_bound(tmp_path):
+    store, _, _, history = history_for(tmp_path, [
+        entry("old", "old", text="a"),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(20)],
+    ])
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE timeline_entries SET created_at='2026-02-30T00:00:00Z' WHERE entry_id='old'")
+    assert [item.turn_id for item in select(history, 25).selected_turns] == ["old"]
+
+
 def test_tool_steps_reuse_estimates_only_for_the_same_model_and_snapshot(tmp_path, monkeypatch):
     from sakura_assistant.llm import token_estimation
 

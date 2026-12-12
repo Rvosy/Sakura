@@ -376,6 +376,8 @@ class ContextPolicy:
             # Do not pull the next page merely to discover that no turn can fit.
             # A turn that is too large never ends the search by itself.
             while remaining_total >= minimum_turn_tokens and (count is None or checked < count):
+                if history_source and history_source.can_fit_turn and not history_source.can_fit_turn(remaining_total):
+                    break
                 turn = next(iterator, None)
                 if turn is None:
                     break

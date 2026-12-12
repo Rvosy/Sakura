@@ -160,11 +160,13 @@ class _TimelineHostService:
             request.get("characterId") or self._current_character_id(),
             category=request.get("category"), limit=request.get("limit", 16),
             before_cursor=request.get("beforeCursor"), snapshot_cursor=request.get("snapshotCursor"),
+            chat_byte_budget=request.get("chatByteBudget"),
             observation_since=datetime.fromisoformat(request["observationSince"]),
             proactive_since=datetime.fromisoformat(request["proactiveSince"]),
         )
         return {"turns": [[{**_timeline_entry_mapping(entry), "sequence": entry.seq} for entry in turn]
                           for turn in page.turns],
+                **({"minChatBytes": page.min_chat_bytes} if page.min_chat_bytes is not None else {}),
                 "nextCursor": page.next_cursor, "snapshotCursor": page.snapshot_cursor}
 
     def call(self, method: str, args: Sequence[Any]) -> object:
