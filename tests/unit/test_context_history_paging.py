@@ -75,6 +75,33 @@ def test_categories_filter_expired_facts_before_decoding_and_keep_whole_turns(tm
     assert "expired" not in decoded
 
 
+@pytest.mark.parametrize("category", ["observation", "proactive"])
+def test_recent_turn_pages_use_matching_fact_time_for_eligibility_and_head_time_for_order(tmp_path, category):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    cutoff = CUTOFFS[f"{category}_since"]
+    store.append_many([
+        entry("start", "crossing", kind=TimelineKind.OBSERVATION, origin="scheduled_screen",
+              created_at=cutoff - timedelta(minutes=5)),
+        entry("analysis", "crossing", kind=TimelineKind.OBSERVATION, origin="scheduled_screen", created_at=NOW),
+        entry("answer", "crossing", kind=TimelineKind.ASSISTANT, origin="proactive", created_at=NOW),
+        entry("other", "later", kind=TimelineKind.OBSERVATION, origin="scheduled_screen", created_at=cutoff),
+        entry("reply", "later", kind=TimelineKind.ASSISTANT, origin="proactive", created_at=cutoff),
+        entry("pending", "pending", kind=TimelineKind.OBSERVATION, origin="scheduled_screen",
+              created_at=cutoff - timedelta(minutes=2)),
+    ])
+    first = store.read_turn_page("sakura", category=category, limit=1, **CUTOFFS)
+    assert [[item.entry_id for item in turn] for turn in first.turns] == [["other", "reply"]]
+    store.append_many([
+        entry("late-analysis", "pending", kind=TimelineKind.OBSERVATION, origin="scheduled_screen"),
+        entry("late-answer", "pending", kind=TimelineKind.ASSISTANT, origin="proactive"),
+    ])
+    second = store.read_turn_page("sakura", category=category, limit=1, before_cursor=first.next_cursor,
+                                  snapshot_cursor=first.snapshot_cursor, **CUTOFFS)
+    assert [[item.entry_id for item in turn] for turn in second.turns] == [["start", "analysis", "answer"]]
+    assert second.next_cursor is None
+
+
 def test_pagination_rejects_foreign_or_missing_snapshot(tmp_path: Path) -> None:
     store = TimelineStore(tmp_path / "timeline.sqlite3")
     store.initialize()
