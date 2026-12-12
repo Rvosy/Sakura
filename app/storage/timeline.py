@@ -457,8 +457,9 @@ class TimelineStore:
         from_entry_id: str | None = None,
         query: str | None = None,
         max_bytes: int | None = None,
-    ) -> tuple[list[TimelineEntry], str | None, str | None, int]:
-        """按原始时间读取一页；前后游标只在对应方向还有记录时返回。"""
+        one_way: bool = False,
+    ) -> tuple[list[TimelineEntry], str | None, str | None, int | None]:
+        """按原始时间读取一页。单向遍历只返回前进方向的游标，省去总数和反向查询。"""
 
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
         _validated_limit(limit)
@@ -492,12 +493,12 @@ class TimelineStore:
                                OR instr(lower(json_extract(value, '$.translation')), lower(:query)) > 0))
                     )"""
                 params["query"] = query
-            total = int(
-                connection.execute(
+            total = None
+            if not one_way:
+                total = connection.execute(
                     "SELECT COUNT(*) FROM timeline_entries WHERE " + scope,
                     params,
                 ).fetchone()[0]
-            )
             where = scope
             if anchor is not None:
                 operator = ">=" if from_entry_id is not None else ">" if forward else "<"
@@ -525,7 +526,7 @@ class TimelineStore:
                 return [], None, None, total
             opposite = entries[0] if forward else entries[-1]
             operator = "<" if forward else ">"
-            has_opposite = connection.execute(
+            has_opposite = not one_way and connection.execute(
                 f"SELECT EXISTS(SELECT 1 FROM timeline_entries WHERE {scope} AND {_time_bound(operator)})",
                 {**params, "anchor_time": opposite.created_at, "anchor_seq": opposite.seq},
             ).fetchone()[0]

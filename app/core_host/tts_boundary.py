@@ -377,7 +377,7 @@ class TTSBoundary:
             if not self._timeline.path.is_file():
                 return {"entries": [], "nextCursor": None, "hasMore": False}
             entries, next_cursor, _after_cursor, _total = self._timeline.read_history_page(
-                character_id, limit, before_cursor=before_cursor)
+                character_id, limit, before_cursor=before_cursor, one_way=True)
             recorded = self._recordings.recorded_segments(character_id)
             return {"entries": [{"entryId": entry.entry_id, "kind": entry.kind.value,
                 "segments": [{"hasText": bool(segment.get("text", "").strip()),

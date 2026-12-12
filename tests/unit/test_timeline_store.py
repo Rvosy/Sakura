@@ -590,6 +590,28 @@ def test_history_pages_walk_backwards_without_exposing_sequence_numbers(tmp_path
     assert [entry.payload["text"] for entry in forward] == ["1", "2", "3"]
 
 
+@pytest.mark.parametrize("forward", [False, True])
+def test_one_way_history_traversal_preserves_only_the_continuation_cursor(tmp_path, forward):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    entry = _entry(TimelineKind.HUMAN, {"text": "消息"})
+    store.append_many([replace(entry, entry_id=str(index)) for index in range(5)])
+    params = {"from_entry_id": "0"} if forward else {}
+    seen = []
+    while True:
+        entries, before, after, total = store.read_history_page("sakura", 2, **params)
+        assert total == 5
+        assert store.read_history_page("sakura", 2, one_way=True, **params) == (
+            entries, None if forward else before, after if forward else None, None,
+        )
+        seen.extend(entries if forward else reversed(entries))
+        cursor = after if forward else before
+        if not cursor:
+            break
+        params = {"after_cursor" if forward else "before_cursor": cursor}
+    assert [entry.entry_id for entry in seen] == list("01234" if forward else "43210")
+
+
 def test_unreadable_legacy_times_remain_reachable_across_pages_and_turns(tmp_path):
     store = TimelineStore(tmp_path / "timeline.sqlite3")
     store.initialize()
