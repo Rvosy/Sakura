@@ -224,17 +224,9 @@ try {
     if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Force }
     Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portable -CompressionLevel Optimal
 
-    $plugin = Join-Path $outputRoot "Sakura-Playwright-$version.sakplugin.zip"
-    if (Test-Path -LiteralPath $plugin) { Remove-Item -LiteralPath $plugin -Force }
-    Invoke-Checked $python @(
-        (Join-Path $projectRoot "tools\release\package_optional_plugin.py"),
-        "--source", (Join-Path $projectRoot "plugins\optional\playwright_browser"),
-        "--output", $plugin
-    )
-
     Write-Host ""
     Write-Host "打包完成：$outputRoot"
-    $outputs = @($setup, $portable, $plugin)
+    $outputs = @($setup, $portable)
     if ($null -ne $updaterArtifact) {
         $outputs += $updaterSignature
     }

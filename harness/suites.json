@@ -22,7 +22,7 @@
       "cases": ["usage-statistics-python", "usage-statistics-frontend", "usage-statistics-browser"]
     },
     "memory": {
-      "description": "验证 Mem0 的读写、整理和插件运行",
+      "description": "验证记忆插件使用的历史数据和上下文接口",
       "cases": ["runtime-v2-memory-tests"]
     },
     "smoke": {
@@ -163,7 +163,7 @@
       ]
     },
     "journey-character-switch": {
-      "description": "使用隔离用户根验证 A/B 角色的 generation、Memory、历史、资源和前端状态不串线",
+      "description": "使用隔离用户根验证 A/B 角色的 generation、历史、资源和前端状态不串线",
       "cases": [
         "runtime-v2-character-switch-python-journey",
         "runtime-v2-character-switch-rust-journey",
@@ -206,8 +206,7 @@
         "settings-visuals-browser-journey",
         "settings-controls-browser-journey",
         "studio-visuals-browser-journey",
-        "studio-save-browser-journey",
-        "spine-plugin-browser-journey"
+        "studio-save-browser-journey"
       ]
     }
   },
@@ -352,7 +351,7 @@
     },
     {
       "id": "runtime-v2-character-switch-python-journey",
-      "description": "验证临时用户根中的 A/B 配置、Plugin Character、Memory、整理游标和 Timeline 隔离",
+      "description": "验证临时用户根中的 A/B 配置、插件角色上下文和历史游标隔离",
       "argv": [
         "{python}",
         "-m",
@@ -361,10 +360,9 @@
         "tests/unit/test_core_host_character_settings.py",
         "tests/unit/test_core_host_character_publication.py",
         "tests/unit/test_plugin_character_generation.py",
-        "tests/unit/test_core_host_memory.py",
         "tests/integration/test_core_host_real_chat_integration.py",
         "-k",
-        "character or current_character or frozen_role or curation_cursor_state or wp_5_03 or shutdown_during_blocked_provider_read",
+        "character or current_character or frozen_role or wp_5_03 or shutdown_during_blocked_provider_read",
         "-q"
       ],
       "timeout_seconds": 180,
@@ -622,11 +620,9 @@
         "tests/unit/test_model_client.py",
         "tests/unit/test_model_provider_profiles.py",
         "tests/unit/test_model_provider_transport.py",
-        "tests/unit/test_codex_provider.py",
         "tests/unit/test_plugin_settings_apply.py",
         "tests/integration/test_model_service.py",
         "tests/integration/test_theme_generation.py",
-        "tests/integration/test_codex_plugin.py",
         "tests/integration/test_model_optional_startup.py",
         "tests/integration/test_provider_apply.py",
         "-q"
@@ -639,15 +635,11 @@
     },
     {
       "id": "runtime-v2-memory-tests",
-      "description": "验证 Mem0 的 Context/Tools/Collection 接入、整理游标与数据边界",
+      "description": "验证历史迁移、上下文和助手宿主接口",
       "argv": [
         "{python}",
         "-m",
         "pytest",
-        "tests/unit/test_core_host_memory.py",
-        "tests/unit/test_sakura_mem0_fastembed.py",
-        "tests/unit/test_sakura_mem0_plugin.py",
-        "tests/unit/test_mem0_runtime_v4.py",
         "tests/unit/test_data_transfer.py",
         "tests/unit/test_assistant_host_contract.py",
         "tests/unit/test_context_host_contract.py",
@@ -673,8 +665,6 @@
         "tests/integration/test_visual_plugin_boundary.py",
         "tests/integration/test_portrait_resources.py",
         "tests/unit/test_web_plugin.py",
-        "tests/unit/test_playwright_browser_plugin_v4.py",
-        "tests/unit/test_sakura_mobile_plugin_v4.py",
         "tests/unit/test_mobile_runtime_v4.py",
         "tests/unit/test_core_host_plugins.py",
         "tests/unit/test_plugin_settings_contract.py",
@@ -770,15 +760,11 @@
         "{python}",
         "-m",
         "pytest",
-        "tests/unit/test_tts_architecture.py",
         "tests/unit/test_tts_job_lifecycle.py",
         "tests/unit/test_voice_recording_store.py",
         "tests/unit/test_speech_host.py",
         "tests/unit/test_core_host_tts.py",
         "tests/unit/test_tts_runtime_v4.py",
-        "tests/unit/test_gpt_sovits_plugin.py",
-        "tests/unit/test_gpt_sovits_runtime_profile.py",
-        "tests/unit/test_genie_plugin.py",
         "tests/unit/test_character_archive.py",
         "-q"
       ],
@@ -1185,7 +1171,6 @@
         "-q",
         "tests/unit/test_visual_capabilities.py",
         "tests/unit/test_visual_archive.py",
-        "tests/unit/test_spine_plugin.py",
         "tests/unit/test_core_host_character_settings.py",
         "tests/integration/test_visual_plugin_boundary.py",
         "tests/integration/test_portrait_resources.py",
@@ -1210,8 +1195,6 @@
         "--test",
         "desktop/frontend/tests/renderer-host.test.js",
         "desktop/frontend/tests/visual-editor-host.test.js",
-        "desktop/frontend/tests/spine-plugin.test.js",
-        "desktop/frontend/tests/spine-hit-test.test.js",
         "desktop/frontend/tests/portrait-controller.test.js",
         "desktop/frontend/tests/character-generation.test.js",
         "desktop/frontend/tests/chat-presentation.test.js",
@@ -1250,7 +1233,7 @@
     {
       "id": "settings-contributions-frontend",
       "description": "验证动态页面、私有设置、草稿保留和部分保存",
-      "argv": ["node", "--test", "desktop/frontend/tests/settings-pages.test.js", "desktop/frontend/tests/plugin-settings.test.js", "desktop/frontend/tests/plugin-runtime.test.js", "desktop/frontend/tests/provider-settings.test.js", "desktop/frontend/tests/codex-provider.test.js"],
+      "argv": ["node", "--test", "desktop/frontend/tests/settings-pages.test.js", "desktop/frontend/tests/plugin-settings.test.js", "desktop/frontend/tests/plugin-runtime.test.js", "desktop/frontend/tests/provider-settings.test.js"],
       "timeout_seconds": 120
     },
     {
@@ -1285,13 +1268,6 @@
       "id": "studio-visuals-browser-journey",
       "description": "验证形态卡片、命名、立绘草稿、添加保存与窄窗口布局",
       "argv": ["{python}", "desktop/frontend/tests/studio-visuals.journey.py"],
-      "timeout_seconds": 120,
-      "env": {"PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
-    },
-    {
-      "id": "spine-plugin-browser-journey",
-      "description": "使用隔离角色和桌面 CSP 验证 Spine 组件导入、工坊保存及 WebGL 播放",
-      "argv": ["{python}", "desktop/frontend/tests/spine-plugin.journey.py"],
       "timeout_seconds": 120,
       "env": {"PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
     },

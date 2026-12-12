@@ -113,14 +113,6 @@ def check_provider_window(page, origin, output, invoke):
     page.locator('.confirm-dialog').get_by_role('button', name='确认', exact=True).click()
     expect(key).to_have_value('temporary-key')
 
-    add.click()
-    page.get_by_role('button', name='OpenAI Official', exact=True).click()
-    expect(page.get_by_role('button', name='登录 ChatGPT', exact=True)).to_be_visible()
-    page.screenshot(path=str(output/'provider-codex.png'))
-    page.get_by_role('button', name='删除模型服务').click()
-    page.locator('.confirm-dialog').get_by_role('button', name='确认', exact=True).click()
-    expect(key).to_have_value('temporary-key')
-
     manual = page.get_by_placeholder('手动添加模型 ID')
     for model in ['slow-test', 'alpha', 'beta', 'gamma', 'delta']:
         manual.fill(model)
@@ -248,10 +240,6 @@ def run():
             (roots.user_root/'config').mkdir()
             for name in ('sakura_assistant', 'sakura_model_openai_compatible', 'sakura_screen_awareness'):
                 shutil.copytree(ROOT/'plugins/builtin'/name, roots.distribution_root/'plugins/builtin'/name, ignore=shutil.ignore_patterns('__pycache__'))
-            codex = roots.distribution_root/'plugins/builtin/sakura_codex'
-            shutil.copytree(ROOT/'plugins/optional/sakura_codex', codex, ignore=shutil.ignore_patterns('__pycache__'))
-            manifest = codex/'plugin.yaml'
-            manifest.write_text(manifest.read_text().replace('enabled: false', 'enabled: true'))
             config = roots.user_root/'data/plugins'/OPENAI_SERVICE/'config.json'; config.parent.mkdir(parents=True)
             config.write_text(json.dumps({'profiles':[{'profileId':'fixture','label':'测试服务','base_url':origin+'/v1','api_key':'fixture-saved-key','timeout_seconds':60,'models':[{'modelId':'fixture-model','contextWindowTokens':96000}]}]}))
             ModelReferenceRepository(roots.user_root).save({'chat':{'serviceKey':OPENAI_SERVICE,'profileId':'fixture','modelId':'fixture-model'},'vision_chat':{'serviceKey':'','profileId':'','modelId':''}})
@@ -268,8 +256,6 @@ def run():
                     if source.is_dir(): shutil.copytree(source, deps/source.name, ignore=shutil.ignore_patterns('__pycache__'))
                     else: shutil.copy2(source, deps/source.name)
                 (deps/'.sakura-dependencies.json').write_text(json.dumps({'schemaVersion':1,'kind':'requirements.txt','python':f'{sys.version_info.major}.{sys.version_info.minor}'}))
-            shutil.copytree(DistributionPaths(roots.distribution_root).plugin_dependency_root_for(OPENAI_SERVICE),
-                            DistributionPaths(roots.distribution_root).plugin_dependency_root_for('sakura.model.codex'))
             app = PluginApplicationHost(roots, 'journey', ToolRegistry())
             try:
                 app.start(); assert app.wait_until_loaded(timeout=10)

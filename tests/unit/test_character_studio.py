@@ -659,7 +659,6 @@ def test_open_rejects_symlink_before_copying_formal_role(
 
 @pytest.mark.parametrize("old_selection", [{"enabled": False, "provider": "sakura.tts.gpt-sovits"}, {"enabled": True, "provider": "sakura.tts.genie"}])
 def test_studio_reads_and_updates_voice_resources_independent_of_old_selection(tmp_path: Path, old_selection) -> None:
-    from plugins.optional.sakura_genie.plugin import _effective_voice_extension
     package = _write_character(tmp_path)
     (package / "voice" / "models").mkdir(parents=True)
     (package / "voice" / "refs" / "tone_refs").mkdir(parents=True)
@@ -707,10 +706,7 @@ def test_studio_reads_and_updates_voice_resources_independent_of_old_selection(t
     assert saved["extensions"]["com.example.keep"] == {"value": True}
     genie = saved["extensions"]["sakura.tts.genie"]
     assert genie == manifest["extensions"]["sakura.tts.genie"]
-    effective = _effective_voice_extension(saved, genie)
-    assert "gptModel" not in effective
-    assert effective["sovitsModel"] == "voice/models/old.pth"
-    assert effective["refLang"] == "zh"
+    assert saved["extensions"]["sakura.tts.gpt-sovits"]["sovitsModel"] == "voice/models/old.pth"
 
 
 

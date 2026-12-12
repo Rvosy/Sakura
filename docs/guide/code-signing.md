@@ -12,4 +12,4 @@ Sakura 正在准备申请 [SignPath Foundation](https://signpath.org/) 的免费
 
 数据发送范围、安装时的统计选项和关闭方式见[隐私政策](privacy.md)。
 
-主安装包包含运行环境与内置插件，可选插件由用户另行安装。Sakura 自有代码采用 MIT 许可，第三方组件按各自许可分发；可选 Spine 插件中的运行库使用 [Spine Runtimes Software License](../../plugins/optional/sakura_spine/vendor/SPINE-LICENSE)，不属于项目 MIT 许可的授权范围。
+主安装包包含运行环境与内置插件，可选插件由用户另行安装。Sakura 自有代码采用 MIT 许可，第三方组件按各自许可分发；可选 Spine 插件中的运行库使用 [Spine Runtimes Software License](https://github.com/Rvosy/Sakura-Spine/blob/main/vendor/SPINE-LICENSE)，不属于项目 MIT 许可的授权范围。

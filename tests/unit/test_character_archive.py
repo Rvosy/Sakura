@@ -23,7 +23,6 @@ from app.config.character_loader import (
     CharacterRegistry,
 )
 from app.config.models import DEFAULT_THEME_SETTINGS
-from app.storage.paths import sanitize_directory_component
 
 
 def test_character_archive_export_then_import_roundtrip(tmp_path: Path) -> None:
@@ -483,10 +482,9 @@ def test_character_voice_archive_imports_to_selected_character(tmp_path: Path, e
         "voice/models/sovits.pth"
     )
     if existing_extensions:
-        from plugins.optional.sakura_genie.plugin import _effective_voice_extension
         genie = manifest["extensions"]["sakura.tts.genie"]
         assert genie == {"refLang": "zh", "remoteCharacterName": "explicit"}
-        assert _effective_voice_extension(manifest, genie)["gptModel"] == "voice/models/gpt.ckpt"
+        assert manifest["extensions"]["sakura.tts.gpt-sovits"]["gptModel"] == "voice/models/gpt.ckpt"
         assert manifest["extensions"]["sakura.tts.gpt-sovits"]["custom"] == 7
 
 

@@ -52,6 +52,38 @@ test("opening Add cancels discovery and only the current provider dialog can dis
   assert.equal(last.open, false);
 });
 
+test("switching to a plugin model service preserves the unsaved API draft", async () => {
+  const { document, window } = editorBrowserFixture();
+  const services = [];
+  const element = document.createElement("section");
+  element.id = "fixture-service";
+  let cancelled = 0;
+  const editor = createConnectionEditor({
+    document, window,
+    read: () => [{ id: "local", base_url: "http://localhost/v1", models: [] }],
+    write() {}, notify() {}, cancel() {}, onError: assert.fail,
+    modelServices: () => services,
+    modelServicePresets: () => [{
+      label: "Fixture",
+      async add({ createdAt }) {
+        services.push({ id: "fixture", label: "Fixture", createdAt, element, cancel() { cancelled++; } });
+        return "fixture";
+      },
+    }],
+  });
+  document.body.append(editor.element);
+  const alias = () => editor.element.querySelector("#provider-alias-local");
+  alias().value = "Draft";
+  await alias().fire("input");
+  await editor.element.querySelector("#addProviderButton").click();
+  await document.querySelector(".provider-preset-option").click();
+  assert.equal(editor.element.querySelector("#fixture-service"), element);
+  await editor.element.querySelector(".provider-card").click();
+  assert.equal(cancelled, 1);
+  assert.equal(alias().value, "Draft");
+  editor.dispose();
+});
+
 // The boundary supplies DOM controls and IPC. All rendering, event handling,
 // draft collection, validation and protocol calls use the production feature.
 function browserFixture() {

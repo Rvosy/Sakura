@@ -78,20 +78,10 @@ def render_body(
     if f"Sakura-{version}-macos-open-help.html" in assets:
         macos_help = link("Mac 打不开应用？查看打开说明", "macos-open-help.html") + "\n"
 
-    optional_plugins = ""
-    plugin_name = f"Sakura-Playwright-{version}.sakplugin.zip"
-    if plugin_name in assets:
-        optional_plugins = (
-            "## 可选插件\n\n"
-            f"[Playwright 浏览器操作插件]({base_url}/{quote(plugin_name, safe='')})"
-            "：从 Sakura 的本地插件安装入口导入。\n"
-        )
-
     return Template(template).substitute(
         version=version,
         download_rows="\n".join(rows),
         macos_help=macos_help,
-        optional_plugins=optional_plugins,
         changes=changes,
     ).rstrip() + "\n"
 

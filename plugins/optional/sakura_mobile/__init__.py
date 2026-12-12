@@ -1,1 +1,0 @@
-"""Sakura mobile web plugin."""

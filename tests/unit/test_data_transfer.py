@@ -6,7 +6,6 @@ from app.core_host.history import HistoryBoundary
 from app.plugin_sdk.sakura_data_transfer import read_archive, write_archive
 from app.storage.paths import StoragePaths
 from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore, timeline_record
-from plugins.optional.sakura_mem0.boundary import _project_timeline_entries, _curation_evidence_turns
 
 
 def entry(identity, date, *, turn=None, kind=TimelineKind.HUMAN):
@@ -114,17 +113,6 @@ def test_copied_chat_ids_survive_retries(tmp_path):
     assert copied == read_archive(archive, kind="history", provider="sakura.timeline", character_id="b", identity_path=ids)
     original = read_archive(archive, kind="history", provider="sakura.timeline", character_id="a")
     assert original["records"][0]["entry_id"] == "entry-a"
-
-
-def test_imported_history_does_not_hide_pending_local_curation():
-    records = [{"entryId": "imported", "characterId": "sakura", "payload": {"imported": True}}]
-    for identity, kind in [("human", "human"), ("assistant", "assistant")]:
-        value = entry(identity, "2026-01-01T00:00:00Z", turn="local", kind=TimelineKind(kind))
-        records.append({"entryId": identity, "turnId": "local", "characterId": "sakura",
-                        "kind": kind, "origin": "chat", "createdAt": value.created_at, "payload": value.payload})
-    evidence, count = _curation_evidence_turns(_project_timeline_entries(records, "sakura"))
-    assert count == 1
-    assert [item.entry_id for item in evidence] == ["human", "assistant"]
 
 
 def test_import_missing_turn_start_preserves_old_snapshot_and_restores_turn_order(tmp_path):

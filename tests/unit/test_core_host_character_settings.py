@@ -487,7 +487,7 @@ def test_delete_current_character_restarts_to_remaining_or_empty(tmp_path: Path)
     assert missing["error"]["code"] == "CHARACTER_NOT_FOUND"
 
 
-def test_import_responses_report_missing_plugins_and_genie_compatibility(tmp_path):
+def test_import_responses_report_missing_plugins_and_genie_compatibility(tmp_path, genie_manifest):
     import shutil
     from types import SimpleNamespace
     from app.plugins.inventory import PluginInventory
@@ -502,7 +502,7 @@ def test_import_responses_report_missing_plugins_and_genie_compatibility(tmp_pat
     assert result["pluginRequirements"][0]["reasonCode"] == "PLUGIN_MISSING"
     plugin = tmp_path / "plugins/user/genie"
     plugin.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).resolve().parents[2] / "plugins/optional/sakura_genie/plugin.yaml", plugin / "plugin.yaml")
+    (plugin / "plugin.yaml").write_text(genie_manifest, encoding="utf-8")
     from app.plugins.inventory import PluginDesiredStateStore
     PluginDesiredStateStore(tmp_path).set("sakura.tts.genie", True)
     (plugin / "plugin.py").write_text('raise AssertionError("no synthesis during import")', encoding="utf-8")

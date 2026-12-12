@@ -74,7 +74,7 @@ failure 保留 `code/message/diagnostics`。同一操作的配置在开始时固
 
 HTTP 提供方可继承 [`sakura_model_provider.ModelProvider`](../../app/plugin_sdk/sakura_model_provider.py)，在 `setup` 中传入 `profiles`、`service_key` 和 `label`，实现 `execute(settings, request, cancel_checker, progress, operation)`。`profiles` 提供目录、描述、请求配置快照和设置注册；任务、取消与 Artifact 交付由基类维护。使用不同凭据结构时实现 `diagnostic_secrets(settings)`，返回本次请求需要清洗的凭据。
 
-Responses 适配可复用 [`sakura_openai_responses`](../../app/plugin_sdk/sakura_openai_responses.py) 的 `build_request` 和异步 `complete`，后者使用插件传入的 HTTP 客户端与连接设置。认证、模型目录与订阅限制由供应商决定，见 [Codex 插件](../../plugins/optional/sakura_codex/README.md)。
+Responses 适配可复用 [`sakura_openai_responses`](../../app/plugin_sdk/sakura_openai_responses.py) 的 `build_request` 和异步 `complete`，后者使用插件传入的 HTTP 客户端与连接设置。认证、模型目录与订阅限制由供应商决定，见 [Codex 插件](https://github.com/Rvosy/sakura-openai-official)。
 
 ## 实现 Assistant
 
@@ -151,7 +151,7 @@ TTS 提供方导出 `status()`、`warmup(characterId)`、`begin(request)`、`wai
 
 ASR 提供方导出 `status()`、`warmup()`、`begin(request)`、`poll(jobId)`、`cancel(jobId)`。提供方收到的 request 含 `requestId/configVersion/audio/language`；`providerId` 由 Hub 用于路由，不传入提供方。audio 为 `{resourceId, mediaType, byteLength, sampleRate, channels, durationMs}`，宿主录音使用单声道 16 kHz PCM16 WAV。通过 `sakura.host.audio_input.acquire(resourceId)` 取得 path/lease，读完 `release(leaseId)`；撤销后不能新增读取，已有读取结束才删除文件。
 
-ASR poll 返回 running、succeeded（text/language）、failed（errorCode/diagnostics）或 cancelled。识别只把文字放回当前草稿，不自动发送；取消、切换角色或输入框已有新内容时，旧结果不能覆盖。模型下载由用户发起，启动和预热不静默下载。关闭语音功能不影响文字聊天。参考[SenseVoice](../../plugins/optional/sakura_asr_sensevoice/plugin.py)。
+ASR poll 返回 running、succeeded（text/language）、failed（errorCode/diagnostics）或 cancelled。识别只把文字放回当前草稿，不自动发送；取消、切换角色或输入框已有新内容时，旧结果不能覆盖。模型下载由用户发起，启动和预热不静默下载。关闭语音功能不影响文字聊天。参考[SenseVoice](https://github.com/Rvosy/Sakura-SenseVoice/blob/main/plugin.py)。
 
 ## 从插件发起用户对话与取得语音
 

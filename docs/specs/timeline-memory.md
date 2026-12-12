@@ -126,4 +126,4 @@ Core 提交助手回复后发布包含角色、轮次和游标的完成事实。
 - Context 必需内容读取失败会明确报错，可选召回失败不阻断聊天。
 - 重载记忆插件或切换角色后，旧整理结果不能写入新的对象。
 
-保留数据的原则见 [ADR：保留数据的更新](../adr/data-preserving-updates.md)，事实提交的边界见 [ADR：唯一聊天边界](../adr/single-chat-boundary.md)。实现入口为 [`timeline.py`](../../app/storage/timeline.py)、[宿主只读服务](../../app/core_host/plugin_host_services.py)和 [Mem0](../../plugins/optional/sakura_mem0/)。
+保留数据的原则见 [ADR：保留数据的更新](../adr/data-preserving-updates.md)，事实提交的边界见 [ADR：唯一聊天边界](../adr/single-chat-boundary.md)。实现入口为 [`timeline.py`](../../app/storage/timeline.py)、[宿主只读服务](../../app/core_host/plugin_host_services.py)和 [Mem0](https://github.com/Rvosy/Sakura-Mem0)。

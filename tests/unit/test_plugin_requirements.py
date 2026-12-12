@@ -12,29 +12,26 @@ from app.config.plugin_requirements import (
 from app.plugins.inventory import PluginInventory
 
 
-def genie_record(tmp_path):
+@pytest.fixture
+def genie_record(tmp_path, genie_manifest):
     repo = Path(__file__).resolve().parents[2]
-    source = repo / "plugins/optional/sakura_genie/plugin.yaml"
     shutil.copy2(repo / "VERSION", tmp_path / "VERSION")
     plugin = tmp_path / "plugins/user/genie"
     plugin.mkdir(parents=True)
-    (plugin / "plugin.yaml").write_text(
-        source.read_text(encoding="utf-8").replace("enabled: false", "enabled: true"),
-        encoding="utf-8",
-    )
+    (plugin / "plugin.yaml").write_text(genie_manifest, encoding="utf-8")
     # Compatibility discovery must never import the implementation or convert models.
     (plugin / "plugin.py").write_text('raise AssertionError("must not start Genie")')
     return PluginInventory(tmp_path).scan().records[0]
 
 
-def test_genie_alone_satisfies_gpt_sovits_without_onnx(tmp_path):
+def test_genie_alone_satisfies_gpt_sovits_without_onnx(tmp_path, genie_record):
     manifest = {
         "voice": {"gpt_model": "voice/model.ckpt", "sovits_model": "voice/model.pth"},
         "pluginRequirements": [{"kind": "tts", "type": GPT_SOVITS_MODELS,
                                 "plugins": [{"id": "sakura.tts.gpt-sovits"}]}],
     }
     original = json.dumps(manifest)
-    record = genie_record(tmp_path)
+    record = genie_record
     assert set(record.tts_resources) == {GPT_SOVITS_MODELS, GENIE_ONNX}
     result = check_requirements(requirements_for_manifest(manifest), [record])
     assert result[0]["reasonCode"] == "COMPATIBLE"
@@ -43,9 +40,9 @@ def test_genie_alone_satisfies_gpt_sovits_without_onnx(tmp_path):
     assert not (tmp_path / "data").exists()
 
 
-def test_compatibility_distinguishes_absent_disabled_and_unsupported(tmp_path):
+def test_compatibility_distinguishes_absent_disabled_and_unsupported(genie_record):
     requirement = [{"kind": "tts", "type": GPT_SOVITS_MODELS, "plugins": []}]
-    record = genie_record(tmp_path)
+    record = genie_record
     for records, expected in [
         ([], "PLUGIN_MISSING"),
         ([replace(record, desired_enabled=False)], "PLUGIN_DISABLED"),
@@ -55,14 +52,14 @@ def test_compatibility_distinguishes_absent_disabled_and_unsupported(tmp_path):
         assert check_requirements(requirement, records)[0]["reasonCode"] == expected
 
 
-def test_multiple_tts_types_and_hints_are_independent(tmp_path):
+def test_multiple_tts_types_and_hints_are_independent(genie_record):
     hints = [{"id": "sakura.tts.genie"}] * 2
     requirements = requirements_for_manifest({"pluginRequirements": [
         {"kind": "tts", "type": GPT_SOVITS_MODELS, "plugins": hints},
         {"kind": "tts", "type": "future.voice@2", "plugins": []},
     ], "extensions": {"sakura.tts.gpt-sovits": ["private-data"]}})
     assert len(requirements[0]["plugins"]) == 1
-    assert [item["reasonCode"] for item in check_requirements(requirements, [genie_record(tmp_path)])] == ["COMPATIBLE", "PLUGIN_MISSING"]
+    assert [item["reasonCode"] for item in check_requirements(requirements, [genie_record])] == ["COMPATIBLE", "PLUGIN_MISSING"]
     assert requirements_for_manifest({"pluginRequirements": requirements}, include_tts=False) == []
 
 
@@ -82,10 +79,9 @@ def test_both_shared_models_and_explicit_onnx_are_declared():
     assert {item["type"] for item in requirements} == {GPT_SOVITS_MODELS, GENIE_ONNX}
 
 
-def test_bad_optional_tts_entry_preserves_other_types_and_reports_its_cause(tmp_path):
+def test_bad_optional_tts_entry_preserves_other_types_and_reports_its_cause(tmp_path, genie_record):
     import yaml
 
-    record = genie_record(tmp_path)
     manifest = tmp_path / "plugins/user/genie/plugin.yaml"
     raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
     raw["ttsResources"] = [GPT_SOVITS_MODELS, "unversioned"]

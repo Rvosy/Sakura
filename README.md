@@ -69,7 +69,7 @@ Copyright © 2026 Rvosy
 
 ### 第三方代码与兼容说明
 
-本项目中的可选插件 `plugins/optional/playwright_browser` 包含基于以下 MIT 开源项目的代码与改动：
+Sakura 历史版本单独分发的 Playwright 浏览器插件基于以下 MIT 开源项目开发。
 
 - Project: [`shinsekai-playwright-browser`](https://github.com/RachelForster/shinsekai-playwright-browser)
 - License: MIT License

@@ -104,7 +104,6 @@ def test_cli_refreshes_portable_links_and_keeps_updater_notes_separate(tmp_path:
         "linux-x64.AppImage", "linux-x64.deb", "macos-open-help.html",
     ):
         (assets / f"Sakura-{VERSION}-{suffix}").write_bytes(b"artifact fixture")
-    (assets / f"Sakura-Playwright-{VERSION}.sakplugin.zip").write_bytes(b"plugin fixture")
     body_path = tmp_path / "release-body.md"
     notes_path = tmp_path / "release-notes.md"
     command = [

@@ -212,7 +212,7 @@ module 的 source 是包内 ES Module 源码，导出 `mount(context)`，不支�
 
 账号类模型服务通过 `contributions().modelServicePresets` 提供添加入口 `{id,label,iconName?,add}`；`add({createdAt})` 每次保存一条新连接及其创建时间，返回新连接的服务项 ID。已添加的连接通过 `contributions().modelServices` 提供 `{id,label,iconName?,createdAt,description,configured,models,element,select?,cancel}`。`iconName` 使用宿主图标名，颜色跟随主题；`models` 为模型 ID 列表；`element` 为右侧管理面板，`select` 刷新选中连接，`cancel` 结束离开连接时的等待。工作台将这些连接与 API 连接按 `createdAt` 混合排列。
 
-只登记服务的模块使用隐藏的根 element，设置区块放在 `host:providers` 并声明 standalone。宿主汇总贡献，OpenAI 兼容模型插件的工作台通过 `context.modelServices()` 和 `context.modelServicePresets()` 读取；状态改变时调用 `onCatalogChanged()`，宿主通知其他模块的 `updateContributions()`。账号、模型同步和持久化仍由提供方负责。基础插件依赖见[模型服务规格](../specs/model-services.md#配置归属)，示例见 [OpenAI Official 账号面板](../../plugins/optional/sakura_codex/frontend/account.js)。
+只登记服务的模块使用隐藏的根 element，设置区块放在 `host:providers` 并声明 standalone。宿主汇总贡献，OpenAI 兼容模型插件的工作台通过 `context.modelServices()` 和 `context.modelServicePresets()` 读取；状态改变时调用 `onCatalogChanged()`，宿主通知其他模块的 `updateContributions()`。账号、模型同步和持久化仍由提供方负责。基础插件依赖见[模型服务规格](../specs/model-services.md#配置归属)，示例见 [OpenAI Official 账号面板](https://github.com/Rvosy/sakura-openai-official/blob/main/frontend/account.js)。
 
 前端模块沿用已安装插件的信任边界，关闭、重载或实例更换时中止 signal 并调用 dispose；迟到挂载也需回收。异步操作检查当前身份，不建立第二套草稿与保存机制。通用插件设置尚未开放任意原生窗口；输入栏工具贡献的公共 callable 注册封装仍未开放。
 
@@ -361,4 +361,4 @@ path 是宿主明确签发的临时写入位置。commit 返回 artifactId/media
 
 ## 开发参考
 
-优先复用[Playwright 工具插件](../../plugins/optional/playwright_browser/plugin.py)、[Mem0](../../plugins/optional/sakura_mem0/plugin.py)和[手机聊天](../../plugins/optional/sakura_mobile/plugin.py)中的公开接口用法，不跨目录导入其实现。日志见[诊断接入](diagnostics.md)。验证安装、配置保存、实际业务结果及停用清理，使用隔离数据与项目 Python；运行入口见[Harness](../../harness/README.md)。
+优先复用[内置联网工具](../../plugins/builtin/sakura_web/plugin.py)、[Mem0](https://github.com/Rvosy/Sakura-Mem0/blob/main/plugin.py)和[手机聊天](https://github.com/Rvosy/Sakura-Mobile/blob/main/plugin.py)中的公开接口用法，不跨目录导入其实现。日志见[诊断接入](diagnostics.md)。验证安装、配置保存、实际业务结果及停用清理，使用隔离数据与项目 Python；运行入口见[Harness](../../harness/README.md)。

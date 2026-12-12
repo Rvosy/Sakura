@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import os
 import subprocess
 import sys
@@ -27,12 +26,7 @@ def test_stopped_root_does_not_consume_entire_grace_period() -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signal escalation")
-@pytest.mark.parametrize("module_name", [
-    "app.plugin_sdk.sakura_process",
-    "plugins.optional.sakura_gpt_sovits._support",
-    "plugins.optional.sakura_genie._support",
-])
-def test_owned_child_is_reclaimed_when_root_exits_before_it(module_name: str) -> None:
+def test_owned_child_is_reclaimed_when_root_exits_before_it() -> None:
     child_code = (
         "import signal,time; "
         "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
@@ -52,7 +46,7 @@ def test_owned_child_is_reclaimed_when_root_exits_before_it(module_name: str) ->
     try:
         assert root.stdout is not None
         child = psutil.Process(int(root.stdout.readline()))
-        importlib.import_module(module_name).terminate_process_tree(root, timeout=0.2)
+        terminate_process_tree(root, timeout=0.2)
         deadline = time.monotonic() + 1
         while True:
             try:

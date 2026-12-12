@@ -4,7 +4,7 @@
 
 ## 安装与设置
 
-打开“设置 → 插件”，从市场安装，或在“更多”中从 ZIP、文件夹安装。安装后启用并应用设置。可选插件不会因为源码存在于 `plugins/optional/` 就在普通启动时自动安装。
+打开“设置 → 插件”，从市场安装，或在“更多”中从 ZIP、文件夹安装。安装后启用并应用设置。
 
 选择插件后打开其设置。编辑字段后点“完成”，再在设置页应用才会提交；取消或关闭插件窗口恢复该插件本次打开时的可编辑值，其他草稿保留。测试连接、下载和数据增删等动作点击后即执行，取消窗口不撤销这些动作。
 
@@ -44,7 +44,7 @@ Python 依赖默认使用阿里云 PyPI。默认源的 wheel 或元数据返回 
 | Mem0 | 准备本地向量模型；自动整理另需选择模型，已有记忆可手工管理 |
 | Spine、手机网页端、浏览器 | 按需安装，资源格式和连接方法见所安装插件说明 |
 
-SenseVoice 模型、GPT-SoVITS 模型默认使用 ModelScope。资源镜像失败后尝试下一来源；已有来源配置优先，镜像不改变资源版本。GPT-SoVITS 的 macOS 安装源可通过 `GPT_SOVITS_REPO`、`GPT_SOVITS_MINIFORGE_URL` 等覆盖，详见[安装脚本](../../plugins/optional/sakura_gpt_sovits/install_gpt_sovits_macos.sh)。Intel Mac 缺少上游兼容依赖时可以连接已有服务，更换镜像不能解决架构不支持。
+SenseVoice 模型、GPT-SoVITS 模型默认使用 ModelScope。资源镜像失败后尝试下一来源；已有来源配置优先，镜像不改变资源版本。GPT-SoVITS 的 macOS 安装源可通过 `GPT_SOVITS_REPO`、`GPT_SOVITS_MINIFORGE_URL` 等覆盖，详见[安装脚本](https://github.com/Rvosy/Sakura-GPT-SoVITS/blob/main/install_gpt_sovits_macos.sh)。Intel Mac 缺少上游兼容依赖时可以连接已有服务，更换镜像不能解决架构不支持。
 
 ## 联网工具与 MCP
 

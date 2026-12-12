@@ -67,7 +67,7 @@ describe 提供模型控制说明和 JSON Schema，宿主组合进完整回复�
 
 host 提供 prepareSurface/setSurface/finishSurface/cancelSurface，支持动态命中时使用 setHitTest；reportError(code, error) 保留原始错误，unavailable 表示无法显示。signal 终止后不得继续更新旧容器或提交表面。
 
-参考[内置立绘](../../plugins/builtin/sakura_portrait/plugin.py)和[可选 Spine](../../plugins/optional/sakura_spine/README.md)。
+参考[内置立绘](../../plugins/builtin/sakura_portrait/plugin.py)和[可选 Spine](https://github.com/Rvosy/Sakura-Spine/blob/main/README.md)。
 
 ## 工坊编辑器
 

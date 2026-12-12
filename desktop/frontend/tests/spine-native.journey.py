@@ -1,6 +1,6 @@
 """Opt-in Windows/WebView2 click-through journey. Uses isolated data and an owned underlay.
 
-Run with bundled Python after cargo build. Temporarily moves the pointer; restores it on exit.
+Set SAKURA_SPINE_SOURCE to the standalone Sakura-Spine checkout and run with bundled Python after cargo build. Temporarily moves the pointer; restores it on exit.
 """
 import ctypes as C
 from ctypes import wintypes as W
@@ -75,6 +75,11 @@ def run():
         kernel.CloseHandle(existing)
         raise RuntimeError('Close the running Sakura instance before this opt-in native journey.')
     root = Path(tempfile.mkdtemp(prefix='sakura-spine-native-'))
+    sys.path.insert(0, str(ROOT))
+    from app.plugins.inventory import PluginDesiredStateStore
+    shutil.copytree(Path(os.environ['SAKURA_SPINE_SOURCE']), root / 'plugins/user/sakura_spine',
+                    ignore=shutil.ignore_patterns('.git', '__pycache__', 'dist', 'tests', 'tools', 'node_modules'))
+    PluginDesiredStateStore(root).set('sakura.visual.spine', True)
     model = ROOT / 'artifacts/spine/196104-room/spine-1'
     character = root / 'characters/probe'; character.mkdir(parents=True)
     shutil.copytree(model, character / 'model')
@@ -82,7 +87,7 @@ def run():
     (character / 'character.json').write_text(json.dumps({'id': 'probe', 'display_name': '穿透验证', 'card': 'card.md',
         'visuals': {'default': 'spine', 'resources': [{'id': 'spine', 'name': 'Spine', 'root': 'model',
                     'entry': 'spine-resource.json', 'type': 'spine.json@1'}]}}), encoding='utf-8')
-    (root / 'config').mkdir()
+    (root / 'config').mkdir(exist_ok=True)
     (root / 'config/ui.json').write_text(json.dumps({'domain': 'ui', 'schema_version': 1,
         'settings': {'first_run_guide_completed': True, 'telemetry': {'enabled': False}}}), encoding="utf-8")
     (root / 'config/characters.yaml').write_text('current_character_id: probe\nvisual_selections:\n  probe: spine\n', encoding="utf-8")

@@ -184,9 +184,6 @@ jobs:
           test -n "$appimage" && test -n "$deb"
           cp "$appimage" "artifacts/Sakura-${VERSION}-linux-x64.AppImage"
           cp "$deb" "artifacts/Sakura-${VERSION}-linux-x64.deb"
-          python tools/release/package_optional_plugin.py \
-            --source plugins/optional/playwright_browser \
-            --output "artifacts/Sakura-Playwright-${VERSION}.sakplugin.zip"
 
       - name: Collect macOS app and DMG
         if: runner.os == 'macOS'
@@ -210,9 +207,6 @@ jobs:
           ditto -c -k --sequesterRsrc "$app_zip_root" "$app_zip"
           cp "$help_source" "$help_out"
           cp "$dmg" "$dmg_out"
-          python tools/release/package_optional_plugin.py \
-            --source plugins/optional/playwright_browser \
-            --output "artifacts/Sakura-Playwright-${VERSION}.sakplugin.zip"
 
       - name: Retain diagnostic build mapping
         shell: bash
