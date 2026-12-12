@@ -221,6 +221,31 @@ def test_corrupt_and_future_records_are_isolated_and_not_counted(tmp_path: Path)
     assert any(item.recording_id == "record-bad0" for item in store.diagnostics)
 
 
+def test_repeated_scans_report_damage_once_and_sink_failure_does_not_break_commit(tmp_path, caplog):
+    reports = []
+
+    def unavailable(item):
+        reports.append(item)
+        raise OSError("diagnostic sink offline token=private-token")
+
+    store = VoiceRecordingStore(tmp_path, diagnostic_sink=unavailable)
+    audio = _wav(tmp_path / "source.wav")
+    bad = store.commit(audio, character_id="sakura", history_entry_id="bad", provider="test")
+    bad.audio_path.write_bytes(b"invalid audio")
+    healthy = store.commit(audio, character_id="sakura", history_entry_id="good", provider="test")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert all(workers.map(store.has_room, ["sakura"] * 20))
+    assert store.for_segment("sakura", "good", 0) == healthy
+    assert len(store.diagnostics) == len(reports) == 1
+    assert reports[0].recording_id == bad.recording_id and reports[0].reason
+    assert "diagnostic sink offline" in caplog.text and "private-token" not in caplog.text
+
+    (bad.directory / "record.json").write_text('{"schemaVersion": 99}', encoding="utf-8")
+    assert store.scan_and_prune() == (healthy,)
+    assert len(reports) == 2 and store.diagnostics == (reports[1],)
+    assert reports[0].reason != reports[1].reason
+
+
 def test_invalid_wav_is_rejected_without_recording(tmp_path: Path) -> None:
     source = tmp_path / "bad.wav"
     source.write_bytes(b"not-wave")

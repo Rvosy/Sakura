@@ -12,9 +12,10 @@ import wave
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any, Callable, Iterable
 
+from app.core.diagnostics import safe_diagnostic_text
 from app.storage.atomic import atomic_write_text, rename_with_retry
 from app.storage.paths import StoragePaths, sanitize_directory_component
 
@@ -70,6 +71,7 @@ class RecordingDiagnostic:
     recording_id: str
     character_id: str
     code: str
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -97,12 +99,14 @@ class VoiceRecordingStore:
         self.non_favorite_limit = non_favorite_limit
         self._cache = _CacheLocation(self.paths.voice_recordings_dir, None)
         self._diagnostic_sink = diagnostic_sink
-        self._diagnostics: list[RecordingDiagnostic] = []
+        self._diagnostics: dict[tuple[str, str], RecordingDiagnostic] = {}
+        self._diagnostics_lock = Lock()
         self._retention_lock = RLock()
 
     @property
     def diagnostics(self) -> tuple[RecordingDiagnostic, ...]:
-        return tuple(self._diagnostics)
+        with self._diagnostics_lock:
+            return tuple(self._diagnostics.values())
 
     def apply_cache_settings(self, directory: Path | None, max_bytes: int | None) -> None:
         # 同一次读取或写入固定使用一组目录与容量。切换设置无需等待磁盘操作。
@@ -371,7 +375,7 @@ class VoiceRecordingStore:
             if candidate.name.startswith(".staging-"):
                 continue
             if candidate.is_symlink() or not candidate.is_dir():
-                self._report(candidate.name, character_dir.name, "AUDIO_RECORDING_INVALID")
+                self._report(candidate.name, character_dir.name, "录音目录无效或指向符号链接")
                 continue
             if committed and candidate == committed.directory:
                 if committed.character_id == expected_character_id:
@@ -399,10 +403,12 @@ class VoiceRecordingStore:
                 raise ValueError("recording identity mismatch")
             if expected_character_id is not None and record.character_id != expected_character_id:
                 return None
+            character_hint = record.character_id
             _validate_wav(audio_path)
             return record
-        except (OSError, ValueError, TypeError, json.JSONDecodeError, wave.Error, VoiceRecordingError):
-            self._report(recording_id, character_hint, "AUDIO_RECORDING_INVALID")
+        except (OSError, ValueError, TypeError, RecursionError, wave.Error, VoiceRecordingError) as error:
+            cause = error.__cause__ or error
+            self._report(recording_id, character_hint, safe_diagnostic_text(cause) or type(cause).__name__)
             return None
 
     def _prune_records(
@@ -443,11 +449,22 @@ class VoiceRecordingStore:
             total -= record.byte_length
         return tuple(removed)
 
-    def _report(self, recording_id: str, character_id: str, code: str) -> None:
-        item = RecordingDiagnostic(recording_id, character_id, code)
-        self._diagnostics.append(item)
+    def _report(self, recording_id: str, character_id: str, reason: str) -> None:
+        item = RecordingDiagnostic(recording_id, character_id, "AUDIO_RECORDING_INVALID", reason)
+        key = character_id, recording_id
+        # 空闲补齐反复扫描同一目录，每条录音只保留最近一次异常。
+        with self._diagnostics_lock:
+            if self._diagnostics.get(key) == item:
+                return
+            self._diagnostics[key] = item
         if self._diagnostic_sink is not None:
-            self._diagnostic_sink(item)
+            try:
+                self._diagnostic_sink(item)
+            except Exception as error:
+                logging.getLogger(__name__).warning(
+                    "录音诊断上报失败 recording_id=%s error=%s",
+                    safe_diagnostic_text(recording_id), safe_diagnostic_text(error),
+                )
 
 
 def _record_from_json(data: Any, directory: Path, byte_length: int) -> VoiceRecording:
