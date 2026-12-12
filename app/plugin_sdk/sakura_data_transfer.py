@@ -9,7 +9,8 @@ import sqlite3
 from contextlib import closing, contextmanager
 from uuid import uuid4
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
+from urllib.parse import quote
 
 
 def read_archive(path, *, kind, provider, character_id, identity_path=None, preview=False):
@@ -30,14 +31,19 @@ def read_archive(path, *, kind, provider, character_id, identity_path=None, prev
     return data
 
 
-def sqlite_file_uri(path: Path, *, mode: str) -> str:
-    """按现有文件方式打开 SQLite，保留 Windows 长路径与 UNC 路径。"""
-    resolved = str(path.resolve())
-    if resolved.startswith("\\\\?\\UNC\\"):
-        resolved = "\\\\" + resolved[8:]
-    elif resolved.startswith("\\\\?\\"):
-        resolved = resolved[4:]
-    return f"{Path(resolved).as_uri()}?mode={mode}"
+def sqlite_file_uri(path: PurePath, *, mode: str) -> str:
+    """把绝对路径转为 SQLite 文件 URI，保留路径中的特殊字符。"""
+    if isinstance(path, PureWindowsPath):
+        name = path.as_posix()
+        if name[:8].upper() == "//?/UNC/":
+            name = "//" + name[8:]
+        else:
+            name = name.removeprefix("//?/")
+        if name.startswith("//"):
+            # SQLite 默认只接受空主机名或 localhost。共享名必须是路径的一部分。
+            return f"file://{quote(name)}?mode={mode}"
+        path = PureWindowsPath(name)
+    return f"{path.as_uri()}?mode={mode}"
 
 
 @contextmanager
@@ -46,7 +52,7 @@ def _identity_database(path, *, preview):
         if not path.exists():
             yield None
             return
-        database = sqlite3.connect(sqlite_file_uri(path, mode="ro"), uri=True)
+        database = sqlite3.connect(sqlite_file_uri(path.resolve(), mode="ro"), uri=True)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         database = sqlite3.connect(path)

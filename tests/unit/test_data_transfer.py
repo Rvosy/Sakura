@@ -1,10 +1,13 @@
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import PureWindowsPath
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
 from app.core_host.history import HistoryBoundary
-from app.plugin_sdk.sakura_data_transfer import read_archive, write_archive
+from app.plugin_sdk.sakura_data_transfer import read_archive, sqlite_file_uri, write_archive
 from app.storage.paths import StoragePaths
 from app.storage.timeline import NewTimelineEntry, TimelineDataError, TimelineKind, TimelineStore, timeline_record
 
@@ -23,6 +26,29 @@ def history(root):
     boundary = HistoryBoundary("gen", root,
         character_provider=lambda: "sakura")
     return store, boundary
+
+
+@pytest.mark.parametrize("base,expected", [
+    (r"\\server\share", "//server/share"),
+    (r"\\?\UNC\server\share", "//server/share"),
+    (r"\\?\C:\Sakura", "/C:/Sakura"),
+    (r"C:\Sakura", "/C:/Sakura"),
+])
+def test_windows_sqlite_uri_keeps_share_in_path_and_escapes_filename(base, expected):
+    name = "聊天 #1%23.sqlite3"
+    uri = urlsplit(sqlite_file_uri(PureWindowsPath(base) / name, mode="rw"))
+    assert uri.scheme == "file" and not uri.netloc and not uri.fragment
+    assert unquote(uri.path) == f"{expected}/{name}"
+    assert uri.query == "mode=rw"
+
+
+def test_special_characters_reach_the_same_database_in_read_only_mode(tmp_path):
+    store, _ = history(tmp_path / "聊天 #1%23")
+    store.append(entry("original", "2026-10-20T08:00:00+08:00"))
+    with closing(sqlite3.connect(sqlite_file_uri(store.path.resolve(), mode="ro"), uri=True)) as reader:
+        assert reader.execute("SELECT entry_id FROM timeline_entries").fetchall() == [("original",)]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.execute("CREATE TABLE additional (id INTEGER)")
 
 
 def test_history_date_range_covers_all_records_of_current_character(tmp_path):

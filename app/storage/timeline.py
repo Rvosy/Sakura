@@ -591,7 +591,7 @@ class TimelineStore:
             except OSError as exc:
                 raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
         try:
-            uri = sqlite_file_uri(self.path, mode="rw")
+            uri = sqlite_file_uri(self.path.resolve(), mode="rw")
             with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
                 connection.execute("BEGIN" if mode == "read" else "BEGIN IMMEDIATE")
                 if create:
