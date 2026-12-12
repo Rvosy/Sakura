@@ -64,6 +64,7 @@ function normalizedSegments(reply) {
       .map((segment, segmentIndex) => segment && typeof segment === "object" ?
         Object.freeze({
           segmentIndex,
+          ...(reply.historyEntryId ? { historyEntryId: reply.historyEntryId } : {}),
           text: typeof segment.text === "string" ? segment.text : "",
           translation: typeof segment.translation === "string" ? segment.translation : "",
           tone: typeof segment.tone === "string" ? segment.tone : "calm",

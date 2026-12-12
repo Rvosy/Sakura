@@ -217,7 +217,7 @@ class Provider:
                 return provider_failure('TTS_CHARACTER_CONFIG_INVALID', error)
             allocation = self.artifacts.allocate({'mediaType': 'audio/wav', 'suffix': '.wav'})
             job_id = 'job_' + uuid.uuid4().hex
-            job = {'state': 'running', 'cancel': threading.Event(), 'allocation': allocation, 'released': False,
+            job = {'state': 'running', 'cancel': threading.Event(), 'done': threading.Event(), 'allocation': allocation, 'released': False,
                    'queued_at': time.monotonic()}
             self.jobs[job_id] = job
             self.executor.submit(self._synthesize, job, request, voice)
@@ -272,10 +272,19 @@ class Provider:
                 self.error = str(error)
         finally:
             with self.lock:
+                job['done'].set()
                 if self.active is job:
                     self.active = None
                 if job['state'] != 'succeeded':
                     self._release(job)
+
+    def wait(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+        if job is None:
+            return {'state': 'failed', 'errorCode': 'TTS_JOB_NOT_FOUND'}
+        job['done'].wait()
+        return self.poll(job_id)
 
     def poll(self, job_id):
         with self.lock:
@@ -303,6 +312,8 @@ class Provider:
             if job is None or job['state'] != 'running':
                 return False
             job['cancel'].set()
+            job['state'] = 'cancelled'
+            job['done'].set()
             if self.active is job:
                 self.runtime.stop()
             return True
@@ -321,6 +332,8 @@ class Provider:
         for job in self.jobs.values():
             if job['state'] == 'running':
                 job['cancel'].set()
+                job['state'] = 'cancelled'
+                job['done'].set()
         if self.wake is not None:
             self.wake.set()
 
@@ -341,7 +354,7 @@ class SakuraTTSPlugin:
     def setup(self, context):
         provider = Provider(context)
         context.effect(provider.close)
-        context.provide(SERVICE_KEY, provider, exports=('status', 'warmup', 'begin', 'poll', 'cancel'))
+        context.provide(SERVICE_KEY, provider, exports=('status', 'warmup', 'begin', 'poll', 'wait', 'cancel'))
         provider.hub.registerProvider({'providerId': PROVIDER_ID, 'serviceKey': SERVICE_KEY, 'label': 'SakuraTTS'})
         context.effect(lambda: provider.hub.unregisterProvider(PROVIDER_ID, SERVICE_KEY))
         context.config.on_change(provider.reconfigure)

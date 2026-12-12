@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { validateComposerToolsSnapshot } from "../chat/composer-tool-dock.js";
+import { normalizeComposerToolsSnapshot } from "../chat/composer-tool-dock.js";
 
 function snapshot(tools = []) {
   return { schemaVersion: 1, coreGenerationId: "generation-a", tools };
@@ -20,17 +20,13 @@ function tool(overrides = {}) {
   };
 }
 
-test("composer tool snapshots reject markup icons, duplicate ids, and private fields", () => {
-  assert.throws(
-    () => validateComposerToolsSnapshot(snapshot([tool({ icon: "<svg>" })])),
-    /COMPOSER_TOOLS_RESPONSE_INVALID/,
-  );
-  assert.throws(
-    () => validateComposerToolsSnapshot(snapshot([tool(), tool()])),
-    /COMPOSER_TOOLS_RESPONSE_INVALID/,
-  );
-  assert.throws(
-    () => validateComposerToolsSnapshot(snapshot([tool({ callbackHandle: "private" })])),
-    /COMPOSER_TOOLS_RESPONSE_INVALID/,
-  );
+test("composer keeps usable tools in extended and partially damaged lists", () => {
+  const label = "长".repeat(100);
+  const { tools } = normalizeComposerToolsSnapshot(snapshot([
+    null, tool({ icon: "<svg>", callbackHandle: "private", label }), tool(),
+    { id: "note", label: "记事", icon: "note" }, { id: "missing-label" },
+  ]));
+  assert.deepEqual(tools.map(item => [item.id, item.icon, item.label]),
+    [["com.example.tools:browser", "sparkles", label], ["note", "sticky-note", "记事"]]);
+  assert.equal(tools[0].callbackHandle, undefined);
 });

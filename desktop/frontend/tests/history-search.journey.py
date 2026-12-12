@@ -47,7 +47,7 @@ def run():
                 entry("other", base, "其他角色的春天", "other"),
             ])
             current = ["sakura"]
-            boundary = HistoryBoundary("generation", "credential", root, character_provider=lambda: current[0])
+            boundary = HistoryBoundary("generation", root, character_provider=lambda: current[0])
 
             def invoke(_source, command, args=None):
                 if command == "history_bootstrap":

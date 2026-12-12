@@ -18,7 +18,6 @@ def read_exact(size: int) -> bytes:
     return bytes(data)
 
 
-read_exact(16)
 blocked = Path("phase.txt").read_text()
 while True:
     size = struct.unpack(">I", read_exact(4))[0]
@@ -32,7 +31,7 @@ while True:
     ]
     response = {
         **{key: request[key] for key in (
-            "protocolMajor", "protocolMinor", "generationId", "generationCredential", "id", "name"
+            "protocolMajor", "protocolMinor", "generationId", "id", "name"
         )},
         "kind": "response", "ok": True,
         "payload": {

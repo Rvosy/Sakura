@@ -40,7 +40,7 @@ def test_management_keeps_all_installed_plugins_visible(tmp_path: Path, mode: st
         set_enabled=lambda *_args: {"plugins": plugins, "applicationState": "applied"},
     )
     boundary = PluginSettingsBoundary(
-        "generation", "credential", tmp_path,
+        "generation", tmp_path,
         application_provider=lambda: None if mode in {"starting", "initialization_failed"} else application,
         initialization_failed=lambda: mode == "initialization_failed",
     )
@@ -85,7 +85,7 @@ class Plugin:
     try:
         host.start()
         assert host.wait_until_loaded(timeout=5)
-        boundary = PluginSettingsBoundary("settings-contract", "a" * 32, roots, application_provider=lambda: host)
+        boundary = PluginSettingsBoundary("settings-contract", roots, application_provider=lambda: host)
         plugins = {item["pluginId"]: item for item in boundary.snapshot()["plugins"]}
         assert all(item["state"] == "active" for item in plugins.values()), plugins
         assert plugins["fixture.mixed"]["name"] == "中" * 120
@@ -196,7 +196,7 @@ class Plugin:
     try:
         host.start()
         assert host.wait_until_loaded(timeout=5)
-        boundary = PluginSettingsBoundary("settings-action-contract", "a" * 32, roots, application_provider=lambda: host)
+        boundary = PluginSettingsBoundary("settings-action-contract", roots, application_provider=lambda: host)
         request = {"pluginId": "fixture.action", "sectionId": "general", "actionId": "refresh", "values": {}}
         for change, expected in [
             ({"actionId": "unknown"}, "SETTINGS_ACTION_INVALID"),
@@ -283,7 +283,7 @@ def test_registered_sections_remain_visible_beyond_old_snapshot_limits(tmp_path)
     application = PluginApplicationHost(tmp_path, "sections", ToolRegistry())
     try:
         application.start()
-        boundary = PluginSettingsBoundary("sections", "a" * 32, tmp_path, application_provider=lambda: application)
+        boundary = PluginSettingsBoundary("sections", tmp_path, application_provider=lambda: application)
         plugin, = boundary.snapshot()["plugins"]
         assert {section["sectionId"] for section in plugin["sections"]} == {f"section{index}" for index in range(40)}
     finally:

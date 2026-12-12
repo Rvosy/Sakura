@@ -50,6 +50,10 @@ def diagnostic_secret_scope():
         _SECRETS.reset(token)
 
 
+def current_diagnostic_secrets() -> tuple[str, ...]:
+    return tuple(_SECRETS.get() or ())
+
+
 def register_diagnostic_secret(value: str) -> None:
     current = _SECRETS.get()
     if current is not None and value:

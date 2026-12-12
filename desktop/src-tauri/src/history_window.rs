@@ -1,3 +1,4 @@
+use crate::shell_lifecycle::CoreCommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::webview::Color;
@@ -33,6 +34,8 @@ pub struct HistoryPage {
     pub core_generation_id: String,
     pub character_id: String,
     pub total_count: u64,
+    #[serde(default)]
+    pub cursor_reset: bool,
     pub entries: Vec<HistoryEntry>,
     pub before_cursor: Option<String>,
     pub after_cursor: Option<String>,
@@ -98,7 +101,7 @@ pub(crate) struct HistoryBootstrap {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HistoryPageRequest {
     core_generation_id: String,
     character_id: String,
@@ -112,7 +115,7 @@ pub(crate) struct HistoryPageRequest {
 async fn request_history_page(
     handle: shell_lifecycle::ShellLifecycleHandle,
     request: &HistoryPageRequest,
-) -> Result<HistoryPage, String> {
+) -> Result<HistoryPage, CoreCommandError> {
     let response = dispatch_settings_request(
         handle,
         None,
@@ -129,7 +132,7 @@ async fn request_history_page(
     )
     .await?;
     serde_json::from_value(settings_response_payload(response)?).map_err(|source_error| {
-        crate::runtime_log::diagnostic_error("HISTORY_RESPONSE_INVALID", source_error)
+        crate::runtime_log::diagnostic_error("HISTORY_RESPONSE_INVALID", source_error).into()
     })
 }
 
@@ -164,25 +167,25 @@ pub(crate) async fn history_page(
     request: HistoryPageRequest,
     lifecycle: State<'_, ShellLifecycleState>,
     resources: State<'_, character_presentation::CharacterPresentationState>,
-) -> Result<HistoryPage, String> {
+) -> Result<HistoryPage, CoreCommandError> {
     validate_history_window(&window)?;
     let presentation = load_current_character_presentation(&lifecycle, &resources)?;
     if presentation.presentation.generation_id != request.core_generation_id
         || presentation.presentation.character_id != request.character_id
     {
-        return Err("HISTORY_IDENTITY_MISMATCH".to_string());
+        return Err("HISTORY_IDENTITY_MISMATCH".into());
     }
     let page = request_history_page(settings_core_handle(&lifecycle)?, &request).await?;
     if page.core_generation_id != request.core_generation_id
         || page.character_id != request.character_id
     {
-        return Err("HISTORY_IDENTITY_MISMATCH".to_string());
+        return Err("HISTORY_IDENTITY_MISMATCH".into());
     }
     Ok(page)
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HistoryRecordRequest {
     core_generation_id: String,
     character_id: String,
@@ -190,7 +193,7 @@ pub(crate) struct HistoryRecordRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HistoryImageRequest {
     core_generation_id: String,
     character_id: String,
@@ -205,13 +208,13 @@ pub(crate) async fn history_image(
     request: HistoryImageRequest,
     lifecycle: State<'_, ShellLifecycleState>,
     resources: State<'_, character_presentation::CharacterPresentationState>,
-) -> Result<tauri::ipc::Response, String> {
+) -> Result<tauri::ipc::Response, CoreCommandError> {
     validate_history_window(&window)?;
     let presentation = load_current_character_presentation(&lifecycle, &resources)?;
     if presentation.presentation.generation_id != request.core_generation_id
         || presentation.presentation.character_id != request.character_id
     {
-        return Err("HISTORY_IDENTITY_MISMATCH".to_string());
+        return Err("HISTORY_IDENTITY_MISMATCH".into());
     }
     let response = dispatch_settings_request(
         settings_core_handle(&lifecycle)?,
@@ -237,7 +240,7 @@ pub(crate) async fn history_image(
     if current.presentation.generation_id != request.core_generation_id
         || current.presentation.character_id != request.character_id
     {
-        return Err("HISTORY_IDENTITY_MISMATCH".to_string());
+        return Err("HISTORY_IDENTITY_MISMATCH".into());
     }
     Ok(tauri::ipc::Response::new(bytes))
 }
@@ -248,13 +251,13 @@ pub(crate) async fn history_open_record(
     request: HistoryRecordRequest,
     lifecycle: State<'_, ShellLifecycleState>,
     resources: State<'_, character_presentation::CharacterPresentationState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     validate_history_window(&window)?;
     let presentation = load_current_character_presentation(&lifecycle, &resources)?;
     if presentation.presentation.generation_id != request.core_generation_id
         || presentation.presentation.character_id != request.character_id
     {
-        return Err("HISTORY_IDENTITY_MISMATCH".to_string());
+        return Err("HISTORY_IDENTITY_MISMATCH".into());
     }
     let response = dispatch_settings_request(
         settings_core_handle(&lifecycle)?,
@@ -279,7 +282,7 @@ pub(crate) async fn history_dates(
     window: WebviewWindow,
     payload: Value,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     validate_history_window(&window)?;
     let response = dispatch_settings_request(
         settings_core_handle(&lifecycle)?,
@@ -296,7 +299,7 @@ pub(crate) async fn history_transfer(
     window: WebviewWindow,
     payload: Value,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     validate_history_window(&window)?;
     let response = dispatch_settings_request(
         settings_core_handle(&lifecycle)?,

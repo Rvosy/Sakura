@@ -320,7 +320,7 @@ def test_tool_call_roundtrip_preserves_arguments_and_provider_metadata(monkeypat
     turn = client.complete_with_tools("system", messages, tools=[tool])
     assert len(turn.tool_calls) == 1
     assert (turn.tool_calls[0].id, turn.tool_calls[0].name, turn.tool_calls[0].arguments) == ("call_1", "echo_tool", {"value": "ok"})
-    messages.extend([turn.message, {"role": "tool", "tool_call_id": turn.tool_calls[0].id, "content": "ok"}])
+    messages.extend([turn.message, {"role": "tool", "tool_call_id": turn.tool_calls[0].id, "name": turn.tool_calls[0].name, "content": "ok"}])
     final = client.complete_with_tools("system", messages, tools=[tool])
 
     assert final.content == "done"
@@ -328,7 +328,7 @@ def test_tool_call_roundtrip_preserves_arguments_and_provider_metadata(monkeypat
     assert received[0]["tools"] == [tool]
     assert received[0]["tool_choice"] == "auto"
     assert received[1]["messages"][-2]["tool_calls"] == [call]
-    assert received[1]["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+    assert received[1]["messages"][-1] == {"role": "tool", "tool_call_id": "call_1", "name": "echo_tool", "content": "ok"}
 
 
 def test_complete_with_tools_parses_pseudo_tool_call_json_content(monkeypatch):
@@ -349,13 +349,21 @@ def test_complete_with_tools_parses_pseudo_tool_call_json_content(monkeypatch):
     assert turn.message["tool_calls"][0]["id"] == turn.tool_calls[0].id
 
 
-def test_complete_with_tools_ignores_plain_json_reply_without_tool_call(monkeypatch):
+@pytest.mark.parametrize("content,names", [
+    ('{"segments":[]}', []),
+    ('{"tool":"echo","parameters":{}}', []),
+    ('{"name":"echo"}', ["echo"]),
+    ('[{"name":"echo"}]', ["echo"]),
+    ('{"name":"other","arguments":{}}', ["echo"]),
+])
+def test_complete_with_tools_ignores_plain_json_reply_without_tool_call(monkeypatch, content, names):
     mock_http(monkeypatch, lambda _: httpx.Response(200, json={"choices": [{"message": {
-        "role": "assistant", "content": '{"segments":[]}',
+        "role": "assistant", "content": content,
     }}]}))
     client = AssistantModelClient(DialogueSettings(model="model"), model_client=LocalModelClient())
-    turn = client.complete_with_tools("system", [{"role": "user", "content": "hello"}])
-    assert turn.content == '{"segments":[]}'
+    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}} for name in names]
+    turn = client.complete_with_tools("system", [{"role": "user", "content": "hello"}], tools=tools)
+    assert turn.content == content
     assert turn.tool_calls == []
 
 

@@ -177,9 +177,11 @@ class ScreenAwarenessRuntime:
 
     def close(self):
         self._stop.set()
-        self._clear(cancel=True)
-        if self._worker is not None and self._worker is not threading.current_thread():
-            self._worker.join(timeout=0.5)
+        try:
+            self._clear(cancel=True)
+        finally:
+            if self._worker is not None and self._worker is not threading.current_thread():
+                self._worker.join()
 
 
 class ScreenAwarenessPlugin:

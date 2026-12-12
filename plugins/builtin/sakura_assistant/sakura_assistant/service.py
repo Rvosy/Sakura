@@ -5,6 +5,7 @@ import base64
 import json
 import re
 import threading
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -278,7 +279,7 @@ class AssistantPlugin:
                     failures.append(("trace", error))
                 finally:
                     operation.trace = None
-            if operation.output is not None:
+            if operation.output is not None and "artifactId" in operation.output:
                 try:
                     self.context.get("sakura.host.artifacts").release_received(operation.output["artifactId"])
                 except Exception as error:
@@ -301,13 +302,13 @@ class AssistantPlugin:
                 event="assistant.resource.close_failed", severity="error")
 
     def _read_input(self, operation):
+        request = operation.descriptor["input"]
+        if isinstance(request, Mapping) and "artifactId" not in request:
+            return request
         artifacts = self.context.get("sakura.host.artifacts")
-        descriptor = artifacts.resolve(operation.descriptor["input"]["artifactId"])
+        descriptor = artifacts.resolve(request["artifactId"])
         try:
-            payload = Path(descriptor["path"]).read_bytes()
-            if len(payload) != descriptor["byteLength"]:
-                raise AssistantError("ASSISTANT_INPUT_INVALID")
-            return json.loads(payload)
+            return json.loads(Path(descriptor["path"]).read_bytes())
         finally:
             artifacts.release_received(descriptor["artifactId"])
 
@@ -321,10 +322,7 @@ class AssistantPlugin:
                 from .theme import generate_theme
                 colors = generate_theme(self.context, request, cancel_checker=operation.check)
                 operation.check()
-                artifacts = self.context.get("sakura.host.artifacts")
-                allocation = artifacts.allocate({"mediaType": "application/json", "suffix": ".json"})
-                Path(allocation["path"]).write_text(json.dumps(colors), encoding="utf-8")
-                operation.output = artifacts.commit(allocation["artifactId"])
+                operation.output = colors
                 return
             chat, vision = self._settings(request["session"])
             bindings = request["session"].get("modelBindings", {})
@@ -341,8 +339,8 @@ class AssistantPlugin:
             trace = operation.trace = self.trace
             character = request["session"]["character"]
             def adapter(model):
-                description = model.description
                 settings = DialogueSettings(model=model.reference["modelId"],
+                    supports_tools=model.description.get("supportsTools"),
                     temperature=self.generation.get("temperature"), top_p=self.generation.get("top_p"), max_tokens=self.generation.get("max_tokens"),
                     context_window_tokens=self.context_window_tokens or 32768, context_window_source="user" if self.context_window_tokens else "fallback")
                 return AssistantModelClient(settings, model, agent_trace_recorder=trace)
@@ -371,7 +369,7 @@ class AssistantPlugin:
                     result = runtime.handle_event(AgentEvent(type=value["type"], payload=value["payload"]),
                         cancel_checker=operation.check, progress_callback=progress)
                 else:
-                    history = PagedHistory(self.context.get("sakura.host.timeline"), character["id"], request["historyCursor"], datetime.fromisoformat(request["historyNow"]), artifacts=self.context.get("sakura.host.artifacts"), history_token=request["historyToken"], cancel_checker=operation.check)
+                    history = PagedHistory(self.context.get("sakura.host.timeline"), character["id"], request["historyCursor"], datetime.fromisoformat(request["historyNow"]), cancel_checker=operation.check)
                     runtime.context_orchestrator.history = history
                     attachment = request.get("attachment")
                     message = {"role": "user", "content": request["message"]}
@@ -387,10 +385,7 @@ class AssistantPlugin:
                     result = runtime.handle_user_message([*history.proactive_messages(), message], cancel_checker=operation.check, progress_callback=progress)
                 operation.check()
                 payload = {"reply": asdict(result.reply), "actions": [asdict(action) for action in result.actions], "visual_observation": result.visual_observation}
-                artifacts = self.context.get("sakura.host.artifacts")
-                allocation = artifacts.allocate({"mediaType": "application/json", "suffix": ".json"})
-                Path(allocation["path"]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-                operation.output = artifacts.commit(allocation["artifactId"])
+                operation.output = payload
         except BaseException as error:
             operation.error = error
         finally:
@@ -412,11 +407,14 @@ class AssistantPlugin:
             for operation in operations:
                 operation.cancelled.set()
                 operation.release_status = "cancelled"
+            self.changed.notify_all()
         for operation in operations:
-            if operation.worker is not None:
-                operation.worker.join(timeout=0.5)
-        if any(operation.worker and operation.worker.is_alive() for operation in operations):
-            raise AssistantError("ASSISTANT_CLEANUP_PENDING")
+            if operation.worker is not None and operation.worker is not threading.current_thread():
+                operation.worker.join()
+        with self.changed:
+            remaining = tuple(op for op in self.operations.values() if op.state != "running")
+        for operation in remaining:
+            self._dispose(operation)
 
 
 def classify_failure(error):

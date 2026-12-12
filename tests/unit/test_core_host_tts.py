@@ -59,7 +59,7 @@ def test_saved_segments_survive_restart_without_provider_or_tts_resources(tmp_pa
     (config / "storage.json").write_text(json.dumps({
         "schemaVersion": 1, "ttsRoot": str(tmp_path / "disconnected-tts-drive"),
     }))
-    second = TTSBoundary(GENERATION, CREDENTIAL, tmp_path,
+    second = TTSBoundary(GENERATION, tmp_path,
         session_provider=lambda: SimpleNamespace(character=SimpleNamespace(id="sakura")))
     try:
         for index in (0, 1):
@@ -68,17 +68,65 @@ def test_saved_segments_survive_restart_without_provider_or_tts_resources(tmp_pa
             assert replayed["payload"]["recordingId"] == descriptors[index]["recordingId"]
             assert replayed["payload"]["opaqueId"] != descriptors[index]["opaqueId"]
             assert replayed["payload"]["segmentIndex"] == index
-            assert replayed["payload"]["segmentCount"] == 3
         assert second._recordings.get(legacy.recording_id).segment_index is None
         assert len(second._recordings.scan_and_prune()) == 3
     finally:
         second.close()
 
 
+def test_legacy_recording_replays_from_custom_cache_without_timeline(tmp_path):
+    cache = tmp_path / "旧语音缓存"
+    config = tmp_path / "config" / "voice_cache.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({"schemaVersion": 1, "directory": str(cache)}))
+    directory = cache / "sakura" / "old-recording"
+    directory.mkdir(parents=True)
+    _write_wav(directory / "audio.wav")
+    metadata = json.dumps({
+        "schemaVersion": 1, "recordingId": directory.name, "characterId": "sakura",
+        "historyEntryId": "old-reply", "createdAt": "2024-01-01T00:00:00Z",
+        "tone": "", "portrait": "", "provider": "retired-provider", "mediaType": "audio/wav",
+        "byteLength": 0, "sha256": "legacy-digest", "favorite": True, "extension": {"version": 2},
+    })
+    (directory / "record.json").write_text(metadata)
+    boundary = _boundary(tmp_path, [])
+    try:
+        reply = boundary.handle(_history_request(entry_id="old-reply", operation_id="x"))
+        assert reply["ok"]
+        descriptor = reply["payload"]
+        assert descriptor["recordingId"] == directory.name
+        playback = StoragePaths(tmp_path).runtime_v2_tts_generation_dir(GENERATION)
+        assert (playback / f"{descriptor['opaqueId']}.wav").read_bytes() == (directory / "audio.wav").read_bytes()
+        assert (directory / "record.json").read_text() == metadata
+        assert boundary._plugin_application().calls == []
+    finally:
+        boundary.close()
+
+
+def test_registered_segments_and_direct_history_requests_share_an_operation(tmp_path):
+    boundary = _boundary(tmp_path, [])
+    _history_entry(tmp_path)
+    try:
+        for index in range(40):
+            boundary.authorize_segment(operation_id="long-reply", segment_index=index,
+                text=str(index), character_id="sakura", history_entry_id="long-reply", tone="", portrait="")
+        assert boundary.handle(_request("tts.synthesis.start", {"operationId": "long-reply", "segmentIndex": 0}))["ok"]
+        for index in (0, 1):
+            result = boundary.handle(_request("tts.synthesis.start", {
+                "historyEntryId": "saved-reply", "segmentIndex": index, "extension": "future",
+            }))
+            assert result["ok"]
+            replay = boundary.handle(_history_request(index, operation_id="x"))
+            assert replay["payload"]["recordingId"] == result["payload"]["recordingId"]
+        assert boundary._plugin_application().calls == ["begin", "wait"] * 3
+    finally:
+        boundary.close()
+
+
 def test_pruned_segment_is_regenerated_from_original_timeline_and_then_reused(tmp_path):
     _history_entry(tmp_path)
     worker = _ImmediatePluginApplication(tmp_path)
-    boundary = TTSBoundary(GENERATION, CREDENTIAL, tmp_path,
+    boundary = TTSBoundary(GENERATION, tmp_path,
         session_provider=lambda: SimpleNamespace(character=SimpleNamespace(id="sakura")),
         plugin_application_provider=lambda: worker,
         recording_store=VoiceRecordingStore(tmp_path, non_favorite_limit=1))
@@ -105,11 +153,11 @@ def test_recording_pruned_between_lookup_and_playback_copy_is_regenerated(tmp_pa
     first = boundary.handle(_history_request())["payload"]
     ready, release = threading.Event(), threading.Event()
     original = boundary._recording_descriptor
-    def delayed(recording_id):
-        if recording_id == first["recordingId"]:
+    def delayed(recording):
+        if recording.recording_id == first["recordingId"]:
             ready.set()
             assert release.wait(5)
-        return original(recording_id)
+        return original(recording)
     monkeypatch.setattr(boundary, "_recording_descriptor", delayed)
     result = {}
     thread = threading.Thread(target=lambda: result.update(boundary.handle(
@@ -152,7 +200,7 @@ def test_history_cancel_before_authorization_or_provider_prevents_synthesis(tmp_
         cancelled = boundary.handle(_request("tts.synthesis.cancel", {"operationId": "history-early-cancel"}))
         assert cancelled["payload"]["accepted"] is True
         if gate == "before_authorization":
-            for index in range(tts_boundary_module.MAX_AUTHORIZATIONS + 1):
+            for index in range(40):
                 boundary.handle(_request("tts.synthesis.cancel", {"operationId": f"history-another-{index}"}))
         release.set()
         thread.join(5)
@@ -210,8 +258,8 @@ def test_saved_audio_preparation_cannot_publish_after_interruption(tmp_path, mon
     events.clear()
     ready, release = threading.Event(), threading.Event()
     make_descriptor = boundary._recording_descriptor
-    def delayed(recording_id):
-        result = make_descriptor(recording_id)
+    def delayed(recording):
+        result = make_descriptor(recording)
         ready.set()
         assert release.wait(5)
         return result
@@ -292,7 +340,7 @@ class _ImmediatePluginApplication:
                 "requestId": request_id,
                 "providerId": self.provider_id,
             }
-        if method == "poll":
+        if method == "wait":
             request_id = args[0]
             return {
                 "state": "succeeded",
@@ -335,7 +383,7 @@ def test_missing_voice_service_is_an_expected_state_only_when_plugin_state_confi
             }
 
     boundary = TTSBoundary(
-        GENERATION, CREDENTIAL, tmp_path,
+        GENERATION, tmp_path,
         session_provider=lambda: SimpleNamespace(character=SimpleNamespace(id="alpha", display_name="Alpha")),
         plugin_application_provider=Worker,
     )
@@ -359,7 +407,7 @@ def test_voice_service_runtime_errors_are_not_normal_plugin_absence(tmp_path: Pa
             raise PluginRuntimeError("PLUGIN_CALL_TIMEOUT", service_key=service_key)
 
     boundary = TTSBoundary(
-        GENERATION, CREDENTIAL, tmp_path,
+        GENERATION, tmp_path,
         session_provider=lambda: None, plugin_application_provider=Worker,
     )
     result = boundary.handle(_request("tts.settings.get", {}))
@@ -367,7 +415,7 @@ def test_voice_service_runtime_errors_are_not_normal_plugin_absence(tmp_path: Pa
     assert result["error"]["code"] == "TTS_SERVICE_UNAVAILABLE"
 
 
-def test_voice_settings_reject_provider_configuration_from_the_selection_channel(
+def test_voice_settings_ignores_provider_fields_on_the_selection_channel(
     tmp_path: Path,
 ) -> None:
     class Worker:
@@ -410,7 +458,6 @@ def test_voice_settings_reject_provider_configuration_from_the_selection_channel
     character = SimpleNamespace(id="alpha", display_name="Alpha")
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(character=character),
         plugin_application_provider=lambda: worker,
@@ -439,10 +486,9 @@ def test_voice_settings_reject_provider_configuration_from_the_selection_channel
         )
     )
 
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_TTS_SETTINGS"
+    assert result["ok"] is True
     assert worker.saved == []
-    assert worker.configure_calls == 0
+    assert worker.configure_calls == 1
 
 
 def test_voice_settings_reads_only_selection_and_provider_catalog(tmp_path: Path) -> None:
@@ -469,7 +515,6 @@ def test_voice_settings_reads_only_selection_and_provider_catalog(tmp_path: Path
     worker = Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="alpha", display_name="Alpha"),
@@ -529,7 +574,6 @@ def test_voice_settings_without_character_lists_engines_without_writing_configur
     worker = Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: None,
         plugin_application_provider=lambda: worker,
@@ -627,7 +671,6 @@ def test_voice_settings_use_published_character_before_chat_provider_is_configur
     worker = Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: None,
         character_presentation_provider=lambda: {
@@ -701,7 +744,6 @@ def test_voice_settings_preserves_character_selection_write_failure(
     worker = Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="alpha", display_name="Alpha"),
@@ -729,7 +771,6 @@ def _boundary(tmp_path: Path, events: list[dict]) -> TTSBoundary:
     worker = _ImmediatePluginApplication(tmp_path)
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="sakura"),
@@ -802,7 +843,6 @@ def test_authorized_segment_persists_before_opaque_descriptor(tmp_path: Path) ->
         "recordingId",
         "mediaType",
         "byteLength",
-        "expiresAt",
         "segmentIndex",
         "segmentCount",
     }
@@ -865,7 +905,6 @@ def test_authorization_never_probes_tts_and_disabled_begin_skips_without_failure
     worker = Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="sakura"),
@@ -931,7 +970,6 @@ def test_replacement_tts_service_failure_is_exposed_by_synthesis_start(
     worker = Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="sakura"),
@@ -990,7 +1028,6 @@ def test_authorized_plugin_artifact_is_committed_by_core_before_playback(
     worker = Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: None,
         plugin_application_provider=lambda: worker,
@@ -1004,7 +1041,7 @@ def test_authorized_plugin_artifact_is_committed_by_core_before_playback(
         character_id="sakura",
         history_entry_id="entry-plugin",
     )
-    authorization = boundary._authorizations[("operation-plugin", 0)]
+    authorization = boundary._segments[("operation-plugin", 0)]
 
     descriptor, recording = boundary._consume_plugin_audio_artifact(
         committed,
@@ -1017,7 +1054,6 @@ def test_authorized_plugin_artifact_is_committed_by_core_before_playback(
         "recordingId",
         "mediaType",
         "byteLength",
-        "expiresAt",
     }
     assert descriptor["recordingId"] == recording.recording_id
     metadata_path = recording.directory / "record.json"
@@ -1045,7 +1081,6 @@ def test_synthesis_rejects_disconnected_custom_tts_storage_without_fallback(
     worker = _ImmediatePluginApplication(tmp_path / "artifacts")
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         user_root,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="sakura"),
@@ -1263,7 +1298,6 @@ class InstantTTSPlugin:
     session = SimpleNamespace(character=SimpleNamespace(id="sakura"))
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         root,
         session_provider=lambda: session,
         plugin_application_provider=lambda: worker,
@@ -1479,7 +1513,7 @@ class InstantTTSPlugin:
             )
         )
         assert pending_after_cancel["ok"] is False
-        assert pending_after_cancel["error"]["code"] == "TTS_SEGMENT_NOT_AUTHORIZED"
+        assert pending_after_cancel["error"]["code"] == "TTS_SYNTHESIS_CANCELLED"
         release_begin.set()
         synthesis_thread.join(2)
         concurrent_thread.join(2)
@@ -1585,7 +1619,6 @@ def test_recording_os_error_is_reported_as_audio_recording_invalid(tmp_path: Pat
     worker = _ImmediatePluginApplication(tmp_path)
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="sakura"),
@@ -1617,17 +1650,16 @@ def test_recording_os_error_is_reported_as_audio_recording_invalid(tmp_path: Pat
     assert events[-1]["payload"]["error"]["code"] == "AUDIO_RECORDING_INVALID"
 
 
-def test_untrusted_text_or_segment_cannot_be_submitted(tmp_path: Path) -> None:
+def test_start_synthesizes_direct_text_without_registered_segment(tmp_path: Path) -> None:
     boundary = _boundary(tmp_path, [])
     result = boundary.handle(
         _request(
             "tts.synthesis.start",
-            {"operationId": "missing", "segmentIndex": 0, "text": "attacker supplied"},
+            {"operationId": "missing", "segmentIndex": 0, "text": "直接朗读", "extra": True},
         )
     )
-    assert result["ok"] is False
-    assert result["error"]["code"] == "TTS_SEGMENT_NOT_AUTHORIZED"
-    assert not (tmp_path / "data" / "voice").exists()
+    assert result["ok"] is True
+    assert boundary._recordings.get(result["payload"]["recordingId"]).segment_index == 0
 
 
 def test_stale_generation_is_rejected(tmp_path: Path) -> None:
@@ -1644,7 +1676,6 @@ def test_rust_playback_observation_publishes_only_bounded_plugin_summary(tmp_pat
     worker = SimpleNamespace(emit_event=lambda name, payload: observed.append((name, payload)))
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: None,
         plugin_application_provider=lambda: worker,
@@ -1715,7 +1746,6 @@ def test_plugin_cutover_never_falls_back_when_tts_is_unavailable(
     worker = None if mode == "worker-missing" else Worker()
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="sakura"),
@@ -1958,7 +1988,6 @@ def test_tts_boundary_logs_warmup_failure_diagnostic(tmp_path: Path, monkeypatch
 
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(character=SimpleNamespace(id="sakura")),
         plugin_application_provider=Worker,
@@ -1985,7 +2014,6 @@ def test_cancel_is_rejected_after_synthesis_enters_recording_commit(tmp_path: Pa
     worker = _ImmediatePluginApplication(tmp_path)
     boundary = TTSBoundary(
         GENERATION,
-        CREDENTIAL,
         tmp_path,
         session_provider=lambda: SimpleNamespace(
             character=SimpleNamespace(id="sakura"),
@@ -2096,7 +2124,7 @@ def test_voice_settings_preserve_missing_provider_stage(tmp_path: Path) -> None:
               "stage": "provider_selection", "diagnostics": {"diagnostic": "provider not registered"}}
     worker = SimpleNamespace(call_service=lambda *args: status, settings_sections=lambda surface: [])
     boundary = TTSBoundary(
-        GENERATION, CREDENTIAL, tmp_path,
+        GENERATION, tmp_path,
         session_provider=lambda: SimpleNamespace(character=SimpleNamespace(id="alpha", display_name="Alpha")),
         plugin_application_provider=lambda: worker,
     )

@@ -81,7 +81,7 @@ def test_incompatible_plugin_cannot_install_or_load(tmp_path, current, minimum, 
 def test_marketplace_checks_host_version_before_downloading(tmp_path, manifest, allowed):
     from app.core_host.plugin_settings import PluginSettingsBoundary
     roots = _roots(tmp_path, "1.3.6")
-    boundary = PluginSettingsBoundary("generation", "credential", roots)
+    boundary = PluginSettingsBoundary("generation", roots)
     result = boundary.handle({
         "generationId": "generation", "generationCredential": "credential",
         "name": "plugins.marketplace.check", "payload": manifest,

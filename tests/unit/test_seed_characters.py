@@ -153,7 +153,7 @@ def test_deleted_seed_stays_removed_after_restart_without_blocking_new_imports(
         distribution / "base_charaters" / "Navi" / "navi.card.char", "navi"
     )
     import_seed_characters(distribution, user, issue_sink=_silent)
-    boundary = CharacterSettingsBoundary("generation", "a" * 32, user)
+    boundary = CharacterSettingsBoundary("generation", user)
 
     deleted = boundary.delete_archive("navi")
 
@@ -169,7 +169,7 @@ def test_deleted_seed_stays_removed_after_restart_without_blocking_new_imports(
     assert [item.character_id for item in imported] == ["other"]
     assert import_seed_characters(distribution, user, issue_sink=_silent) == ()
 
-    restarted_boundary = CharacterSettingsBoundary("next-generation", "b" * 32, user)
+    restarted_boundary = CharacterSettingsBoundary("next-generation", user)
     restarted_boundary.import_archive(str(archive))
     assert set(CharacterRegistry(user).profiles) == {"navi", "other"}
     assert import_seed_characters(distribution, user, issue_sink=_silent) == ()

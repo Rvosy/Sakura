@@ -317,7 +317,7 @@ def test_v110_role_imports_spine_publishes_and_keeps_selection_after_restart(spi
     try:
         application.bind_character_presentation("alice")
         assert application.visual_presentation()["visual"]["resourceId"] == "portrait-default"
-        boundary = CharacterStudioBoundary("upgrade", "c", roots.user_root,
+        boundary = CharacterStudioBoundary("upgrade", roots.user_root,
                                            plugin_application_provider=lambda: application)
         request = boundary._dispatch
         request("studio.character.open", {"characterId": "alice"})
@@ -331,7 +331,7 @@ def test_v110_role_imports_spine_publishes_and_keeps_selection_after_restart(spi
         assert saved["voice"] == manifest["voice"]
         assert saved["extensions"]["example.private"] == {"keep": True}
         assert (package / "card.md").read_text(encoding="utf-8") == "原来的角色人格"
-        settings = CharacterSettingsBoundary("upgrade", "c", roots.user_root,
+        settings = CharacterSettingsBoundary("upgrade", roots.user_root,
                                              plugin_application_provider=lambda: application)
         assert all(item["reasonCode"] == "READY" for item in settings.visual_snapshot("alice")["resources"])
         assert settings.select("alice", {"alice": resource_id})["changePlan"] == "visual_rebind"
@@ -351,7 +351,7 @@ def test_v110_role_imports_spine_publishes_and_keeps_selection_after_restart(spi
         assert result.reason_code == "READY"
         assert result.control["state"] == {"skin": "smile"}
         assert result.control["actions"] == [{"animation": "wave"}]
-        settings = CharacterSettingsBoundary("restarted", "c", roots.user_root,
+        settings = CharacterSettingsBoundary("restarted", roots.user_root,
                                              plugin_application_provider=lambda: restarted)
         settings.select("alice", {"alice": "portrait-default"})
         assert restarted.visual_presentation()["visual"]["resourceId"] == "portrait-default"

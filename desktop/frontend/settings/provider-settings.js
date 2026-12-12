@@ -7,6 +7,30 @@ export function createProviderSettingsFeature({ document, onDirty, onError, invo
   showPage = () => {}, focusSelect = select => select?.focus() }) {
   const container = document.getElementById("modelSlots");
   const warnings = document.getElementById("modelSelectionWarnings");
+  const alert = document.getElementById("providerSlotAlert");
+  let providersVisible = Boolean(document.getElementById("page-providers")?.classList.contains("is-active"));
+  let warningCount = 0;
+  let warningsOpen = false;
+  function syncWarnings() {
+    if (!warningCount || !providersVisible) warningsOpen = false;
+    alert.hidden = !providersVisible || !warningCount;
+    alert.lastElementChild.textContent = `${warningCount} 项模型引用失效`;
+    alert.setAttribute("aria-expanded", String(warningsOpen));
+    warnings.hidden = !warningsOpen;
+  }
+  const toggleWarnings = () => { warningsOpen = !warningsOpen; syncWarnings(); };
+  const dismissWarnings = event => {
+    if (!warningsOpen) return;
+    if (event.type === "keydown") {
+      if (event.key !== "Escape") return;
+      alert.focus();
+    } else if (warnings.contains(event.target) || alert.contains(event.target)) return;
+    warningsOpen = false;
+    syncWarnings();
+  };
+  alert.addEventListener("click", toggleWarnings);
+  document.addEventListener("pointerdown", dismissWarnings);
+  document.addEventListener("keydown", dismissWarnings);
   let snapshot = null;
   let selections = {};
   let disposed = false;
@@ -41,7 +65,8 @@ export function createProviderSettingsFeature({ document, onDirty, onError, invo
   function render() {
     if (!container || !snapshot || disposed) return;
     container.textContent = "";
-    if (warnings) { warnings.textContent = ""; warnings.hidden = true; }
+    warningCount = 0;
+    warnings.textContent = "";
     if (snapshot.configuration_issue) {
       const issue = document.createElement("p"); issue.className = "error"; issue.setAttribute("role", "alert");
       issue.textContent = snapshot.configuration_issue.message; container.append(issue);
@@ -115,8 +140,8 @@ export function createProviderSettingsFeature({ document, onDirty, onError, invo
         model.setAttribute("aria-describedby", hint.id);
         model.setAttribute("aria-invalid", "true");
         controls.append(hint);
-        if (issue.type === "reference" && warnings) {
-          warnings.hidden = false;
+        if (issue.type === "reference") {
+          warningCount++;
           const warning = document.createElement("div"); warning.className = "model-selection-warning";
           const message = document.createElement("p"); message.textContent = issue.message;
           const action = document.createElement("button"); action.type = "button";
@@ -127,8 +152,11 @@ export function createProviderSettingsFeature({ document, onDirty, onError, invo
       }
       row.append(label, controls); container.append(row); enhanceSelect(provider); enhanceSelect(model);
     }
+    syncWarnings();
   }
-  return Object.freeze({ initialize: () => controller.refreshCurrent(), save: controller.save, validate: controller.validate, isDirty: controller.isDirty,
+  return Object.freeze({
+    getModelSlots: () => (snapshot?.model_slots || []).map(slot => ({ ...slot, selection: selections[slot.identity] })),
+    initialize: () => controller.refreshCurrent(), save: controller.save, validate: controller.validate, isDirty: controller.isDirty,
     refreshChoices: render,
     handleValidationError(error) {
       if (!(error instanceof ModelSelectionError) || disposed) return false;
@@ -138,7 +166,20 @@ export function createProviderSettingsFeature({ document, onDirty, onError, invo
     },
     refreshCurrent: controller.refreshCurrent, rebindIdentity: controller.rebindIdentity,
     hasModelSettings: pluginId => Boolean(snapshot?.model_slots.some(slot => slot.ownerId === pluginId)),
-    onPageChanged(page) { if (page === "model" && !revealingSlot && !controller.isDirty()) controller.refreshCurrent({ preserveDraft: true }).catch(onError); },
-    dispose() { disposed = true; controller.dispose(); if (warnings) { warnings.textContent = ""; warnings.hidden = true; } },
+    onPageChanged(page) {
+      providersVisible = page === "providers";
+      syncWarnings();
+      if (page === "model" && !revealingSlot && !controller.isDirty()) controller.refreshCurrent({ preserveDraft: true }).catch(onError);
+    },
+    dispose() {
+      disposed = true;
+      controller.dispose();
+      warningCount = 0;
+      syncWarnings();
+      warnings.textContent = "";
+      alert.removeEventListener("click", toggleWarnings);
+      document.removeEventListener("pointerdown", dismissWarnings);
+      document.removeEventListener("keydown", dismissWarnings);
+    },
   });
 }

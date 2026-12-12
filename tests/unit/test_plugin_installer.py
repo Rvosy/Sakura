@@ -279,7 +279,6 @@ def _plugin_boundary(app_root: Path, worker: _BoundaryWorker):
 
     return PluginSettingsBoundary(
         "generation-local-install",
-        "credential",
         app_root,
         application_provider=lambda: worker,
     )

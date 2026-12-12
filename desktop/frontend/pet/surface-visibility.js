@@ -1,3 +1,5 @@
+import { settingBoolean, clampSetting } from "../core/setting-values.js";
+
 export const SURFACE_VISIBILITY_FADE_MS = 220;
 export const SURFACE_HOVER_EXIT_GRACE_MS = 80;
 
@@ -46,18 +48,9 @@ export function createSurfaceHoverProbe({
 }
 
 export function validateBubbleAutoHideSettings(values) {
-  if (
-    !values
-    || typeof values !== "object"
-    || Array.isArray(values)
-    || typeof values.autoHideEnabled !== "boolean"
-    || !Number.isSafeInteger(values.autoHideDelaySeconds)
-    || values.autoHideDelaySeconds < 1
-    || values.autoHideDelaySeconds > 120
-  ) throw new Error("invalid bubble auto-hide settings");
   return Object.freeze({
-    autoHideEnabled: values.autoHideEnabled,
-    autoHideDelaySeconds: values.autoHideDelaySeconds,
+    autoHideEnabled: settingBoolean(values?.autoHideEnabled, true),
+    autoHideDelaySeconds: clampSetting(values?.autoHideDelaySeconds, [1, 120, 5]),
   });
 }
 

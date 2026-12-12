@@ -85,7 +85,7 @@ export function createTtsController({ invoke, listen, errorText, onDiagnostic = 
   }
 
   function errorCode(error, fallback) {
-    return String(error?.message || error || fallback).split("|")[0];
+    return String(error?.code || error?.message || error || fallback).split(/[:\n]/, 1)[0];
   }
 
   async function prepare(current, index) {
@@ -95,7 +95,7 @@ export function createTtsController({ invoke, listen, errorText, onDiagnostic = 
       const descriptor = await invoke(current.history ? "tts_prepare_history_segment" : "tts_prepare_segment", { payload: {
         operationId: current.operationId,
         segmentIndex: segment.segmentIndex ?? index,
-        ...(current.history ? { historyEntryId: segment.historyEntryId } : {}),
+        ...(segment.historyEntryId ? { historyEntryId: segment.historyEntryId } : {}),
       } });
       if (!isCurrent(current) || current.silent) return null;
       return descriptor;

@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { applyBootstrapPetLayout, applyPetLayout, computePetLayout, validateLayoutContract } from "../pet/layout.js";
+import { applyBootstrapPetLayout, applyPetLayout, computePetLayout } from "../pet/layout.js";
 
-const contract = validateLayoutContract(
-  JSON.parse(await readFile(new URL("../pet/layout-contract.json", import.meta.url), "utf8")),
-);
+const contract = JSON.parse(await readFile(new URL("../pet/layout-contract.json", import.meta.url), "utf8"));
 
 test("expanded layout limits preserve requested positions with a full-height composer", () => {
   for (const offset of [-400, -300, 0, 300, 400]) {

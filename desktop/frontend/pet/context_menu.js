@@ -27,14 +27,11 @@ export function clampMenuPosition(clientX, clientY, menuWidth, menuHeight, viewp
 }
 
 export function validateProductMenuManifest(value) {
-  if (!value || value.schemaVersion !== 1 || !Array.isArray(value.availableActions) || !Array.isArray(value.checkedActions)) {
-    throw new Error("PRODUCT_MENU_MANIFEST_INVALID");
-  }
-  const availableActions = value.availableActions.filter(
+  const availableActions = (Array.isArray(value?.availableActions) ? value.availableActions : []).filter(
     (action, index, actions) =>
       typeof action === "string" && KNOWN_ACTIONS.includes(action) && actions.indexOf(action) === index,
   );
-  const checkedActions = value.checkedActions.filter(
+  const checkedActions = (Array.isArray(value?.checkedActions) ? value.checkedActions : []).filter(
     (action, index, actions) =>
       typeof action === "string" && availableActions.includes(action) && actions.indexOf(action) === index,
   );
@@ -43,7 +40,7 @@ export function validateProductMenuManifest(value) {
     availableActions: Object.freeze(availableActions),
     checkedActions: Object.freeze(checkedActions),
     unavailableReason:
-      typeof value.unavailableReason === "string" && value.unavailableReason.trim()
+      typeof value?.unavailableReason === "string" && value.unavailableReason.trim()
         ? value.unavailableReason
         : "此功能暂不可用",
   });

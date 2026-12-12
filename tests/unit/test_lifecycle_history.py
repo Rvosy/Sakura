@@ -37,12 +37,12 @@ def test_published_session_and_confirmed_app_exit_write_character_history(tmp_pa
         def close(self):
             pass
 
-    config = HostConfig(RuntimeRoots(tmp_path, tmp_path), "test-generation", "a" * 32)
+    config = HostConfig(RuntimeRoots(tmp_path, tmp_path), "test-generation")
     dispatcher = ControlDispatcher(config, initializer_factory=lambda *_: Initializer())
 
     def request(name, payload):
         return {"protocolMajor": 2, "protocolMinor": 1, "kind": "request",
-                "generationId": config.generation_id, "generationCredential": config.generation_credential,
+                "generationId": config.generation_id,
                 "id": name, "name": name, "payload": payload, "priority": "control"}
 
     try:
@@ -104,7 +104,7 @@ def test_visual_session_is_recorded_even_when_assistant_has_not_started(tmp_path
             release.set()
 
     monkeypatch.setattr("app.core_host.plugin_application.PluginApplicationHost", lambda *_, **__: Application())
-    controller = ReadinessController(HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation", "a" * 32))
+    controller = ReadinessController(HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation"))
     controller.enable_plugins()
     try:
         controller.begin({})

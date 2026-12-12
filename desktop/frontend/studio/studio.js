@@ -1,4 +1,5 @@
 import { createErrorDialog } from "../core/error-dialog.js";
+import { createToastNotifier } from "../core/toast.js";
 import { requirementSummary } from "../core/plugin-requirements.js";
 import { createVisualEditorHost, renderVisualThumbnail } from "./visual-editor-host.js";
 import { observeSelects } from "../settings/select-control.js";
@@ -164,25 +165,12 @@ function showError(error, title = "操作失败") {
   errorDialog.show({ title, error });
 }
 
-function notify(message, type = "info") {
-  if (type === "error") {
-    showError(message);
-    return;
-  }
-  const text = String(message || "").trim();
-  if (!text) {
-    return;
-  }
-  const stack = document.getElementById("toastStack");
-  const toast = document.createElement("div");
-  toast.className = `toast is-${type}`;
-  toast.textContent = text;
-  stack.append(toast);
-  window.setTimeout(() => {
-    toast.classList.add("is-leaving");
-    window.setTimeout(() => toast.remove(), 220);
-  }, 2600);
-}
+const notify = createToastNotifier({
+  document,
+  window,
+  getStack: () => document.getElementById("toastStack"),
+  onError: (message) => showError(message),
+});
 
 async function hostCall(method, params = {}) {
   if (method === "studio.pick_screen_color") {

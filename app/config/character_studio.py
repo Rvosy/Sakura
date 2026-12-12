@@ -1264,7 +1264,7 @@ class CharacterStudioService:
                 **diagnostic_attributes(
                     exc, reason_code="STUDIO_BACKUP_CLEANUP_FAILED", stage="backup_cleanup"
                 ),
-            })
+            }, severity="warning")
             result["message"] += "部分旧备份未能清理，下次保存时会重试。"
 
     @property

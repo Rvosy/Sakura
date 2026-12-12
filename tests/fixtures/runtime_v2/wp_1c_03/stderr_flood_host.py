@@ -36,7 +36,6 @@ def write_response(request: dict[str, object], payload: dict[str, object]) -> No
         "protocolMinor": 1,
         "kind": "response",
         "generationId": request["generationId"],
-        "generationCredential": request["generationCredential"],
         "id": request["id"],
         "name": request["name"],
         "payload": payload,
@@ -47,14 +46,13 @@ def write_response(request: dict[str, object], payload: dict[str, object]) -> No
     sys.stdout.buffer.flush()
 
 
-credential = read_exact(16).hex()
 hello = read_frame()
 os.write(2, "ordinary\n分片 UTF-8\n".encode("utf-8"))
 os.write(2, b"\xff\x00binary\n")
 os.write(
     2,
     (
-        f"credential={credential} token=private Authorization: Bearer private "
+        f"credential=fixture-secret token=private Authorization: Bearer private "
         "cookie=session content=user-chat\n"
     ).encode("utf-8"),
 )

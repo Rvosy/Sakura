@@ -16,7 +16,7 @@ def frontend(tmp_path):
                 "entry": "plugin:Plugin", "enabled": False, "provides": ["example.playback"],
                 "requires": [], "frontendModules": {"playback": "playback.mjs"}}
     (plugin / "plugin.yaml").write_text(yaml.safe_dump(manifest))
-    return PluginSettingsBoundary("g", "c", tmp_path), plugin, manifest
+    return PluginSettingsBoundary("g", tmp_path), plugin, manifest
 
 
 def test_installed_plugin_owns_module_even_when_service_is_disabled(frontend):
@@ -70,7 +70,7 @@ def test_active_service_owner_wins_over_an_installed_disabled_hub(frontend):
     (replacement / "playback.mjs").write_text("export const owner = 'replacement';")
     application = PluginRuntimeApplication(roots, "frontend-owner", ToolRegistry(),
         PluginInventory(roots).scan().runtime_specs)
-    boundary = PluginSettingsBoundary("frontend-owner", "credential", roots,
+    boundary = PluginSettingsBoundary("frontend-owner", roots,
         application_provider=lambda: application)
     try:
         application.start()

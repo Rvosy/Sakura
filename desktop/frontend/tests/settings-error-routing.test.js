@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createIcon } from "../core/icons.js";
 import { browserFixture } from "./fixtures/plugin-settings-fixture.js";
-import { createConnectionEditor } from "../../../plugins/builtin/sakura_model_openai_compatible/frontend/connections.js";
+import { createConnectionEditor } from "../settings/provider-editor.js";
 import { createCharacterVisualSettings } from "../settings/character-visual-settings.js";
 import { openDownloadSources } from "../settings/download-source-settings.js";
 
@@ -83,4 +83,66 @@ test("download source save failure leaves the editor open and forwards the origi
   assert.equal(dialog.open, true);
   assert.equal(save.disabled, false);
   assert.doesNotMatch(dialog.textContent, /DOWNLOAD_SOURCE_FIXTURE_FAILED/);
+});
+
+test("changing probe settings cancels discovery and preserves the saved-key action", async () => {
+  const { document, window } = browserFixture();
+  let profiles = [{ id: "local", alias: "Local", base_url: "https://example.test/v1",
+    configured: true, credential_action: "keep", api_key: "", models: ["first"] }];
+  let resolveProbe;
+  let cancelled = 0;
+  const errors = [];
+  const editor = createConnectionEditor({ document, window, read: () => profiles, write: value => { profiles = value; },
+    probe: () => new Promise(resolve => { resolveProbe = resolve; }), cancel: () => { cancelled++; },
+    onError: error => errors.push(error), notify() {} });
+  document.body.append(editor.element);
+  const click = label => editor.element.querySelectorAll("button").find(button => button.textContent === label).fire("click");
+  const fetching = click("获取模型列表");
+  const key = editor.element.querySelector('[data-provider-field="api_key"]');
+  key.value = "new-value";
+  await key.fire("input");
+  assert.equal(cancelled, 1);
+  assert.equal(profiles[0].credential_action, "replace");
+  key.value = "";
+  await key.fire("input");
+  assert.equal(profiles[0].credential_action, "keep");
+  resolveProbe({ models: ["stale"] });
+  await fetching;
+  assert.equal(document.querySelector(".model-picker-dialog"), null);
+  await click("清除凭据");
+  assert.equal(profiles[0].credential_action, "clear");
+  assert.equal(profiles[0].api_key, "");
+  assert.deepEqual(errors, []);
+  editor.dispose();
+});
+
+test("model test sends one warning toast and opens the original diagnostic from the model row", async () => {
+  const { document, window } = browserFixture();
+  const cases = [
+    [new Error("denied", { cause: { diagnostics: { http_status: 401 } } }), "测试失败 401"],
+    [new Error("MODEL_PROBE_FAILED: API HTTP 404: model retired"), "测试失败 404"],
+    [new Error("request expired", { cause: { code: "MODEL_READ_TIMEOUT" } }), "测试超时"],
+    [new Error("model-429 is unavailable"), "测试失败"],
+    [new Error("DNS lookup for timeout.example failed"), "测试失败"],
+  ];
+  let failure;
+  const reports = [], notices = [];
+  const editor = createConnectionEditor({ document, window,
+    read: () => [{ id: "local", alias: "Local", base_url: "https://example.test/v1", models: ["one"] }],
+    write() {}, cancel() {}, notify: (...args) => notices.push(args), probe: async () => { throw failure; },
+    onError: error => reports.push(error),
+  });
+  document.body.append(editor.element);
+  const header = editor.element.querySelector(".provider-detail-head");
+  const run = header.querySelectorAll("button").find(button => button.textContent === "测试连接");
+  for (const [error, label] of cases) {
+    failure = error;
+    await run.fire("click");
+    assert.deepEqual(notices.splice(0), [[label, "warning"]]);
+    assert.deepEqual(reports, []);
+    const details = editor.element.querySelectorAll("button").find(button => button.getAttribute("aria-label") === "one 测试失败，点击查看详情");
+    await details.fire("click");
+    assert.equal(reports.pop(), error);
+  }
+  editor.dispose();
 });

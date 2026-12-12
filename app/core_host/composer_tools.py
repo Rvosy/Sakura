@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -37,21 +36,14 @@ class ComposerToolsBoundary:
     def __init__(
         self,
         generation_id: str,
-        generation_credential: str,
         *,
         application_provider: Callable[[], object | None],
     ) -> None:
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._application_provider = application_provider
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
-        supplied = request.get("generationCredential")
-        if (
-            request.get("generationId") != self._generation_id
-            or not isinstance(supplied, str)
-            or not hmac.compare_digest(supplied, self._generation_credential)
-        ):
+        if request.get("generationId") != self._generation_id:
             raise RuntimeError("GENERATION_IDENTITY_MISMATCH")
         try:
             payload = request.get("payload")
@@ -81,14 +73,12 @@ class ComposerToolsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 payload=result,
             )
         except ComposerToolsError as error:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 error=error.public_error(),
             )
         except Exception as error:  # noqa: BLE001 - private failures stay behind the boundary
@@ -100,7 +90,6 @@ class ComposerToolsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 error=public.public_error(),
             )
 

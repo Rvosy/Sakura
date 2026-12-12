@@ -94,13 +94,13 @@ function fixture(settings = { autoHideEnabled: true, autoHideDelaySeconds: 5 }) 
   };
 }
 
-test("bubble settings are exact and bounded", () => {
+test("bubble settings normalize older values", () => {
   assert.deepEqual(
     validateBubbleAutoHideSettings({ autoHideEnabled: false, autoHideDelaySeconds: 120 }),
     { autoHideEnabled: false, autoHideDelaySeconds: 120 },
   );
-  assert.throws(() => validateBubbleAutoHideSettings({ autoHideEnabled: true, autoHideDelaySeconds: 0 }));
-  assert.throws(() => validateBubbleAutoHideSettings({ autoHideEnabled: 1, autoHideDelaySeconds: 5 }));
+  assert.equal(validateBubbleAutoHideSettings({ autoHideEnabled: true, autoHideDelaySeconds: 0 }).autoHideDelaySeconds, 1);
+  assert.equal(validateBubbleAutoHideSettings({ autoHideEnabled: 1, autoHideDelaySeconds: 5 }).autoHideEnabled, true);
 });
 
 test("surface hover handoff does not publish a false leave between overlapping controls", () => {

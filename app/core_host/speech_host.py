@@ -70,29 +70,24 @@ class SpeechHostService:
         if not isinstance(character_id, str):
             raise SpeechHostError("SPEECH_REQUEST_INVALID")
         options = {} if options is None else options
-        if (not isinstance(options, Mapping) or set(options) - {"background", "exportAudio"}
-                or any(type(value) is not bool for value in options.values())):
+        if (not isinstance(options, Mapping)
+                or any(type(options[k]) is not bool for k in ("background", "exportAudio") if k in options)):
             raise SpeechHostError("SPEECH_REQUEST_INVALID")
         background, export_audio = options.get("background", False), options.get("exportAudio", True)
         operation_id = "speech-" + uuid.uuid4().hex
         job_id = "speech-job-" + uuid.uuid4().hex
         with self._lock:
             boundary = self._boundary()
-            resolved_character = boundary.authorize_history_segment(
-                operation_id, history_entry_id, segment_index,
-                character_id=character_id.strip() or None, background=background,
-            )
-            job = _SpeechJob(owner, boundary, operation_id, resolved_character,
+            segment = boundary.history_segment(operation_id, character_id, history_entry_id, segment_index, background)
+            job = _SpeechJob(owner, boundary, operation_id, segment.character_id,
                              history_entry_id, segment_index)
-            try:
-                self._commit_scope(owner, lambda: self._jobs.__setitem__(job_id, job))
-            except Exception:
-                boundary.discard_speech(operation_id, segment_index)
-                raise
+            self._commit_scope(owner, lambda: self._jobs.__setitem__(job_id, job))
 
         def run() -> None:
             try:
-                recording = boundary.prepare_speech(operation_id, segment_index)
+                if job.cancelled:
+                    return
+                recording = boundary.prepare_speech(segment)
                 with self._lock:
                     if job.cancelled or self._closed or self._jobs.get(job_id) is not job:
                         raise SpeechHostError("TTS_SYNTHESIS_CANCELLED")
@@ -114,9 +109,14 @@ class SpeechHostService:
         except Exception as error:
             with self._lock:
                 self._jobs.pop(job_id, None)
-            boundary.discard_speech(operation_id, segment_index)
             raise SpeechHostError("SPEECH_START_FAILED") from error
         return {"jobId": job_id}
+
+    def wait(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._job(caller_identity(), job_id)
+        job.done.wait()
+        return self.poll(job_id)
 
     def poll(self, job_id: str) -> dict[str, Any]:
         with self._lock:
@@ -135,6 +135,8 @@ class SpeechHostService:
             job = self._job(caller_identity(), job_id)
             accepted = not job.cancelled
             self._cancel(job)
+        if accepted:
+            job.boundary.cancel_speech(job.operation_id)
         return {"accepted": accepted}
 
     def _job(self, owner: tuple[str, str], job_id: str) -> _SpeechJob:
@@ -145,7 +147,7 @@ class SpeechHostService:
 
     def _cancel(self, job: _SpeechJob) -> None:
         job.cancelled = True
-        job.boundary.cancel_speech(job.operation_id)
+        job.done.set()
         if job.result is not None and "artifact" in job.result:
             self._release_artifact(job.result["artifact"]["artifactId"])
             job.result = None
@@ -157,6 +159,8 @@ class SpeechHostService:
             for job in jobs:
                 self._cancel(job)
             self._revoke_exports(plugin_id)
+        for job in jobs:
+            job.boundary.cancel_speech(job.operation_id)
 
     def invalidate_session(self) -> None:
         with self._lock:
@@ -165,6 +169,8 @@ class SpeechHostService:
             for job in jobs:
                 self._cancel(job)
             self._revoke_exports()
+        for job in jobs:
+            job.boundary.cancel_speech(job.operation_id)
 
     @contextmanager
     def suspend_for_character_change(self):

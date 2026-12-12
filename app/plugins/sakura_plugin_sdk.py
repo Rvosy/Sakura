@@ -8,7 +8,6 @@ surface made visible inside every plugin process.
 from __future__ import annotations
 
 import json
-import itertools
 import math
 import re
 import os
@@ -24,21 +23,23 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Mapping, Sequence
 
 
-_PRIVATE = re.compile(r"authorization|cookie|credential|api.?key|secret|password|token|body|content|prompt|messages|payload|arguments|environment", re.I)
+_CREDENTIAL_KEY = re.compile(r"(?:api[_-]?key|authorization|cookie|password|secret(?:[_-]?(?:access[_-]?)?key)?|token|credentials?|private[_-]?key)$", re.I)
+_LOG_BYTES = 32 * 1024
 _SECRET = re.compile(r'''(?ix)
-    (\b(?:api[_-]?key|authorization|cookie|password|secret|(?:access[_-]?|refresh[_-]?)?token|credential)
+    (\b(?:api[_-]?key|authorization|cookie|password|secret(?:[_-]?key)?|(?:access[_-]?|refresh[_-]?)?token|credential)
     ["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}&]+)
     |(\bbearer\s+)[^\s,;}&]+|\bsk-[\w.-]{6,}
 ''')
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_DIAGNOSTIC_KEYS = frozenset({"diagnostic", "exception_chain", "exception_stack", "recovery_diagnostic"})
 
 
-def _diagnostic_text(value: str, maximum: int = 8192) -> str:
+def _diagnostic_text(value: str, maximum: int = 8192, *, strip: bool = True) -> str:
     text = _ANSI.sub("", value)
     text = _SECRET.sub(lambda m: (m[1] or m[2] or "") + "[REDACTED]", text)
-    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", text)
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text).replace("\r\n", "\n").strip()
+    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#\s@]+@", r"\1[REDACTED]@", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text).replace("\r\n", "\n")
+    if strip:
+        text = text.strip()
     if len(text) <= maximum:
         return text
     marker = f"\n[truncated: {len(text)} characters]\n"
@@ -51,69 +52,70 @@ def _diagnostic_text(value: str, maximum: int = 8192) -> str:
 def safe_text(value: str, maximum: int = 1024) -> str:
     value = _ANSI.sub("", value)
     value = _SECRET.sub(lambda m: (m[1] or m[2] or "") + "[REDACTED]", value)
-    value = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", value)
+    value = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#\s@]+@", r"\1[REDACTED]@", value)
     value = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", value).split())
     raw = value.encode("utf-8")
     return value if len(raw) <= maximum else raw[:maximum - 16].decode("utf-8", errors="ignore") + " [truncated]"
 
 
-def prepare_log_payload(message: object, fields: object = None) -> tuple[str, dict[str, object]]:
-    if not isinstance(message, str) or not message.strip():
-        raise ValueError("LOG_MESSAGE_INVALID")
-    if fields is not None and not isinstance(fields, Mapping):
-        raise ValueError("LOG_FIELDS_INVALID")
-    budget = 32
-    truncated = (fields or {}).get("record_truncated") is True
+def redact_log_payload(
+    message: object, fields: object = None, *, secrets: Iterable[str] = (),
+) -> tuple[str, dict[str, object]]:
+    """Prepare a JSON-safe local message and fields for the process boundary."""
+    secrets = (*secrets, *(v for k, v in os.environ.items() if v and _CREDENTIAL_KEY.search(k)))
+
+    def text(value: object) -> str:
+        try:
+            result = str(value)
+        except Exception:
+            result = type(value).__name__
+        for secret in secrets:
+            result = result.replace(secret, "[REDACTED]")
+        return _diagnostic_text(result, _LOG_BYTES, strip=False)
+
+    seen: set[int] = set()
 
     def visit(value: object, depth: int) -> object:
-        nonlocal budget, truncated
-        budget -= 1
-        if budget < 0 or depth > 3:
-            truncated = True
-            return "[truncated]"
-        if value is None or isinstance(value, bool):
-            return value
-        if isinstance(value, (int, float)):
-            if isinstance(value, int) and value.bit_length() > 64 or isinstance(value, float) and not math.isfinite(value):
-                return "[invalid number]"
-            return value
-        if isinstance(value, str):
-            return safe_text(value, 256)
-        if isinstance(value, Mapping):
-            result = {}
-            # Flat diagnostic metadata shares the total budget; the eight-item
-            # limit applies to nested collections, not the whole event.
-            limit = 32 if depth == 0 else 8
-            for key, child in itertools.islice(value.items(), limit + 1):
-                if len(result) >= limit or budget <= 0:
-                    truncated = True
-                    break
-                if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", key):
-                    truncated = True
-                    continue
-                result[key] = visit("[REDACTED]" if _PRIVATE.search(key) else child, depth + 1)
+        if isinstance(value, (Mapping, list, tuple)):
+            if depth >= 32 or id(value) in seen:
+                return "[truncated]"
+            seen.add(id(value))
+            if isinstance(value, Mapping):
+                result = {}
+                for raw_key, child in value.items():
+                    key = text(raw_key)
+                    if key in {"operation_id", "request_id", "action_id", "trace_id"} and (
+                        child is None or isinstance(child, str) and not child.strip()
+                    ):
+                        continue
+                    result[key] = "[REDACTED]" if _CREDENTIAL_KEY.search(key) else visit(child, depth + 1)
+            else:
+                result = [visit(child, depth + 1) for child in value]
+            seen.remove(id(value))
             return result
-        if isinstance(value, (list, tuple)):
-            if len(value) > 8:
-                truncated = True
-            return [visit(item, depth + 1) for item in value[:8]]
-        # Do not stringify arbitrary objects (exceptions can contain private data).
-        return "[unsupported]"
+        if isinstance(value, int):
+            try:
+                str(value)
+            except ValueError:
+                return f"[integer: {value.bit_length()} bits]"
+        if value is None or isinstance(value, (bool, int)):
+            return value
+        if isinstance(value, float) and math.isfinite(value):
+            return value
+        return text(value)
 
-    diagnostics = {key: _diagnostic_text(value, 4096 if key == "diagnostic" else 8192)
-                   for key, value in (fields or {}).items()
-                   if key in _DIAGNOSTIC_KEYS and isinstance(value, str)}
-    result = visit({key: value for key, value in (fields or {}).items()
-                    if key not in _DIAGNOSTIC_KEYS and key != "record_truncated"}, 0)
-    assert isinstance(result, dict)
-    if truncated:
-        result["record_truncated"] = True
-    while len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 1800:
-        result.pop("record_truncated", None)
-        result.pop(next(reversed(result)))
-        result["record_truncated"] = True
-    result.update(diagnostics)
-    return safe_text(message), result
+    result = visit(fields, 0) if isinstance(fields, Mapping) else {}
+    return text(message), result
+
+
+def prepare_log_payload(
+    message: object, fields: object = None, *, secrets: Iterable[str] = (),
+) -> tuple[str, dict[str, object]]:
+    message, result = redact_log_payload(message, fields, secrets=secrets)
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+    if len(encoded) > _LOG_BYTES:
+        result = {"record_truncated": True, "preview": encoded[:_LOG_BYTES // 2].decode("utf-8", "ignore")}
+    return message, result
 
 
 MAX_FRAME_BYTES = 1024 * 1024
@@ -220,7 +222,8 @@ def _exception_diagnostics(error: BaseException, *, secrets: Iterable[str] = (),
         tb = current.__traceback__
         while tb is not None:
             module = str(tb.tb_frame.f_globals.get("__name__", "unknown"))
-            frames.append(safe_text(_redact_known_secrets(f"  at {module}:{tb.tb_frame.f_code.co_name}:{tb.tb_lineno} ({tb.tb_frame.f_code.co_filename})", secrets), 256))
+            location = f"  at {module}:{tb.tb_frame.f_code.co_name}:{tb.tb_lineno} ({tb.tb_frame.f_code.co_filename})"
+            frames.append(_diagnostic_text(_redact_known_secrets(location, secrets)))
             tb = tb.tb_next
         stacks.append(chain[-1] + "\n" + "\n".join(frames[-32:]))
         cause = current.__cause__ if current.__cause__ is not None else (None if current.__suppress_context__ else current.__context__)
@@ -1136,16 +1139,16 @@ class _LoggingProxy:
         self._pending: deque[dict[str, object]] = deque()
         self._dropped = 0
         self._stopping = context._logging_closed
-        self._worker = threading.Thread(target=self._run, name="sakura-plugin-log", daemon=True)
-        if not self._stopping:
+        self._worker = None
+        if not self._stopping and not context.in_process:
+            self._worker = threading.Thread(target=self._run, name="sakura-plugin-log", daemon=True)
             try:
                 self._worker.start()
             except RuntimeError:
                 self._stopping = True
 
     def model_call(self, candidate: Mapping[str, Any]) -> object:
-        # This typed record is validated by Core, not the bounded free-form log
-        # sanitizer (which truncates mappings and redacts numeric token fields).
+        # Core validates the model metric against the telemetry schema.
         return self._enqueue("debug", "模型请求已结束", {"event": "model.call.metric", "modelCall": dict(candidate)})
 
     def debug(self, message: str, *, fields: Mapping[str, Any] | None = None) -> bool:
@@ -1171,6 +1174,15 @@ class _LoggingProxy:
             return False
 
     def _enqueue(self, severity: str, message: str, fields: Mapping[str, Any]) -> bool:
+        record = {"severity": severity, "message": message, "fields": fields}
+        if self._context.in_process:
+            if self._stopping:
+                return False
+            try:
+                result = self._context._remote_call("sakura.host.logging", "emit", [[record], 0])
+                return isinstance(result, Mapping) and result.get("accepted") is True
+            except Exception:
+                return False
         with self._condition:
             if self._stopping:
                 return False
@@ -1182,7 +1194,7 @@ class _LoggingProxy:
                 if victim is None:
                     return False
                 self._pending.remove(victim)
-            self._pending.append({"severity": severity, "message": message, "fields": fields})
+            self._pending.append(record)
             self._condition.notify()
         return True
 
@@ -1207,7 +1219,7 @@ class _LoggingProxy:
         with self._condition:
             self._stopping = True
             self._condition.notify()
-        if self._worker.ident is not None:
+        if self._worker is not None and self._worker.ident is not None:
             self._worker.join(timeout=0.3)
         with self._condition:
             self._pending.clear()
@@ -1569,7 +1581,9 @@ class PluginContext:
         data_dir: Path,
         remote_call: Callable[[str, str, Sequence[Any]], object],
         remote_request: Callable[[str, Mapping[str, Any]], object],
+        *, in_process: bool = False,
     ) -> None:
+        self.in_process = in_process
         self.plugin_id = plugin_id
         self._caller_id: ContextVar[str | None] = ContextVar("sakura_service_caller", default=None)
         self._caller_scope: ContextVar[str | None] = ContextVar("sakura_service_scope", default=None)

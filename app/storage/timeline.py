@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import math
 import re
 import secrets
 import sqlite3
@@ -16,7 +18,6 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 MAX_ID_CHARS = 128
 MAX_ORIGIN_CHARS = 64
 MAX_TEXT_CHARS = 64 * 1024
-MAX_SEGMENTS = 64
 MAX_PAYLOAD_BYTES = 256 * 1024
 MAX_TIMELINE_READ = 500
 _CURSOR_VERSION = 2
@@ -149,10 +150,13 @@ class TimelineStore:
             _validated_row(entry)
         with self._connect_existing() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            existing = [timeline_record(_entry_from_row(row)) for row in connection.execute(
+            existing = []
+            for row in connection.execute(
                 "SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json "
                 "FROM timeline_entries WHERE character_id = ?", (character_id,),
-            )]
+            ):
+                entry = _entry_from_row(row, archive=True)
+                existing.append(timeline_record(entry) if entry is not None else {"entry_id": row[1]})
             additions, counts = plan_merge(records, existing, key="entry_id")
             added_ids = {item["entry_id"] for item in additions}
             pending = [entry for entry in entries if entry.entry_id in added_ids]
@@ -287,7 +291,7 @@ class TimelineStore:
                 ).fetchall()
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
-        return [_entry_from_row(row) for row in rows]
+        return [entry for row in rows if (entry := _entry_from_row(row)) is not None]
 
     def read_turn_page(
         self,
@@ -371,7 +375,7 @@ class TimelineStore:
                     origin_filter = "candidate.origin = :origin"
                     if category == "observation":
                         origin_filter = """(candidate.origin = :origin OR (
-                            candidate.origin = 'host'
+                            candidate.origin = 'host' AND json_valid(candidate.payload_json)
                             AND json_type(candidate.payload_json, '$.sourcePluginId') = 'text'
                             AND length(json_extract(candidate.payload_json, '$.sourcePluginId')) > 0
                             AND json_type(candidate.payload_json, '$.visual.imageCount') = 'integer'
@@ -403,33 +407,43 @@ class TimelineStore:
                             AND (julianday(earlier.created_at), earlier.seq) < (julianday(head.created_at), head.seq)
                       )
                       AND {eligibility}
-                    ORDER BY julianday(head.created_at) DESC, head.seq DESC LIMIT :limit
+                    ORDER BY julianday(head.created_at) DESC, head.seq DESC
                     """,
                     {"character": character_id, "snapshot": high_water,
                      "before": before_seq,
-                     "limit": limit + 1, "kind": kind, "origin": origin, "cutoff": cutoff},
-                ).fetchall()
+                     "kind": kind, "origin": origin, "cutoff": cutoff},
+                )
                 turns: list[tuple[TimelineEntry, ...]] = []
                 used_bytes = 0
-                for turn_id, _seq, _entry_id in candidates[:limit]:
-                    turn = tuple(_entry_from_row(row) for row in connection.execute(
+                next_cursor = None
+                last_head = None
+                for turn_id, seq, entry_id in candidates:
+                    if len(turns) == limit:
+                        next_cursor = _encode_cursor(character_id, lineage, *last_head)
+                        break
+                    turn = []
+                    turn_bytes = 0
+                    for row in connection.execute(
                         """SELECT seq, entry_id, turn_id, character_id, kind, origin,
                                   created_at, payload_json
                            FROM timeline_entries
                            WHERE character_id = ? AND turn_id = ? AND seq <= ?
                            ORDER BY julianday(created_at), seq""",
                         (character_id, turn_id, high_water),
-                    ))
-                    turn_bytes = sum(_timeline_transfer_bytes(entry) for entry in turn)
+                    ):
+                        entry = _entry_from_row(row)
+                        if entry is not None:
+                            turn.append(entry)
+                            if max_bytes is not None:
+                                turn_bytes += _timeline_transfer_bytes(row[-1])
+                    if not turn:
+                        continue
                     if turns and max_bytes is not None and used_bytes + turn_bytes > max_bytes:
+                        next_cursor = _encode_cursor(character_id, lineage, *last_head)
                         break
-                    turns.append(turn)
+                    last_head = (seq, entry_id)
+                    turns.append(tuple(turn))
                     used_bytes += turn_bytes
-                next_cursor = (
-                    _encode_cursor(character_id, lineage, int(candidates[len(turns) - 1][1]),
-                                   str(candidates[len(turns) - 1][2]))
-                    if len(candidates) > len(turns) else None
-                )
                 return TimelineTurnPage(tuple(turns), next_cursor, snapshot_cursor)
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
@@ -474,7 +488,7 @@ class TimelineStore:
                         WHERE character_id = ?
                           AND kind = 'observation'
                           AND (origin = 'scheduled_screen' OR (
-                            origin = 'host'
+                            origin = 'host' AND json_valid(payload_json)
                             AND json_type(payload_json, '$.sourcePluginId') = 'text'
                             AND length(json_extract(payload_json, '$.sourcePluginId')) > 0
                             AND json_type(payload_json, '$.visual.imageCount') = 'integer'
@@ -509,7 +523,7 @@ class TimelineStore:
                 ).fetchall()
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
-        return [_entry_from_row(row) for row in rows]
+        return [entry for row in rows if (entry := _entry_from_row(row)) is not None]
 
     def latest_cursor(self, character_id: str) -> str:
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
@@ -555,11 +569,10 @@ class TimelineStore:
                     FROM timeline_entries
                     WHERE character_id = ?
                     ORDER BY seq DESC
-                    LIMIT ?
                     """,
-                    (character_id, limit),
+                    (character_id,),
                 )
-                entries_desc, _truncated = _bounded_entries(rows, limit, max_bytes=max_bytes)
+                entries_desc, _, _ = _bounded_entries(rows, limit, max_bytes=max_bytes)
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
         entries = list(reversed(entries_desc))
@@ -618,14 +631,14 @@ class TimelineStore:
                 scope_params: list[Any] = [character_id]
                 if query:
                     # 只搜索可阅读的正文与译文，标识、表情参数和插件元数据不参与匹配。
-                    scope += """ AND (kind != 'system' OR json_extract(payload_json, '$.eventType') IS NOT 'app.reconnected')
+                    scope += """ AND json_valid(payload_json) AND (kind != 'system' OR json_extract(payload_json, '$.eventType') IS NOT 'app.reconnected')
                         AND NOT (kind = 'observation' AND origin = 'manual_screen')
                         AND (
                             instr(lower(json_extract(payload_json, '$.text')), lower(?)) > 0
                             OR instr(lower(json_extract(payload_json, '$.activity.details')), lower(?)) > 0
                             OR EXISTS(SELECT 1 FROM json_each(payload_json, '$.segments')
-                                WHERE instr(lower(json_extract(value, '$.text')), lower(?)) > 0
-                                   OR instr(lower(json_extract(value, '$.translation')), lower(?)) > 0)
+                                WHERE type = 'object' AND (instr(lower(json_extract(value, '$.text')), lower(?)) > 0
+                                   OR instr(lower(json_extract(value, '$.translation')), lower(?)) > 0))
                         )"""
                     scope_params.extend([query] * 4)
                 total = int(
@@ -648,10 +661,10 @@ class TimelineStore:
                 rows = connection.execute(
                     "SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json "
                     "FROM timeline_entries WHERE " + where +
-                    f" ORDER BY julianday(created_at) {order}, seq {order} LIMIT ?",
-                    (*params, limit + 1),
+                    f" ORDER BY julianday(created_at) {order}, seq {order}",
+                    params,
                 )
-                entries, has_more = _bounded_entries(
+                entries, has_more, _ = _bounded_entries(
                     rows,
                     limit,
                     max_bytes=max_bytes,
@@ -713,17 +726,15 @@ class TimelineStore:
                     FROM timeline_entries
                     WHERE character_id = ? AND seq > ?
                     ORDER BY seq
-                    LIMIT ?
                     """,
-                    (character_id, seq, limit + 1),
+                    (character_id, seq),
                 )
-                entries, has_more = _bounded_entries(rows, limit, max_bytes=max_bytes)
+                entries, has_more, last_read = _bounded_entries(rows, limit, max_bytes=max_bytes)
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
-        if not entries:
+        if last_read is None:
             return [], cursor, False
-        latest = entries[-1]
-        next_cursor = _encode_cursor(character_id, lineage, latest.seq, latest.entry_id)
+        next_cursor = _encode_cursor(character_id, lineage, *last_read)
         return entries, next_cursor, has_more
 
     def assert_activated(self) -> None:
@@ -818,37 +829,28 @@ def _bounded_entries(
     limit: int,
     *,
     max_bytes: int | None,
-) -> tuple[list[TimelineEntry], bool]:
+) -> tuple[list[TimelineEntry], bool, tuple[int, str] | None]:
     entries: list[TimelineEntry] = []
+    last_read = None
     used = 0
     for row in rows:
-        if len(entries) >= limit:
-            return entries, True
         entry = _entry_from_row(row)
-        size = _timeline_transfer_bytes(entry)
+        if entry is None:
+            last_read = (row[0], row[1])
+            continue
+        if len(entries) >= limit:
+            return entries, True, last_read
+        size = _timeline_transfer_bytes(row[-1]) if max_bytes is not None else 0
         if entries and max_bytes is not None and used + size > max_bytes:
-            return entries, True
+            return entries, True, last_read
+        last_read = (entry.seq, entry.entry_id)
         entries.append(entry)
         used += size
-    return entries, False
+    return entries, False, last_read
 
 
-def _timeline_transfer_bytes(entry: TimelineEntry) -> int:
-    return len(
-        json.dumps(
-            {
-                "entryId": entry.entry_id,
-                "turnId": entry.turn_id,
-                "characterId": entry.character_id,
-                "kind": entry.kind.value,
-                "origin": entry.origin,
-                "createdAt": entry.created_at,
-                "payload": entry.payload,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ) + 32
+def _timeline_transfer_bytes(payload_json: str | bytes) -> int:
+    return len(payload_json.encode("utf-8") if isinstance(payload_json, str) else payload_json) + 128
 
 
 def _encode_cursor(character_id: str, lineage: int, seq: int, entry_id: str) -> str:
@@ -920,21 +922,18 @@ def _validated_row(entry: NewTimelineEntry) -> tuple[NewTimelineEntry, str]:
 
 
 def _validate_payload(kind: TimelineKind, payload: dict[str, Any]) -> None:
-    payload = {key: value for key, value in payload.items() if key != "imported"}
     if kind is TimelineKind.HUMAN:
-        _exact_keys(payload, {"text"})
         _bounded_text("text", payload.get("text"), MAX_TEXT_CHARS, allow_empty=True)
         return
     if kind is TimelineKind.ASSISTANT:
-        _exact_keys(payload, {"segments"})
         segments = payload.get("segments")
-        if not isinstance(segments, list) or not 1 <= len(segments) <= MAX_SEGMENTS:
+        if not isinstance(segments, list) or not segments:
             raise TimelineDataError("TIMELINE_SEGMENTS_INVALID")
         for segment in segments:
             if not isinstance(segment, dict):
                 raise TimelineDataError("TIMELINE_SEGMENT_INVALID")
             required = {"text", "translation", "tone", "portrait", "suppressTts"}
-            if not required <= set(segment) or set(segment) - required - {"control"}:
+            if not required <= segment.keys():
                 raise TimelineDataError("TIMELINE_SEGMENT_INVALID")
             if "control" in segment:
                 from app.plugin_sdk.sakura_visual_control import validate_visual_control
@@ -951,13 +950,10 @@ def _validate_payload(kind: TimelineKind, payload: dict[str, Any]) -> None:
                 raise TimelineDataError("TIMELINE_SEGMENT_INVALID")
         return
     if kind is TimelineKind.OBSERVATION:
-        allowed = {"text", "visual", "sourcePluginId", "sourcePluginName", "notificationKind"}
-        if not set(payload) <= allowed or "text" not in payload:
-            raise TimelineDataError("TIMELINE_PAYLOAD_SHAPE_INVALID")
         _bounded_text("text", payload.get("text"), MAX_TEXT_CHARS, allow_empty=True)
         if "sourcePluginName" in payload:
             _bounded_text("sourcePluginName", payload["sourcePluginName"], MAX_TEXT_CHARS)
-        if "notificationKind" in payload and payload["notificationKind"] != "update":
+        if "notificationKind" in payload and not isinstance(payload["notificationKind"], str):
             raise TimelineDataError("TIMELINE_PAYLOAD_SHAPE_INVALID")
         if "sourcePluginId" in payload:
             _bounded_text("sourcePluginId", payload["sourcePluginId"], 64)
@@ -966,9 +962,6 @@ def _validate_payload(kind: TimelineKind, payload: dict[str, Any]) -> None:
             _validate_visual_metadata(visual)
         return
     if kind is TimelineKind.SYSTEM:
-        allowed = {"text", "eventType", "activity"}
-        if not set(payload) <= allowed or "text" not in payload:
-            raise TimelineDataError("TIMELINE_PAYLOAD_SHAPE_INVALID")
         _bounded_text("text", payload.get("text"), MAX_TEXT_CHARS, allow_empty=True)
         if "eventType" in payload:
             _bounded_text("eventType", payload["eventType"], MAX_ORIGIN_CHARS)
@@ -976,9 +969,8 @@ def _validate_payload(kind: TimelineKind, payload: dict[str, Any]) -> None:
             activity = payload["activity"]
             if not isinstance(activity, dict):
                 raise TimelineDataError("TIMELINE_PAYLOAD_SHAPE_INVALID")
-            _exact_keys(activity, {"sourcePluginId", "recordId", "details", "actionLabel"})
             for key in ("sourcePluginId", "recordId", "details", "actionLabel"):
-                value = activity[key]
+                value = activity.get(key)
                 if not isinstance(value, str) or (key != "details" and not value.strip()):
                     raise TimelineDataError(f"TIMELINE_{key.upper()}_INVALID")
         return
@@ -986,21 +978,13 @@ def _validate_payload(kind: TimelineKind, payload: dict[str, Any]) -> None:
 
 
 def _validate_visual_metadata(value: Any) -> None:
-    if not isinstance(value, dict) or not set(value) <= {
-        "visualId",
-        "imageCount",
-        "capturedAt",
-        "analysisStatus",
-        "confidence",
-        "sensitiveRedacted",
-        "images",
-    }:
+    if not isinstance(value, dict):
         raise TimelineDataError("TIMELINE_VISUAL_INVALID")
     if "images" in value:
         if not isinstance(value["images"], list):
             raise TimelineDataError("TIMELINE_IMAGE_INVALID")
         for image in value["images"]:
-            if (not isinstance(image, dict) or set(image) != {"id", "mediaType", "width", "height"}
+            if (not isinstance(image, dict) or not {"id", "mediaType", "width", "height"} <= image.keys()
                     or not isinstance(image["id"], str) or re.fullmatch(r"[0-9a-f]{32}", image["id"]) is None
                     or not isinstance(image["mediaType"], str)
                     or re.fullmatch(r"image/[a-z0-9.+-]+", image["mediaType"]) is None
@@ -1012,7 +996,7 @@ def _validate_visual_metadata(value: Any) -> None:
             raise TimelineDataError("TIMELINE_VISUAL_INVALID")
     if "imageCount" in value:
         count = value["imageCount"]
-        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 64:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise TimelineDataError("TIMELINE_VISUAL_INVALID")
     if "capturedAt" in value:
         captured_at = _bounded_text("capturedAt", value["capturedAt"], MAX_ORIGIN_CHARS)
@@ -1022,7 +1006,7 @@ def _validate_visual_metadata(value: Any) -> None:
             raise TimelineDataError("TIMELINE_VISUAL_INVALID") from exc
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             raise TimelineDataError("TIMELINE_VISUAL_INVALID")
-    if "analysisStatus" in value and value["analysisStatus"] != "succeeded":
+    if "analysisStatus" in value and not isinstance(value["analysisStatus"], str):
         raise TimelineDataError("TIMELINE_VISUAL_INVALID")
     if "confidence" in value:
         confidence = value["confidence"]
@@ -1065,31 +1049,82 @@ def _assert_turn_ownership(
             raise TimelineDataError("TIMELINE_TURN_CHARACTER_MISMATCH")
 
 
-def _entry_from_row(row: sqlite3.Row | tuple[Any, ...]) -> TimelineEntry:
-    seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json = row
+def _entry_from_row(row: Sequence[Any], *, archive: bool = False) -> TimelineEntry | None:
+    seq, entry_id, turn_id, character_id, kind, origin, created_at, raw = row
     try:
-        parsed_kind = TimelineKind(kind)
-        payload = json.loads(payload_json)
-        if not isinstance(payload, dict):
-            raise TypeError
-        entry = NewTimelineEntry(
-            entry_id=entry_id,
-            turn_id=turn_id,
-            character_id=character_id,
-            kind=parsed_kind,
-            origin=origin,
-            created_at=created_at,
-            payload=payload,
-        )
-        _validated_row(entry)
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise TimelineDataError("TIMELINE_ROW_INVALID") from exc
-    return TimelineEntry(seq, entry_id, turn_id, character_id, parsed_kind, origin, created_at, payload)
+        kind = TimelineKind(kind)
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError(f"expected object, got {type(data).__name__}")
+    except (TypeError, ValueError, RecursionError):
+        logging.getLogger(__name__).warning("跳过损坏的时间线记录 entry_id=%s seq=%s", entry_id, seq, exc_info=True)
+        return None
+
+    payload = data if archive else _read_payload(kind, data)
+    return TimelineEntry(seq, entry_id, turn_id, character_id, kind, origin, created_at, payload)
 
 
-def _exact_keys(value: Mapping[str, Any], expected: set[str]) -> None:
-    if set(value) != expected:
-        raise TimelineDataError("TIMELINE_PAYLOAD_SHAPE_INVALID")
+def _read_payload(kind: TimelineKind, data: dict[str, Any]) -> dict[str, Any]:
+    payload = {"text": str(data.get("text") or "")}
+    if kind is TimelineKind.ASSISTANT:
+        segments = data.get("segments")
+        if not isinstance(segments, list):
+            segments = [payload]
+        payload = {"segments": [_read_segment(item) for item in segments if isinstance(item, dict)]}
+    elif kind is TimelineKind.OBSERVATION:
+        for key in ("sourcePluginId", "sourcePluginName"):
+            if isinstance(data.get(key), str):
+                payload[key] = data[key]
+        if data.get("notificationKind") == "update":
+            payload["notificationKind"] = "update"
+        visual = data.get("visual")
+        if isinstance(visual, dict):
+            metadata = {key: visual[key] for key in ("visualId", "capturedAt") if isinstance(visual.get(key), str)}
+            confidence = visual.get("confidence")
+            if type(confidence) is int or (type(confidence) is float and math.isfinite(confidence)):
+                metadata["confidence"] = max(0, min(confidence, 1))
+            if isinstance(visual.get("sensitiveRedacted"), bool):
+                metadata["sensitiveRedacted"] = visual["sensitiveRedacted"]
+            if type(visual.get("imageCount")) is int:
+                metadata["imageCount"] = max(0, visual["imageCount"])
+            if visual.get("analysisStatus") == "succeeded":
+                metadata["analysisStatus"] = "succeeded"
+            if isinstance(visual.get("images"), list):
+                metadata["images"] = []
+                for image in visual["images"]:
+                    image_id = image.get("id") if isinstance(image, dict) else None
+                    if not isinstance(image_id, str) or not re.fullmatch(r"[0-9a-f]{32}", image_id):
+                        continue
+                    reference = {"id": image_id}
+                    if isinstance(image.get("mediaType"), str):
+                        reference["mediaType"] = image["mediaType"]
+                    for key in ("width", "height"):
+                        if type(image.get(key)) is int:
+                            reference[key] = max(0, image[key])
+                    metadata["images"].append(reference)
+            payload["visual"] = metadata
+    elif kind is TimelineKind.SYSTEM:
+        if isinstance(data.get("eventType"), str):
+            payload["eventType"] = data["eventType"]
+        activity = data.get("activity")
+        if isinstance(activity, dict) and activity.get("sourcePluginId") and activity.get("recordId"):
+            payload["activity"] = {key: str(activity.get(key) or "") for key in
+                                   ("sourcePluginId", "recordId", "details", "actionLabel")}
+    if data.get("imported") is True:
+        payload["imported"] = True
+    return payload
+
+
+def _read_segment(segment: dict) -> dict:
+    item = {key: str(segment.get(key) or "") for key in ("text", "translation", "tone", "portrait")}
+    item["suppressTts"] = segment.get("suppressTts") is True
+    if "control" in segment:
+        from app.plugin_sdk.sakura_visual_control import validate_visual_control
+        try:
+            item["control"] = validate_visual_control(segment["control"])
+        except ValueError:
+            pass
+    return item
 
 
 def _bounded_text(

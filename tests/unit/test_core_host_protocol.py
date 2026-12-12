@@ -255,7 +255,7 @@ def test_wp_2_01_shared_envelopes_validate_in_python() -> None:
 def test_single_writer_queue_closes_idempotently_and_rejects_late_writes() -> None:
     output = io.BytesIO()
     writer = ResponseWriter(output)
-    dispatcher = ControlDispatcher(HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL))
+    dispatcher = ControlDispatcher(HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID))
     hello_request = request("hello", "system.hello")
     hello_request["payload"] = {
         "protocol": {"major": 2, "minMinor": 0, "maxMinor": 1},
@@ -290,7 +290,7 @@ def test_single_writer_queue_closes_idempotently_and_rejects_late_writes() -> No
 
 
 def test_attaching_tts_boundary_registers_startup_warmup_callback() -> None:
-    dispatcher = ControlDispatcher(HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL))
+    dispatcher = ControlDispatcher(HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID))
     callbacks: list[object] = []
     dispatcher._readiness.set_session_published_callback = (  # type: ignore[method-assign]
         callbacks.append
@@ -361,7 +361,7 @@ def test_voice_update_pauses_only_active_voice_providers(monkeypatch):
                 yield []
             finally:
                 calls.append((prefix, "restore"))
-    dispatcher = ControlDispatcher(HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL))
+    dispatcher = ControlDispatcher(HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID))
     dispatcher.attach_tts_boundary(TTS())
     monkeypatch.setattr(dispatcher, "published_plugin_application", lambda: PluginApplication())
     with pytest.raises(OSError):
@@ -588,7 +588,7 @@ def test_run_host_raises_first_cleanup_failure_and_attaches_sanitized_later_note
         run_host(
             io.BytesIO(),
             io.BytesIO(),
-            HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL),
+            HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID),
         )
 
     assert raised.value is first
@@ -628,7 +628,7 @@ def test_run_host_preserves_primary_failure_and_attempts_every_cleanup(
         run_host(
             io.BytesIO(),
             io.BytesIO(),
-            HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL),
+            HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID),
         )
 
     assert raised.value is primary
@@ -673,7 +673,7 @@ def test_run_host_writer_failure_keeps_dispatcher_then_writer_cleanup_order(
         run_host(
             io.BytesIO(),
             io.BytesIO(),
-            HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL),
+            HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID),
         )
 
     assert raised.value is writer_failure
@@ -737,7 +737,7 @@ def test_run_host_reaches_writer_cleanup_when_initializer_close_never_returns(
             run_host(
                 io.BytesIO(),
                 io.BytesIO(),
-                HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL),
+                HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID),
             )
         except BaseException as error:  # noqa: BLE001 - asserted in test owner
             failures.append(error)
@@ -825,7 +825,7 @@ def test_real_writer_failure_is_observed_before_waiting_for_peer_eof(
             run_host(
                 input_stream,
                 output_stream,
-                HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID, GENERATION_CREDENTIAL),
+                HostConfig(RuntimeRoots(APP_ROOT, APP_ROOT), GENERATION_ID),
             )
         except BaseException as error:  # noqa: BLE001 - asserted in test owner
             failures.append(error)

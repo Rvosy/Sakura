@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import shutil
 import threading
 from collections.abc import Mapping
@@ -62,7 +61,6 @@ class CharacterSettingsBoundary:
     def __init__(
         self,
         generation_id: str,
-        generation_credential: str,
         user_root: Path,
         *,
         plugin_application_provider: Callable[[], object | None] = lambda: None,
@@ -72,7 +70,6 @@ class CharacterSettingsBoundary:
         apply_switch: Callable[[], None] | None = None,
     ) -> None:
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._user_root = Path(user_root)
         self._settings = AppSettingsService(self._user_root)
         self._revision = 1
@@ -86,12 +83,7 @@ class CharacterSettingsBoundary:
         self._visual_apply_pending: set[str] = set()
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
-        supplied = request.get("generationCredential")
-        if (
-            request.get("generationId") != self._generation_id
-            or not isinstance(supplied, str)
-            or not hmac.compare_digest(supplied, self._generation_credential)
-        ):
+        if request.get("generationId") != self._generation_id:
             raise RuntimeError("GENERATION_IDENTITY_MISMATCH")
         try:
             name = request.get("name")
@@ -153,7 +145,6 @@ class CharacterSettingsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=2,
                 payload=result,
             )
@@ -161,7 +152,6 @@ class CharacterSettingsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=2,
                 error=error.public_error(),
             )

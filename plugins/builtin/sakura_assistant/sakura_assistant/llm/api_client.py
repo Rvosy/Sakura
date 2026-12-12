@@ -61,6 +61,7 @@ class DialogueSettings:
     max_tokens: int | None = None
     context_window_tokens: int = 32768
     context_window_source: str = "fallback"
+    supports_tools: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -325,6 +326,7 @@ class AssistantModelClient:
                         reason_code="SYSTEM_CONTEXT_ROLE_UNSUPPORTED",
                         stage="compatibility_fallback",
                     ),
+                    severity="warning",
                 )
                 data = self._call_model_with_trace(
                     payload,
@@ -455,6 +457,7 @@ class AssistantModelClient:
                         reason_code="SYSTEM_CONTEXT_ROLE_UNSUPPORTED",
                         stage="compatibility_fallback",
                     ),
+                    severity="warning",
                 )
                 data = self._call_model_with_trace(
                     payload,
@@ -479,8 +482,9 @@ class AssistantModelClient:
                 parsed_tool_calls=(raw_tool_calls if isinstance(raw_tool_calls, list) else ()),
             )
         tool_calls = _parse_native_tool_calls(raw_message.get("tool_calls"))
-        if not tool_calls:
-            tool_calls = _parse_pseudo_tool_calls_from_content(content)
+        if tools and tool_choice != "none" and not tool_calls:
+            tool_names = {tool["function"]["name"] for tool in tools}
+            tool_calls = _parse_pseudo_tool_calls_from_content(content, tool_names)
         normalized_message = _normalize_assistant_message(raw_message, content, tool_calls)
         parse_status = (
             "empty"
@@ -646,6 +650,8 @@ def _model_request(payload):
             message["toolCalls"] = [{"id": call["id"], "name": call["function"]["name"],
                                       "arguments": call["function"]["arguments"],
                                       "providerData": {key: item for key, item in call.items() if key not in {"id", "type", "function"}}} for call in value["tool_calls"]]
+        if value.get("name"):
+            message["name"] = value["name"]
         if value.get("tool_call_id"):
             message["toolCallId"] = value["tool_call_id"]
         messages.append(message)
@@ -953,7 +959,7 @@ def _safe_prompt_runtime_summary(
 def _is_valid_json(value: str) -> bool:
     try:
         json.loads(value)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return False
     return True
 
@@ -1055,7 +1061,7 @@ def _parse_native_tool_calls(raw_tool_calls: Any) -> list[NativeToolCall]:
     return parsed
 
 
-def _parse_pseudo_tool_calls_from_content(content: Any) -> list[NativeToolCall]:
+def _parse_pseudo_tool_calls_from_content(content: Any, tool_names: set[str]) -> list[NativeToolCall]:
     """Parse OpenAI-compatible providers that emit tool calls as JSON text.
 
     Some providers combine poorly with response_format=json_object and return
@@ -1071,32 +1077,30 @@ def _parse_pseudo_tool_calls_from_content(content: Any) -> list[NativeToolCall]:
     except json.JSONDecodeError:
         return []
 
-    items: list[Any]
     if isinstance(raw, dict) and isinstance(raw.get("tool_calls"), list):
         items = raw["tool_calls"]
+        explicit_calls = True
     elif isinstance(raw, dict) and isinstance(raw.get("tool_call"), dict):
         items = [raw["tool_call"]]
-    elif isinstance(raw, dict) and (
-        "tool_call" in raw or "tool" in raw or "name" in raw or "tool_name" in raw
-    ):
-        items = [raw]
-    elif isinstance(raw, list):
-        items = raw
+        explicit_calls = True
     else:
-        return []
+        items = raw if isinstance(raw, list) else [raw]
+        explicit_calls = False
 
     parsed: list[NativeToolCall] = []
     for index, item in enumerate(items):
-        call = _parse_pseudo_tool_call(item, index)
-        if call is not None:
+        call = _parse_pseudo_tool_call(item, index, explicit_calls=explicit_calls)
+        if call is not None and call.name in tool_names:
             parsed.append(call)
     return parsed
 
 
-def _parse_pseudo_tool_call(item: Any, index: int) -> NativeToolCall | None:
+def _parse_pseudo_tool_call(item: Any, index: int, *, explicit_calls: bool) -> NativeToolCall | None:
     if not isinstance(item, dict):
         return None
-    name = item.get("tool_call") or item.get("tool") or item.get("name") or item.get("tool_name")
+    name = item.get("tool_call") or item.get("tool") or item.get("tool_name")
+    if not name and (explicit_calls or any(key in item for key in ("arguments", "parameters", "args"))):
+        name = item.get("name")
     if not isinstance(name, str) or not name.strip():
         return None
     arguments = (
@@ -1183,19 +1187,11 @@ def messages_contain_image(messages: list[ChatMessage]) -> bool:
 def is_vision_unsupported_error(error: BaseException | str) -> bool:
     """识别常见的非视觉模型或兼容接口图片输入错误。"""
     text = str(error).lower()
-    markers = (
-        "image_url",
-        "image input",
-        "image inputs",
-        "vision",
-        "multimodal",
-        "modalities",
-        "unsupported content",
-        "content type",
-        "does not support image",
-        "only text",
-    )
-    return any(marker in text for marker in markers)
+    if "only text" in text or "text-only" in text:
+        return True
+    image_input = any(marker in text for marker in ("image", "vision", "multimodal", "modalities"))
+    unsupported = any(marker in text for marker in ("not support", "unsupported", "only supported"))
+    return image_input and unsupported
 
 
 def _has_tool_messages(messages: list[ChatMessage]) -> bool:

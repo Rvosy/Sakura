@@ -3,48 +3,21 @@ const BATCH_LIMIT = 64;
 const PENDING_LIMIT = 256;
 const FLUSH_DELAY_MS = 100;
 const LEVELS = new Set(["trace", "debug", "info", "warn", "warning", "error"]);
-const EVENTS = new Set([
-  "webview.lifecycle.ready",
-  "webview.lifecycle.unloading",
-  "webview.error.unhandled",
-  "webview.command.started",
-  "webview.command.completed",
-  "webview.command.failed",
-  "webview.command.cancelled",
-  "webview.chat.send",
-  "webview.chat.terminal",
-  "webview.settings.opened",
-  "webview.settings.closed",
-  "webview.memory.request",
-  "webview.tools.request",
-  "webview.interaction.stage",
-]);
-
-function token(value, maximum) {
-  return typeof value === "string"
-    && value.length > 0
-    && value.length <= maximum
-    && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value);
-}
-
 function stableCode(value) {
   return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value);
 }
 
-// shell_lifecycle::settings_response_payload projects an already logged Core
-// rejection into this four-part public error. Plain codes and JS exceptions do
-// not carry that guarantee and must still be captured here.
 function coreResponseError(error) {
-  return typeof error === "string" && /^[A-Z][A-Z0-9_]{0,63}\|[^|\r\n]*\|[^|\r\n]*\|/.test(error);
+  return error?.fromCore === true;
 }
 
 export function safeErrorText(value, maximum = 4096) {
   let text = String(value).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
   text = text
-    .replace(/\b(api[_-]?key|authorization|cookie|password|secret|(?:access[_-]?|refresh[_-]?)?token|credential)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}&]+)/gi, "$1=[REDACTED]")
+    .replace(/\b(api[_-]?key|authorization|cookie|password|secret(?:[_-]?key)?|(?:access[_-]?|refresh[_-]?)?token|credential)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}&]+)/gi, "$1=[REDACTED]")
     .replace(/\bbearer\s+[^\s,;}&]+/gi, "Bearer [REDACTED]")
     .replace(/\bsk-[A-Za-z0-9._-]{6,}/gi, "[REDACTED]");
-  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1[REDACTED]@")
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]+@/gi, "$1[REDACTED]@")
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
   if (text.length <= maximum) return text;
   const marker = `\n[truncated: ${text.length} characters]\n`;
@@ -55,12 +28,11 @@ export function safeErrorText(value, maximum = 4096) {
 
 function safeDiagnostic(error) {
   const source = typeof error === "string" ? error : typeof error?.message === "string" ? error.message : "";
-  const publicError = source.match(/^([A-Z][A-Z0-9_]{0,63})\|[^|\r\n]*\|[^|\r\n]*\|([\s\S]*)$/);
   const coded = source.match(/^([A-Z][A-Z0-9_]{0,63})(?::\s*([\s\S]*))?$/);
-  const code = stableCode(error?.code) ? error.code : publicError?.[1] || coded?.[1] || "INVOKE_FAILED";
+  const code = stableCode(error?.code) ? error.code : coded?.[1] || "INVOKE_FAILED";
   const details = error?.details?.diagnostics || error?.diagnostics || error;
-  const raw = details?.diagnostic || publicError?.[2] || coded?.[2] || source;
-  const prefix = !publicError && !coded && typeof error?.name === "string" ? `${error.name}: ` : "";
+  const raw = details?.diagnostic || coded?.[2] || source;
+  const prefix = !coded && typeof error?.name === "string" ? `${error.name}: ` : "";
   const diagnostic = safeErrorText(prefix + raw);
   const chain = [], stacks = [], seen = new Set();
   if (details?.exception_chain) chain.push(details.exception_chain);
@@ -80,43 +52,47 @@ function safeDiagnostic(error) {
   return {code, diagnostic, ...(stack ? {exceptionStack: stack} : {}), ...(exceptionChain ? {exceptionChain} : {})};
 }
 
-function logText(value, maximum) {
-  const text = safeErrorText(value, 32768).replace(/\s+/g, " ").trim();
-  const bytes = new TextEncoder().encode(text);
-  if (bytes.length <= maximum) return text || "[empty]";
-  return new TextDecoder("utf-8", { fatal: false }).decode(bytes.slice(0, maximum - 16)).replace(/\ufffd$/, "") + " [truncated]";
+const MAX_ENTRY_BYTES = 32 * 1024;
+const credentialKey = /(?:api[_-]?key|authorization|cookie|password|secret(?:[_-]?(?:access[_-]?)?key)?|token|credentials?|private[_-]?key)$/i;
+
+function cleanValue(value, seen) {
+  if (typeof value === "string") return safeErrorText(value, MAX_ENTRY_BYTES);
+  if (value == null || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value !== "object") return safeErrorText(String(value));
+  if (seen.has(value) || seen.size >= 32) return "[truncated]";
+  seen.add(value);
+  const result = Array.isArray(value) ? value.map(item => cleanValue(item, seen)) :
+    Object.fromEntries(Object.entries(value).filter(([, child]) => child !== undefined).map(([key, child]) => [
+      safeErrorText(key), credentialKey.test(key) ? "[REDACTED]" : cleanValue(child, seen),
+    ]));
+  seen.delete(value);
+  return result;
 }
 
-function logFields(input) {
-  let budget = 32;
-  function clean(value, depth) {
-    if (depth > 3 || budget-- <= 0) return "[truncated]";
-    if (value === null || typeof value === "boolean") return value;
-    if (typeof value === "number") return Number.isFinite(value) ? value : null;
-    if (typeof value === "string") return logText(value, 256);
-    if (Array.isArray(value)) {
-      const result = value.slice(0, 8).map(item => clean(item, depth + 1));
-      if (value.length > 8) result.push("[truncated]");
-      return result;
-    }
-    if (value && typeof value === "object") {
-      const result = Object.create(null);
-      let count = 0;
-      for (const key in value) {
-        if (!Object.hasOwn(value, key)) continue;
-        if (count++ >= 8) { result.record_truncated = true; break; }
-        if (!token(key, 64) || /(?:api.?key|authorization|cookie|password|secret|token|content|prompt|messages|arguments|payload|body)/i.test(key)) {
-          result.redacted = "[REDACTED]";
-        } else {
-          result[key] = clean(value[key], depth + 1);
-        }
-      }
-      return result;
-    }
-    return "[unsupported]";
+function prepareEntry(input) {
+  const entry = cleanValue(input, new Set());
+  entry.level = entry.level === "warn" ? "warning" : LEVELS.has(entry.level) ? entry.level : "info";
+  delete entry.verbosity;
+  for (const key of ["operationId", "requestId", "actionId", "traceId"]) {
+    if (entry[key] == null || String(entry[key]).trim() === "") delete entry[key];
   }
-  const result = clean(input, 0);
-  return new TextEncoder().encode(JSON.stringify(result)).length <= 1800 ? result : { record_truncated: true };
+  entry.event ||= "runtime.message";
+  if (!entry.message) {
+    const action = { started: "开始", completed: "完成", failed: "失败", cancelled: "取消" }[entry.outcome];
+    entry.message = entry.command && action ? `${entry.command} ${action}` : entry.diagnostic || entry.event;
+  }
+  const serialized = JSON.stringify(entry);
+  if (new TextEncoder().encode(serialized).length <= MAX_ENTRY_BYTES) return entry;
+  const bounded = {
+    level: entry.level, event: safeErrorText(entry.event, 256), message: safeErrorText(entry.message, 1024),
+    fields: { record_truncated: true, preview: safeErrorText(serialized, 2048) },
+  };
+  for (const key of ["code", "diagnostic", "exceptionChain", "exceptionStack"]) {
+    if (entry[key]) bounded[key] = safeErrorText(entry[key], 512);
+  }
+  if (entry.event === "webview.error.unhandled" && entry.details &&
+      new TextEncoder().encode(JSON.stringify(entry.details)).length <= 1024) bounded.details = entry.details;
+  return bounded;
 }
 
 const ERROR_TYPES = new Set(["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError", "EvalError", "AggregateError", "DOMException"]);
@@ -150,74 +126,8 @@ function exceptionDetails(event, rejection = false) {
   return detail;
 }
 
-function controlledEntry(input) {
-  if (input?.event === "runtime.message") {
-    if (!LEVELS.has(input.level) || typeof input.message !== "string" || !input.message.trim()) return null;
-    try {
-      const rawFields = input.fields ?? {};
-      if (!rawFields || Array.isArray(rawFields) || typeof rawFields !== "object") return null;
-      return Object.freeze({ level: input.level, event: input.event, message: logText(input.message, 1024), fields: logFields(rawFields) });
-    } catch { return null; }
-  }
-  if (!input || !LEVELS.has(input.level) || !EVENTS.has(input.event)) return null;
-  if (input.command !== undefined && (!token(input.command, 96) || input.command === DIAGNOSTICS_COMMAND)) {
-    return null;
-  }
-  if (
-    input.outcome !== undefined
-    && !["started", "completed", "failed", "cancelled"].includes(input.outcome)
-  ) return null;
-  if (input.code !== undefined && !stableCode(input.code)) return null;
-  if (input.stage !== undefined && !token(input.stage, 96)) return null;
-  if (
-    input.elapsedMs !== undefined
-    && (!Number.isFinite(input.elapsedMs) || input.elapsedMs < 0 || input.elapsedMs > 3_600_000)
-  ) return null;
-  if (input.operationId !== undefined && !token(input.operationId, 128)) return null;
-  if (
-    input.revision !== undefined
-    && (!Number.isSafeInteger(input.revision) || input.revision < 0)
-  ) return null;
-
-  const entry = { level: input.level, event: input.event };
-  if (input.details !== undefined && input.event === "webview.error.unhandled") {
-    const d = input.details;
-    if (!d || typeof d !== "object" || !["javascript","promise","resource"].includes(d.stage)) return null;
-    entry.details = { stage: d.stage };
-    if (ERROR_TYPES.has(d.causeType)) entry.details.causeType = d.causeType;
-    if (typeof d.file === "string" && d.file.startsWith("desktop/frontend/") && applicationFile(d.file.slice(17)) === d.file) {
-      entry.details.file = d.file;
-      for (const key of ["line","column"]) if (Number.isSafeInteger(d[key]) && d[key] > 0 && d[key] <= 10000000) entry.details[key] = d[key];
-    }
-  }
-  if (input.command !== undefined) entry.command = input.command;
-  if (input.outcome !== undefined) entry.outcome = input.outcome;
-  if (input.code !== undefined) entry.code = input.code;
-  if (input.stage !== undefined) entry.stage = input.stage;
-  if (input.elapsedMs !== undefined) entry.elapsedMs = input.elapsedMs;
-  if (input.operationId !== undefined) entry.operationId = input.operationId;
-  if (input.revision !== undefined) entry.revision = input.revision;
-  if (input.diagnostic !== undefined) {
-    if (typeof input.diagnostic !== "string" || input.diagnostic.length > 4096) {
-      return null;
-    }
-    entry.diagnostic = input.diagnostic;
-  }
-  if (input.exceptionChain !== undefined) {
-    if (typeof input.exceptionChain !== "string" || input.exceptionChain.length > 8192) return null;
-    entry.exceptionChain = input.exceptionChain;
-  }
-  if (input.exceptionStack !== undefined) {
-    if (typeof input.exceptionStack !== "string" || input.exceptionStack.length > 8192) return null;
-    entry.exceptionStack = input.exceptionStack;
-  }
-  return Object.freeze(entry);
-}
-
 function eventForCommand(command, outcome) {
-  if (command.startsWith("settings_tools_")) return "webview.tools.request";
-  if (outcome === "started") return "webview.command.started";
-  if (outcome === "completed") return "webview.command.completed";
+  if (String(command).startsWith("settings_tools_")) return "webview.tools.request";
   if (outcome === "cancelled") return "webview.command.cancelled";
   return "webview.command.failed";
 }
@@ -268,8 +178,8 @@ export function createRuntimeDiagnostics({
 
   function record(input) {
     if (disposed) return false;
-    const entry = controlledEntry(input);
-    if (!entry) return false;
+    if (!input || typeof input !== "object") return false;
+    const entry = prepareEntry(input);
     if (pending.length >= PENDING_LIMIT) pending.shift();
     pending.push(entry);
     if (pending.length >= BATCH_LIMIT) void flush();
@@ -303,44 +213,21 @@ export function createRuntimeDiagnostics({
   async function observedInvoke(command, args) {
     if (command === DIAGNOSTICS_COMMAND) return nativeInvoke(command, args);
     const started = now();
-    // Attribute Studio calls by their controlled method, never by request data.
-    const logCommand = command === "studio_request" && token(args?.method, 96) ? args.method : command;
-    if (token(command, 96)) {
-      record({
-        level: "debug",
-        event: eventForCommand(command, "started"),
-        command: logCommand,
-        outcome: "started",
-      });
-    }
+    const logCommand = command === "studio_request" && args?.method ? args.method : command;
     try {
-      const result = await nativeInvoke(command, args);
-      if (token(command, 96)) {
-        record({
-          level: logCommand === "studio.visual.catalog" ? "debug" : "info",
-          event: eventForCommand(command, "completed"),
-          command: logCommand,
-          outcome: "completed",
-          elapsedMs: Math.max(0, now() - started),
-        });
-      }
-      return result;
+      return await nativeInvoke(command, args);
     } catch (error) {
-      if (token(command, 96)) {
-        const diagnostic = safeDiagnostic(error);
-        const expectedRetry = diagnostic && isExpectedReadinessRetry(command, diagnostic.code);
-        const cancelled = isRuntimeCancellation(error);
-        record({
-          level: expectedRetry || cancelled ? "debug" : coreResponseError(error) ? "info" : "warn",
-          event: eventForCommand(command, cancelled ? "cancelled" : "failed"),
-          command: logCommand,
-          outcome: cancelled ? "cancelled" : "failed",
-          code: diagnostic?.code || "INVOKE_FAILED",
-          ...diagnostic,
-          elapsedMs: Math.max(0, now() - started),
-        });
-        if (error && typeof error === "object") reportedErrors.add(error);
-      }
+      const diagnostic = safeDiagnostic(error);
+      const cancelled = isRuntimeCancellation(error);
+      const expectedRetry = isExpectedReadinessRetry(command, diagnostic.code);
+      record({
+        ...diagnostic,
+        level: expectedRetry || cancelled ? "debug" : coreResponseError(error) ? "info" : "warning",
+        event: eventForCommand(command, cancelled ? "cancelled" : "failed"),
+        command: logCommand, outcome: cancelled ? "cancelled" : "failed",
+        elapsedMs: Math.max(0, now() - started),
+      });
+      if (error && typeof error === "object") reportedErrors.add(error);
       throw error;
     }
   }
@@ -353,7 +240,7 @@ export function createRuntimeDiagnostics({
     outcome: "failed",
     code: "WEBVIEW_UNHANDLED_ERROR",
   });
-  const onUnhandledRejection = (event) => record({
+  const onUnhandledRejection = (event) => !coreResponseError(event?.reason) && record({
     ...safeDiagnostic(event?.reason),
     details: exceptionDetails(event, true),
     level: "error",
@@ -369,6 +256,7 @@ export function createRuntimeDiagnostics({
     record({
       level: "info",
       event: settings ? "webview.settings.closed" : "webview.lifecycle.unloading",
+      message: settings ? "设置窗口已关闭" : "窗口正在关闭",
       outcome: "completed",
     });
     disposed = true;
@@ -393,6 +281,7 @@ export function createRuntimeDiagnostics({
       return record({
         level: "info",
         event: settings ? "webview.settings.opened" : "webview.lifecycle.ready",
+        message: settings ? "设置窗口已打开" : "窗口已就绪",
         outcome: "completed",
       });
     },

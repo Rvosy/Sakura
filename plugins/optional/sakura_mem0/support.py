@@ -14,6 +14,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+
+def error_message(error: object) -> str:
+    from sakura_provider_errors import sanitize_provider_diagnostic
+
+    secrets = (value for key, value in os.environ.items()
+               if key.upper().endswith(("API_KEY", "TOKEN", "SECRET", "PASSWORD")))
+    return sanitize_provider_diagnostic(str(error), secrets=secrets)
+
+
 _logger: object | None = None
 _operation_id: ContextVar[str] = ContextVar("memory_log_operation", default="")
 
@@ -36,10 +45,6 @@ def log_event(_channel: str, message: str, attributes: object = None, *, event: 
 
 def external_runtime_sink_active() -> bool:
     return _logger is not None
-
-
-def suppress_runtime_logs() -> contextlib.AbstractContextManager[None]:
-    return contextlib.nullcontext()
 
 
 @contextlib.contextmanager
@@ -265,6 +270,5 @@ __all__ = [
     "log_event",
     "rename_with_retry",
     "replace_with_retry",
-    "suppress_runtime_logs",
     "validate_zip_resource_limits",
 ]

@@ -39,44 +39,8 @@ def build_agent_reply_protocol(
     return build_segmented_reply_instruction(reply_tones, reply_visual)
 
 
-
-
-def build_context_acquisition_strategy(*, allow_screen_observation: bool) -> str:
-    return context_acquisition_strategy_block(
-        allow_screen_observation=allow_screen_observation
-    ).body
-
-
-def build_runtime_context_text(
-    *,
-    memory_summary: str,
-    current_time: str,
-    step_index: int,
-    remaining_steps: int,
-    dynamic_context: str = "",
-) -> str:
-    """构建注入到消息数组末尾的【运行时状态】易变上下文。
-
-    与静态系统提示前缀分离：前缀（人格、回复协议、工具规则等）在多步与多轮间保持
-    稳定、利于命中自动前缀缓存；本块承载随每步变化的长期记忆摘要、当前时间、循环
-    进度与动态插件上下文。每步重建、放在消息末尾，且不写回对话历史。
-    """
-
-    blocks = [
-        PromptBlock(None, f"长期记忆摘要：\n{memory_summary}"),
-        PromptBlock(None, f"当前本地时间：\n{current_time}"),
-        PromptBlock(
-            None,
-            f"当前进度：这是第 {step_index + 1} 步，之后最多还可以继续 {remaining_steps} 步。",
-        ),
-    ]
-    if dynamic_context.strip():
-        blocks.append(PromptBlock(None, dynamic_context.strip()))
-    return render_blocks(blocks)
-
-
-
-
+def build_context_acquisition_strategy() -> str:
+    return context_acquisition_strategy_block().body
 
 
 def build_event_system_prompt(

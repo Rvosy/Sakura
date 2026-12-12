@@ -11,52 +11,14 @@ function copyRect(rect) {
   return rect.map((value) => Number(value));
 }
 
-function validateRect(rect, windowSize, label) {
-  if (!Array.isArray(rect) || rect.length !== 4 || rect.some((value) => !Number.isFinite(value))) {
-    throw new Error(`invalid ${label}`);
-  }
-  const [x, y, width, height] = rect;
-  if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > windowSize[0] || y + height > windowSize[1]) {
-    throw new Error(`${label} escapes native window bounds`);
-  }
-}
-
-function validateAdjustmentRange(range, label) {
-  if (
-    !range
-    || !Number.isFinite(range.default)
-    || !Number.isFinite(range.minimum)
-    || !Number.isFinite(range.maximum)
-    || range.minimum > range.default
-    || range.default > range.maximum
-  ) {
-    throw new Error(`invalid ${label}`);
-  }
-}
-
-export function validateBootstrapSurfaceDiagnostics(value) {
+function bootstrapSurface(value, layout) {
   const bounds = value?.logicalBounds;
-  const revision = value?.revision;
-  const contentScale = value?.contentScale;
-  if (
-    !Array.isArray(bounds)
-    || bounds.length !== 4
-    || bounds.some((entry) => !Number.isSafeInteger(entry) || entry < 0)
-    || bounds[2] <= 0
-    || bounds[3] <= 0
-    || !Number.isSafeInteger(revision)
-    || revision < 0
-    || !Number.isFinite(contentScale)
-    || contentScale <= 0
-    || contentScale > 1
-  ) {
-    throw new Error("invalid bootstrap pet surface diagnostics");
-  }
-  return Object.freeze({
-    revision,
-    contentScale,
-    activeBounds: Object.freeze(bounds.map((entry) => Number(entry))),
-  });
+  const fallback = [...layout.activeOffset, ...layout.activeWindowSize];
+  const activeBounds = fallback.map((n, i) => normalizedMeasurement(bounds?.[i], i < 2 ? 0 : 1,
+    layout.windowSize[i % 2], n));
+  const scale = Number(value?.contentScale);
+  return { activeBounds, revision: Math.max(0, Math.round(Number(value?.revision) || 0)),
+    contentScale: Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1 };
 }
 
 function normalizedInteger(value, range) {
@@ -78,88 +40,6 @@ export function normalizeLayoutAdjustments(contract, adjustments = {}) {
     key,
     normalizedInteger(adjustments?.[key], panel[key]),
   ])));
-}
-
-export function validateLayoutContract(contract) {
-  const layout = contract?.states?.[PRODUCT_LAYOUT_STATE];
-  const panel = contract?.controlPanel;
-  if (
-    contract?.schemaVersion !== 1
-    || !layout
-    || !panel
-    || !Array.isArray(contract.viewport?.windowSize)
-    || !Array.isArray(contract.viewport?.contentScaleSize)
-    || !Array.isArray(contract.viewport?.portraitAnchor)
-  ) {
-    throw new Error("unsupported pet layout contract");
-  }
-  const windowSize = contract.viewport.windowSize;
-  const contentScaleSize = contract.viewport.contentScaleSize;
-  const portraitAnchor = contract.viewport.portraitAnchor;
-  if (
-    windowSize.length !== 2
-    || contentScaleSize.length !== 2
-    || portraitAnchor.length !== 2
-    || [...windowSize, ...contentScaleSize, ...portraitAnchor].some((value) => !Number.isFinite(value))
-    || windowSize.some((value) => value <= 0)
-    || contentScaleSize.some((value, index) => value <= 0 || value > windowSize[index])
-    || windowSize[0] > 1200
-    || windowSize[1] > 2000
-    || layout.windowSize.length !== 2
-    || layout.windowSize.some((value, index) => value !== windowSize[index])
-    || layout.portraitAnchor.some((value, index) => value !== portraitAnchor[index])
-  ) {
-    throw new Error("invalid fixed product viewport");
-  }
-  validateRect(layout.portraitRect, windowSize, "product.portraitRect");
-  validateRect(layout.bubbleRect, windowSize, "product.bubbleRect");
-  validateRect(layout.inputRect, windowSize, "product.inputRect");
-  validateRect(layout.controlsRect, windowSize, "product.controlsRect");
-  for (const key of ADJUSTMENT_KEYS) validateAdjustmentRange(panel[key], `controlPanel.${key}`);
-  for (const [key, value] of Object.entries({
-    centerX: panel.centerX,
-    bubbleBottom: panel.bubbleBottom,
-    inputGap: panel.inputGap,
-    bubbleMinHeight: panel.bubbleMinHeight,
-    inputBaseHeight: panel.inputBaseHeight,
-    inputMaxHeight: panel.inputMaxHeight,
-    inputExpandedMinRows: panel.inputExpandedMinRows,
-    inputMaxRows: panel.inputMaxRows,
-    inputToolbarHeight: panel.inputToolbarHeight,
-    inputExpandedGap: panel.inputExpandedGap,
-  })) {
-    if (!Number.isFinite(value)) throw new Error(`invalid controlPanel.${key}`);
-  }
-  if (
-    panel.bubbleMinHeight <= 0
-    || panel.bubbleMinHeight > panel.bubbleMaxHeight.minimum
-    || panel.inputBaseHeight <= 0
-    || panel.inputBaseHeight > panel.inputMaxHeight
-    || !Number.isSafeInteger(panel.inputExpandedMinRows)
-    || panel.inputExpandedMinRows < 1
-    || !Number.isSafeInteger(panel.inputMaxRows)
-    || panel.inputMaxRows < panel.inputExpandedMinRows
-    || panel.inputMaxRows > 8
-    || panel.inputToolbarHeight <= 0
-    || panel.inputExpandedGap < 0
-  ) {
-    throw new Error("invalid adaptive control panel bounds");
-  }
-  const [x, y, width, height] = layout.portraitRect;
-  if (portraitAnchor[0] !== x + width / 2 || portraitAnchor[1] !== y + height) {
-    throw new Error("product portrait anchor mismatch");
-  }
-  const defaults = normalizeLayoutAdjustments(contract);
-  const defaultPanel = computeControlPanelRects(contract, defaults, {
-    bubbleHeight: defaults.bubbleMaxHeight,
-    inputHeight: panel.inputBaseHeight,
-  });
-  for (const key of ["bubbleRect", "inputRect", "controlsRect"]) {
-    if (defaultPanel[key].some((value, index) => value !== layout[key][index])) {
-      throw new Error(`product ${key} does not match control panel defaults`);
-    }
-  }
-  return contract;
 }
 
 function computeControlPanelRects(contract, adjustments, measurements = {}) {
@@ -208,16 +88,11 @@ export function computePetLayout(
   measurements = {},
   visibility = {},
 ) {
-  validateLayoutContract(contract);
-  if (state !== PRODUCT_LAYOUT_STATE) throw new Error(`unknown pet state: ${state}`);
   const source = contract.states[PRODUCT_LAYOUT_STATE];
   const adjustments = normalizeLayoutAdjustments(contract, layoutAdjustments);
   const controlPanel = computeControlPanelRects(contract, adjustments, measurements);
   const bubbleVisible = visibility.bubbleVisible !== false;
   const inputVisible = visibility.inputVisible !== false;
-  validateRect(controlPanel.bubbleRect, source.windowSize, "adjusted bubbleRect");
-  validateRect(controlPanel.inputRect, source.windowSize, "adjusted inputRect");
-  validateRect(controlPanel.controlsRect, source.windowSize, "adjusted controlsRect");
   const visibleRects = [[source.portraitRect, 2]];
   if (bubbleVisible) {
     visibleRects.push([controlPanel.bubbleRect, 2], [controlPanel.controlsRect, 4]);
@@ -305,8 +180,8 @@ export function samePetSurfaceGeometry(
 }
 
 export function applyBootstrapPetLayout(root, layout, diagnostics) {
-  const bootstrap = validateBootstrapSurfaceDiagnostics(diagnostics);
-  root.dataset.nativeViewport = String(diagnostics.backendMode === "macos_cursor_router");
+  const bootstrap = bootstrapSurface(diagnostics, layout);
+  root.dataset.nativeViewport = String(diagnostics?.backendMode === "macos_cursor_router");
   applyPetLayout(root, layout, bootstrap.contentScale, bootstrap.activeBounds);
   return bootstrap;
 }

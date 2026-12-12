@@ -62,7 +62,7 @@ def run():
             store.record({"recordId": "external", "model": summary_model, "category": "summary", "categoryLabel": "摘要生成",
                 "timestamp": today.isoformat(),
                 "usage": {"total_tokens": 7000}}, plugin_id="summary", plugin_name="摘要插件")
-            boundary = UsageStatisticsBoundary("g", "c", root)
+            boundary = UsageStatisticsBoundary("g", root)
             def query(payload):
                 result = boundary.handle({"generationId": "g", "generationCredential": "c", "id": "usage",
                     "name": "usage.statistics.get", "payload": payload})

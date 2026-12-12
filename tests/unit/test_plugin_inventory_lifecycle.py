@@ -30,7 +30,7 @@ def test_unpublished_plugins_stop_starting_when_initialization_fails(tmp_path):
     PluginDesiredStateStore(tmp_path).write({"fixture.enabled": True, "fixture.disabled": False})
     failed = False
     settings = PluginSettingsBoundary(
-        "failed-generation", "credential", RuntimeRoots(tmp_path, tmp_path),
+        "failed-generation", RuntimeRoots(tmp_path, tmp_path),
         initialization_failed=lambda: failed,
     )
     assert settings.snapshot()["state"] == "starting"
@@ -64,7 +64,7 @@ def test_visual_and_public_queries_share_inventory_until_an_explicit_refresh(tmp
         assert scans == []
 
         settings = PluginSettingsBoundary(
-            "inventory-generation", "credential", roots,
+            "inventory-generation", roots,
             application_provider=lambda: application,
         )
         refreshed = settings.snapshot()
@@ -88,7 +88,7 @@ def test_failed_code_change_refreshes_inventory_after_rollback(tmp_path, monkeyp
     roots = RuntimeRoots(user, user)
     application = PluginApplicationHost(roots, "rollback-generation", ToolRegistry())
     settings = PluginSettingsBoundary(
-        "rollback-generation", "credential", roots,
+        "rollback-generation", roots,
         application_provider=lambda: application,
     )
 

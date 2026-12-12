@@ -260,6 +260,11 @@ def test_mem0_v4_isolated_process_and_replaceable_contributions(tmp_path: Path, 
             ("sakura.memory.mem0", "curation")
         ]
 
+        # Exercise the installed plugin boundary with a query beyond the old internal limit.
+        search = registry.execute("memory_search", {"query": "桜" * 4500})
+        assert search.success, search.error
+        assert search.content["memories"] == []
+
         disabled = application.set_plugin_enabled("sakura.memory.mem0", False)
         disabled_records = {item["pluginId"]: item for item in disabled["plugins"]}
         assert disabled_records["sakura.memory.mem0"]["state"] == "disabled"

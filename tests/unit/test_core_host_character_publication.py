@@ -22,7 +22,7 @@ def _presentation(role):
 
 
 def _controller(tmp_path):
-    controller = ReadinessController(HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation", "a" * 32))
+    controller = ReadinessController(HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation"))
     controller._readiness = "ready"
     controller._revision = 2
     controller._current_character_summary = _summary("alpha")
@@ -32,7 +32,7 @@ def _controller(tmp_path):
 
 def test_missing_character_reason_reaches_full_and_minimal_snapshots(tmp_path):
     controller = ReadinessController(
-        HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation", "a" * 32),
+        HostConfig(RuntimeRoots(tmp_path, tmp_path), "generation"),
         initializer_factory=lambda *_args, **_kwargs: SimpleNamespace(
             initialize=lambda _: ReadinessResult("setup_required", "CHARACTER_REQUIRED", "请安装并选择角色。", False, None),
             close=lambda: None,

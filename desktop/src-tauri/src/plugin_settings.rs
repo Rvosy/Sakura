@@ -1,3 +1,4 @@
+use crate::shell_lifecycle::CoreCommandError;
 use serde_json::{json, Value};
 use tauri::{State, WebviewWindow};
 
@@ -15,7 +16,7 @@ pub(crate) async fn plugin_frontend_module(
     service_key: String,
     module_name: String,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     if !matches!(window.label(), "main" | "history" | "settings") {
         return Err("PLUGIN_FRONTEND_WINDOW_INVALID".into());
     }
@@ -47,7 +48,7 @@ pub(crate) async fn settings_plugins_get(
     window: WebviewWindow,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     let window_generation = shell.generation()?;
@@ -77,7 +78,7 @@ pub(crate) async fn settings_plugins_save(
     values: Value,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
@@ -102,7 +103,7 @@ pub(crate) async fn settings_plugins_enabled_set(
     enabled: bool,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
@@ -118,7 +119,7 @@ pub(crate) async fn settings_plugins_enabled_set(
     if payload.get("managementAction").and_then(Value::as_str) != Some("enabled_changed")
         || payload.get("installId").and_then(Value::as_str) != Some(install_id.as_str())
     {
-        return Err("PLUGIN_MANAGEMENT_RESPONSE_INVALID".to_string());
+        return Err("PLUGIN_MANAGEMENT_RESPONSE_INVALID".into());
     }
     let object = payload
         .as_object_mut()
@@ -140,7 +141,7 @@ pub(crate) async fn settings_plugins_action(
     file_picker: Option<Value>,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
@@ -192,7 +193,7 @@ pub(crate) async fn settings_plugins_install(
     source_kind: String,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
@@ -204,7 +205,7 @@ pub(crate) async fn settings_plugins_install(
                 .await
         }
         "folder" => rfd::AsyncFileDialog::new().pick_folder().await,
-        _ => return Err("PLUGIN_INSTALL_SOURCE_INVALID".to_string()),
+        _ => return Err("PLUGIN_INSTALL_SOURCE_INVALID".into()),
     };
     let Some(selected) = selected else {
         return Ok(json!({"cancelled": true}));
@@ -222,7 +223,7 @@ pub(crate) async fn settings_plugins_install(
             .and_then(|value| value.to_str())
             .is_none_or(|value| !value.eq_ignore_ascii_case("zip"))
     {
-        return Err("PLUGIN_INSTALL_SOURCE_INVALID".to_string());
+        return Err("PLUGIN_INSTALL_SOURCE_INVALID".into());
     }
     let response = dispatch_settings_request(
         handle.clone(),
@@ -252,7 +253,7 @@ pub(crate) async fn settings_plugins_uninstall(
     install_id: String,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;
@@ -268,7 +269,7 @@ pub(crate) async fn settings_plugins_uninstall(
     if payload.get("managementAction").and_then(Value::as_str) != Some("uninstalled")
         || payload.get("installId").and_then(Value::as_str) != Some(install_id.as_str())
     {
-        return Err("PLUGIN_MANAGEMENT_RESPONSE_INVALID".to_string());
+        return Err("PLUGIN_MANAGEMENT_RESPONSE_INVALID".into());
     }
     let object = payload
         .as_object_mut()
@@ -290,7 +291,7 @@ pub(crate) async fn settings_plugins_collection(
     payload: Value,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let mut request_payload = payload
         .as_object()
@@ -304,7 +305,7 @@ pub(crate) async fn settings_plugins_collection(
         "create" => "plugins.collection.create",
         "update" => "plugins.collection.update",
         "delete" => "plugins.collection.delete",
-        _ => return Err("PLUGIN_COLLECTION_REQUEST_INVALID".to_string()),
+        _ => return Err("PLUGIN_COLLECTION_REQUEST_INVALID".into()),
     };
     let handle = settings_core_handle(&lifecycle)?;
     assert_settings_identity(&shell, &handle, window_generation, &core_generation_id)?;

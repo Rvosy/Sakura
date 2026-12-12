@@ -4,6 +4,7 @@ name: SakuraTTS
 author: Rvosy
 description: 离线合成角色语音，空闲时释放推理资源。
 version: 0.2.0
+runtime: in_process
 entry: plugin:SakuraTTSPlugin
 enabled: true
 priority: 110

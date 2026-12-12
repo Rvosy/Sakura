@@ -130,19 +130,19 @@ class Plugin:
         return application
 
     monkeypatch.setattr("app.core_host.plugin_application.PluginApplicationHost", create_application)
-    config = HostConfig(RuntimeRoots(distribution, user), "startup-phases", "a" * 32)
+    config = HostConfig(RuntimeRoots(distribution, user), "startup-phases")
     controller = ReadinessController(config)
     events = []
-    boundary = RealChatBoundary(config.generation_id, config.generation_credential, user,
+    boundary = RealChatBoundary(config.generation_id, user,
         session_provider=controller.published_session,
         plugin_application_provider=controller.published_plugin_application,
         event_publisher=events.append)
     controller.bind_chat_boundary(boundary)
-    tts = TTSBoundary(config.generation_id, config.generation_credential, user,
+    tts = TTSBoundary(config.generation_id, user,
         session_provider=controller.published_session,
         plugin_application_provider=controller.published_plugin_application)
     controller.set_session_published_callback(tts.warmup_current_selection)
-    settings = PluginSettingsBoundary(config.generation_id, config.generation_credential, config.roots,
+    settings = PluginSettingsBoundary(config.generation_id, config.roots,
         application_provider=controller.published_plugin_application)
     chat_worker = None
     try:
@@ -184,7 +184,7 @@ class Plugin:
         assert optional_pending["state"] == "starting"
         assert optional_pending["sections"] == []
         request = {"id": "early-chat", "kind": "request", "name": "chat.send",
-            "generationId": config.generation_id, "generationCredential": config.generation_credential,
+            "generationId": config.generation_id,
             "payload": {"operationId": "early-chat", "message": "现在能聊天吗？"}}
         boundary.reserve_send(request)
         boundary.handle_send(request)
@@ -275,7 +275,7 @@ class Plugin:
 def test_malformed_character_configuration_keeps_its_stable_readiness_reason(tmp_path):
     shutil.copytree(REPO / "tests/fixtures/runtime_v2/wp_3_01/ready", tmp_path / "user")
     (tmp_path / "user/config/characters.yaml").write_text("[invalid", encoding="utf-8")
-    controller = ReadinessController(HostConfig(RuntimeRoots(tmp_path / "distribution", tmp_path / "user"), "bad-character-config", "a" * 32))
+    controller = ReadinessController(HostConfig(RuntimeRoots(tmp_path / "distribution", tmp_path / "user"), "bad-character-config"))
     try:
         controller.begin({})
         controller._worker.join(5)

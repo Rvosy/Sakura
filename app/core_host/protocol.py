@@ -57,8 +57,6 @@ def validate_envelope(message: Mapping[str, Any]) -> None:
     if kind not in MESSAGE_KINDS:
         raise ProtocolError("INVALID_ENVELOPE", "unknown message kind")
     _require_string(message, "generationId")
-    if kind in {"response", "event"} or "generationCredential" in message:
-        _require_string(message, "generationCredential")
     _require_string(message, "id")
     _require_string(message, "name")
     if not isinstance(message.get("payload"), Mapping):
@@ -232,7 +230,7 @@ def response(
     request: Mapping[str, Any],
     *,
     generation_id: str,
-    generation_credential: str,
+    generation_credential: str | None = None,
     protocol_minor: int = PROTOCOL_MINOR,
     payload: Mapping[str, Any] | None = None,
     error: Mapping[str, Any] | None = None,
@@ -243,7 +241,7 @@ def response(
         "protocolMinor": protocol_minor,
         "kind": "response",
         "generationId": generation_id,
-        "generationCredential": generation_credential,
+        **({"generationCredential": generation_credential} if generation_credential else {}),
         "id": str(request.get("id", "unknown")),
         "name": str(request.get("name", "unknown")),
         "payload": dict(payload or {}),
@@ -262,7 +260,7 @@ def response(
                 current_error, reason_code=str(error.get("code", "REQUEST_FAILED")),
                 stage=str(request.get("name", "request")),
             )
-            known_secrets = [generation_credential]
+            known_secrets = [generation_credential] if generation_credential else []
             def collect_credentials(value: object, depth: int = 0) -> None:
                 if depth > 8:
                     return
@@ -291,7 +289,7 @@ def event(
     request: Mapping[str, Any],
     *,
     generation_id: str,
-    generation_credential: str,
+    generation_credential: str | None = None,
     name: str | None = None,
     payload: Mapping[str, Any] | None = None,
     protocol_minor: int = EVENT_PROTOCOL_MINOR,
@@ -306,7 +304,7 @@ def event(
         "protocolMinor": protocol_minor,
         "kind": "event",
         "generationId": generation_id,
-        "generationCredential": generation_credential,
+        **({"generationCredential": generation_credential} if generation_credential else {}),
         "id": str(request.get("id", "unknown")),
         "name": name or str(request.get("name", "unknown")),
         "payload": dict(payload or {}),

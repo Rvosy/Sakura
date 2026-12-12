@@ -1,56 +1,16 @@
-const MANIFEST_KEYS = Object.freeze([
-  "schemaVersion",
-  "windowGeneration",
-  "sections",
-  "unavailableReasons",
-]);
-const SENSITIVE_KEY = /(password|api.?key|credential$|secret|(^|_)token($|_))/i;
 const STATUSES = new Set(["available", "read_only", "unavailable"]);
 
-function assertNoSensitiveKeys(value) {
-  if (!value || typeof value !== "object") return;
-  for (const [key, child] of Object.entries(value)) {
-    if (SENSITIVE_KEY.test(key)) throw new Error("settings capability manifest contains a sensitive field");
-    assertNoSensitiveKeys(child);
-  }
-}
-
-function reasons(value) {
-  if (
-    !value
-    || typeof value !== "object"
-    || Array.isArray(value)
-    || Object.entries(value).some(([key, reason]) => !key || typeof reason !== "string" || !reason)
-  ) throw new Error("invalid unavailable settings reasons");
-  return Object.freeze({ ...value });
-}
-
 function normalizeManifest(manifest) {
-  if (!manifest.sections || typeof manifest.sections !== "object" || Array.isArray(manifest.sections)) {
-    throw new Error("invalid settings capability sections");
-  }
   const sections = {};
-  for (const [section, value] of Object.entries(manifest.sections)) {
-    if (!section || !value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("invalid settings capability section");
+  for (const [section, value] of Object.entries(manifest.sections || {})) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      console.warn("跳过无效的设置分区", section);
+      continue;
     }
-    if (Object.keys(value).some((key) => !["status", "features"].includes(key))) {
-      throw new Error("invalid settings capability section fields");
-    }
-    if (!STATUSES.has(value.status)) throw new Error("invalid settings capability section status");
-    const status = value.status;
-    const rawFeatures = value.features;
-    if (!rawFeatures || typeof rawFeatures !== "object" || Array.isArray(rawFeatures)) {
-      throw new Error("invalid settings capability features");
-    }
-    const features = {};
-    for (const [feature, featureStatus] of Object.entries(rawFeatures)) {
-      if (!feature || !STATUSES.has(featureStatus)) {
-        throw new Error("invalid settings capability feature status");
-      }
-      features[feature] = featureStatus;
-    }
-    sections[section] = Object.freeze({ status, features: Object.freeze(features) });
+    const status = STATUSES.has(value.status) ? value.status : "unavailable";
+    const features = Object.fromEntries(Object.entries(value.features || {}).map(([key, state]) =>
+      [key, STATUSES.has(state) ? state : "unavailable"]));
+    sections[section] = Object.freeze({ status, features });
   }
   const availableSections = Object.keys(sections).filter((key) => sections[key].status === "available");
   const readOnlySections = Object.keys(sections).filter((key) => sections[key].status === "read_only");
@@ -60,7 +20,7 @@ function normalizeManifest(manifest) {
     sections: Object.freeze(sections),
     availableSections: Object.freeze(availableSections),
     readOnlySections: Object.freeze(readOnlySections),
-    unavailableReasons: reasons(manifest.unavailableReasons),
+    unavailableReasons: Object.fromEntries(Object.entries(manifest.unavailableReasons || {}).filter(([, reason]) => typeof reason === "string")),
   });
 }
 
@@ -69,10 +29,6 @@ export function validateCapabilityManifest(manifest) {
     throw new Error("invalid settings capability manifest");
   }
   if (manifest.schemaVersion !== 1) throw new Error("unsupported settings capability schema");
-  for (const key of MANIFEST_KEYS) {
-    if (!(key in manifest)) throw new Error(`missing settings capability field: ${key}`);
-  }
-  assertNoSensitiveKeys(manifest);
   if (!Number.isSafeInteger(manifest.windowGeneration) || manifest.windowGeneration < 1) {
     throw new Error("invalid settings window generation");
   }

@@ -1,4 +1,5 @@
-//! Authenticated Core requests for the existing desktop capture and rendering owners.
+//! Core requests for the existing desktop capture and rendering owners.
+use crate::shell_lifecycle::CoreCommandError;
 use crate::{
     capture::CaptureManager,
     chat_bridge::ChatEventPublication,
@@ -26,7 +27,7 @@ async fn request(
     lifecycle: State<'_, ShellLifecycleState>,
     name: &'static str,
     payload: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     if window.label() != "main" {
         return Err("PET_WINDOW_REQUIRED".into());
     }
@@ -45,7 +46,7 @@ pub async fn host_interaction_current(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
     generation_id: String,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     request(
         window,
         lifecycle,
@@ -60,7 +61,7 @@ pub async fn host_interaction_state(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
     payload: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     request(window, lifecycle, "host.interaction.state", payload).await
 }
 
@@ -69,7 +70,7 @@ pub async fn host_interaction_presented(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
     payload: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     request(window, lifecycle, "host.interaction.presented", payload).await
 }
 
@@ -78,7 +79,7 @@ pub async fn host_visual_claim(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
     payload: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     request(window, lifecycle, "host.visual.claim", payload).await
 }
 
@@ -87,7 +88,7 @@ pub async fn host_visual_result(
     window: WebviewWindow,
     lifecycle: State<'_, ShellLifecycleState>,
     payload: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     request(window, lifecycle, "host.visual.result", payload).await
 }
 

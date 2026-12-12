@@ -2,6 +2,7 @@
 
 import functools
 import http.server
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -34,7 +35,7 @@ def run():
     output = Path(tempfile.mkdtemp(prefix="sakura-settings-sidebar-"))
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel="msedge", ignore_default_args=["--hide-scrollbars"])
+            browser = playwright.chromium.launch(channel=os.environ.get("SAKURA_BROWSER_CHANNEL", "msedge"), ignore_default_args=["--hide-scrollbars"])
             page = browser.new_page(reduced_motion="reduce")
             page.route("**/settings/settings.js", lambda route: route.fulfill(body=SCRIPT, content_type="text/javascript"))
             for width, height in [(1200, 800), (900, 720), (1000, 640)]:

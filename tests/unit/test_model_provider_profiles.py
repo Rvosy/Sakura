@@ -121,7 +121,7 @@ def test_invalid_save_result_keeps_plugin_section_and_shape_without_values(
     profiles, context = provider
     context.host._invoke_callback = lambda *_args: returned
     application = SimpleNamespace(settings_save=lambda plugin, section, values: context.host.save(plugin, section, values)[1])
-    boundary = PluginSettingsBoundary("generation", "credential", tmp_path, application_provider=lambda: application)
+    boundary = PluginSettingsBoundary("generation", tmp_path, application_provider=lambda: application)
     result = boundary.handle({
         "id": "save-shape", "name": "plugins.settings.save", "protocolMinor": 2,
         "generationId": "generation", "generationCredential": "credential",

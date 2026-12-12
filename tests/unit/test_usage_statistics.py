@@ -38,6 +38,15 @@ def make_trace(root, when):
     return recorder.path
 
 
+def test_incomplete_trace_rows_do_not_block_usage_import_on_upgrade(tmp_path):
+    yesterday = datetime.now().astimezone() - timedelta(days=1)
+    trace = make_trace(tmp_path, yesterday)
+    trace.write_text('{"type":"reply"}\n' + trace.read_text(encoding="utf-8") + '{"type":', encoding="utf-8")
+    summary = UsageStore(tmp_path).snapshot("all")["summary"]
+    assert summary["historicalCalls"] == 1
+    assert summary["totalTokens"] == 120
+
+
 def test_history_import_survives_rotation_and_live_records_are_not_duplicated(tmp_path):
     yesterday = datetime.now().astimezone() - timedelta(days=1)
     trace = make_trace(tmp_path, yesterday)
@@ -124,7 +133,17 @@ def test_statistics_uses_current_builtin_names_and_preserves_unknown_usage(tmp_p
 def test_upgrade_preserves_old_totals_and_enriches_trace_categories(tmp_path):
     from app.storage.usage import trace_replies
     yesterday = datetime.now().astimezone() - timedelta(days=1)
-    trace = make_trace(tmp_path, yesterday)
+    trace = tmp_path / "data/logs/sakura-agent-trace.log"
+    trace.parent.mkdir(parents=True)
+    time = yesterday.isoformat()
+    header = f"追踪编号 : 1\n模型调用 : 1\n时间 : {time}\n"
+    rule = "-" * 60 + "\n"
+    trace.write_text(
+        "=" * 60 + "\n[Agent Trace] 模型请求\n" + rule + header + "模型 : old-model\n用途 : agent_step\n"
+        + rule + "正文\n" + "=" * 60 + "\n[Agent Trace] 模型回复\n" + rule + header
+        + rule + "Token 用量\n  提示词 tokens : 100\n  回复 tokens : 20\n  总计 tokens : 120\n",
+        encoding="utf-8",
+    )
     record = next(trace_replies(trace, {}))
     identity = "trace:" + json.dumps([record["request_time"], record["trace"], record["call"], record["model"]])
     store = UsageStore(tmp_path)
@@ -222,7 +241,7 @@ def test_statistics_counts_human_turns_across_characters_without_counting_reply_
     ]
     for identity, turn, character, kind, payload in rows:
         timeline.append(NewTimelineEntry(identity, turn, character, kind, "chat", now.isoformat(), payload))
-    boundary = UsageStatisticsBoundary("generation", "credential", tmp_path)
+    boundary = UsageStatisticsBoundary("generation", tmp_path)
     request = {"generationId": "generation", "generationCredential": "credential", "name": "usage.statistics.get", "id": "1", "payload": {"period": "today"}}
     result = boundary.handle(request)
     assert result["ok"]
@@ -236,7 +255,7 @@ def test_statistics_counts_human_turns_across_characters_without_counting_reply_
     assert all_turns["daily"] == [{"day": yesterday.date().isoformat(), "turns": 1}, {"day": now.date().isoformat(), "turns": 1}]
     assert boundary.handle({**request, "payload": {"period": "bad"}})["ok"] is False
     with pytest.raises(RuntimeError, match="GENERATION_IDENTITY_MISMATCH"):
-        boundary.handle({**request, "generationCredential": "expired"})
+        boundary.handle({**request, "generationId": "expired"})
 
 
 def test_single_day_groups_actual_usage_and_human_turns_by_hour(tmp_path):
@@ -257,7 +276,7 @@ def test_single_day_groups_actual_usage_and_human_turns_by_hour(tmp_path):
     ]:
         timeline.append(NewTimelineEntry(identity, turn, character, TimelineKind.HUMAN, "chat",
                                          datetime.fromisoformat("2026-10-28T" + hour).astimezone().isoformat(), {"text": "hello"}))
-    boundary = UsageStatisticsBoundary("g", "c", tmp_path)
+    boundary = UsageStatisticsBoundary("g", tmp_path)
     result = boundary.handle({"generationId": "g", "generationCredential": "c", "id": "hours",
         "name": "usage.statistics.get", "payload": {"period": "custom", "startDate": "2026-10-28", "endDate": "2026-10-28"}})["payload"]
     assert result["granularity"] == "hour"

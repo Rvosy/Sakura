@@ -28,10 +28,9 @@ test('native Error causes and stacks survive display without looping on cyclic c
 
 test('Core routing envelopes are readable without losing pipes or lines in the original failure', () => {
   const diagnostic = 'PermissionError: C:\\角色\\model.json\nexpected read | write\n  at load_model:42';
-  const result = errorText(`SETTINGS_LOAD_FAILED|voice|provider|${diagnostic}`);
+  const result = errorText({code: "SETTINGS_LOAD_FAILED", feature: "voice", field: "provider", details: {diagnostics: {diagnostic}}});
   assert.ok(result.startsWith(diagnostic));
   for (const value of ['voice', 'provider']) assert.ok(result.includes(value));
-  assert.ok(!result.includes('SETTINGS_LOAD_FAILED|voice|provider|'));
   assert.equal(errorText(result), result);
 });
 

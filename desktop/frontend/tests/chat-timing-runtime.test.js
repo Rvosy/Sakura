@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createChatTimingController } from "../settings/chat-timing-runtime.js";
+import { createChatTimingController, validateChatTimingSnapshot } from "../settings/chat-timing-runtime.js";
 
 function snapshot(values = {
   subtitleTypingIntervalMs: 28,
@@ -101,3 +101,9 @@ for (const value of ["", "3001", "160.5"]) {
     assert.equal(controller.isDirty(), false);
   });
 }
+
+test("extended and incomplete settings snapshots remain usable", () => {
+  const result = validateChatTimingSnapshot({ ...snapshot(), limits: {}, values: { replySegmentPauseMs: 9000 } });
+  assert.equal(result.values.replySegmentPauseMs, 3000);
+  assert.equal(result.values.subtitleTypingIntervalMs, 28);
+});

@@ -6,8 +6,8 @@ import {
   applyViewerSnapshot,
   collapseViewerRecords,
   filterViewerRecords,
-  validateViewerBootstrap,
-  validateViewerSnapshot,
+  normalizeViewerBootstrap,
+  normalizeViewerSnapshot,
   viewerCopyText,
   viewerInlineSummary,
   viewerItemKey,
@@ -15,7 +15,7 @@ import {
   viewerScopeCounts,
   viewerPluginName,
   viewerPluginOptions,
-} from "./baseline-presentation.js";
+} from "../runtime-log/runtime-log-presentation.js";
 
 installDevtoolsShortcutGuard();
 
@@ -264,7 +264,7 @@ function render(newAfterSequence = Number.MAX_SAFE_INTEGER) {
 }
 
 function applySnapshot(snapshot, { animateAfter = Number.MAX_SAFE_INTEGER } = {}) {
-  viewerState = applyViewerSnapshot(viewerState, validateViewerSnapshot(snapshot));
+  viewerState = applyViewerSnapshot(viewerState, normalizeViewerSnapshot(snapshot));
   pruneViewState();
   render(animateAfter);
 }
@@ -284,7 +284,7 @@ async function bootstrap() {
   refresh.disabled = true;
   status.textContent = "正在读取本次运行记录…";
   try {
-    const result = validateViewerBootstrap(await invoke("runtime_log_viewer_bootstrap"));
+    const result = normalizeViewerBootstrap(await invoke("runtime_log_viewer_bootstrap"));
     applyTheme(result.themeTokens);
     await revealInitialWindow();
     const previousRunId = viewerState?.runId;

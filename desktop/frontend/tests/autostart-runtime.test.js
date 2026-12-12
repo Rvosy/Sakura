@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { autostartErrorMessage, createAutostartSettingsController } from "../settings/autostart-runtime.js";
+import { autostartErrorMessage, createAutostartSettingsController, validateAutostartSnapshot } from "../settings/autostart-runtime.js";
 
 function checkbox() {
   const listeners = new Map();
@@ -72,4 +72,9 @@ test("failed autostart save keeps the draft dirty and discard restores the platf
   controller.discard();
   assert.equal(control.checked, false);
   assert.equal(controller.isDirty(), false);
+});
+
+test("extended and incomplete settings snapshots remain usable", () => {
+  const result = validateAutostartSnapshot({ schemaVersion: 1, windowGeneration: 2, launchAtLogin: "false", extra: 1 });
+  assert.equal(result.launchAtLogin, false);
 });

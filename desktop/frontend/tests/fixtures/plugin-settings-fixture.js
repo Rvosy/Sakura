@@ -34,6 +34,8 @@ export function browserFixture() {
         },
       };
     }
+    get ownerDocument() { return document; }
+    getBoundingClientRect() { return { width: 100 }; }
     get childElementCount() { return this.children.length; }
     get firstChild() { return this.children[0] || null; }
     get lastElementChild() { return this.children.at(-1) || null; }
@@ -124,6 +126,7 @@ export function browserFixture() {
   }
   const document = new Element("document");
   document.createElement = (tagName) => new Element(tagName);
+  document.createElementNS = (_, tag) => document.createElement(tag);
   document.getElementById = (id) => document.querySelectorAll("*").find(element => element.id === String(id)) || null;
   document.body = new Element("body");
   document.append(document.body);
@@ -149,6 +152,8 @@ export function browserFixture() {
   let nextTimer = 0;
   const window = {
     CSSStyleSheet: class { replaceSync() {} },
+    performance, requestAnimationFrame: cb => window.setTimeout(() => cb(performance.now()), 16),
+    cancelAnimationFrame: id => window.clearTimeout(id),
     matchMedia: () => ({ matches: true }),
     setTimeout(callback, milliseconds) { const id = ++nextTimer; timers.set(id, { callback, milliseconds }); return id; },
     clearTimeout(id) { timers.delete(id); },

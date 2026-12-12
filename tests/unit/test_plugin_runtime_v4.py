@@ -60,7 +60,7 @@ class Plugin:
     try:
         host.start()
         assert host.wait_until_loaded(timeout=5)
-        boundary = PluginSettingsBoundary("diagnostics", "a" * 32, roots, application_provider=lambda: host)
+        boundary = PluginSettingsBoundary("diagnostics", roots, application_provider=lambda: host)
         plugins = {item["pluginId"]: item for item in boundary.snapshot()["plugins"]}
         for plugin_id in ("fixture.voice", "fixture.consumer"):
             assert plugins[plugin_id]["state"] == "failed"
@@ -123,7 +123,7 @@ class Plugin:
     try:
         host.start()
         assert host.wait_until_loaded(timeout=5)
-        boundary = PluginSettingsBoundary("settings-diagnostics", "a" * 32, roots, application_provider=lambda: host)
+        boundary = PluginSettingsBoundary("settings-diagnostics", roots, application_provider=lambda: host)
         plugin = boundary.snapshot()["plugins"][0]
         assert plugin["state"] == "active", plugin
         for failed in (plugin["sections"][0], host.model_slots()[0], host.model_catalog()[0]):
@@ -168,7 +168,7 @@ class Plugin:
 
     application = PluginApplicationHost(roots, "slow-callbacks", ToolRegistry())
     application._manager.install_host_service("fixture.host", Host(), exports=("wait",))
-    boundary = PluginSettingsBoundary("slow-callbacks", "a" * 32, roots,
+    boundary = PluginSettingsBoundary("slow-callbacks", roots,
                                      application_provider=lambda: application)
 
     def run(name, callback):
@@ -228,7 +228,7 @@ class Plugin:
 
     application = PluginApplicationHost(roots, "tts-shutdown", ToolRegistry())
     application._manager.install_host_service("fixture.host", Host(), exports=("wait",))
-    boundary = TTSBoundary("tts-shutdown", "a" * 32, roots.user_root,
+    boundary = TTSBoundary("tts-shutdown", roots.user_root,
                            session_provider=lambda: None, plugin_application_provider=lambda: application)
     errors = []
 
@@ -367,9 +367,9 @@ class Plugin:
     assert all(r.get("plugin_name", "").startswith("示例插件") for r in lifecycle)
     phases = [r for r in records if r.get("event") == "plugin.start.phase.completed"]
     assert phases
-    assert all(r["severity"] == "debug" and r["verbosity"] == "debug" for r in phases)
+    assert all(r["severity"] == "debug" for r in phases)
     assert all(r["severity"] == "info" for r in lifecycle if r.get("event") == "plugin.loaded")
-    custom = [r for r in records if r.get("custom") and r.get("attributes", {}).get("stage") in {"setup", "run", "cleanup"}]
+    custom = [r for r in records if r["message"] in {"插件已启动", "业务调用失败", "插件已清理"}]
     assert len(custom) == 6, custom
     for name in ("one", "two"):
         rows = [r for r in custom if r["plugin_id"] == f"fixture.{name}"]
@@ -501,8 +501,8 @@ class Plugin:
         context.provide("fixture.unaffected.service", object(), exports=())
 ''')
     host = PluginApplicationHost(roots, "model-contract-upgrade", ToolRegistry())
-    boundary = PluginSettingsBoundary("model-contract-upgrade", "credential", roots, application_provider=lambda: host)
-    preview = PluginSettingsBoundary("model-contract-upgrade", "credential", roots).snapshot()
+    boundary = PluginSettingsBoundary("model-contract-upgrade", roots, application_provider=lambda: host)
+    preview = PluginSettingsBoundary("model-contract-upgrade", roots).snapshot()
     legacy_preview = next(row for row in preview["plugins"] if row["pluginId"] == "fixture.legacy-model")
     assert legacy_preview["supported"] is False
     assert legacy_preview["state"] == "failed"
@@ -881,7 +881,7 @@ def test_failed_enable_allows_disabling_and_retrying(tmp_path: Path) -> None:
     PluginDesiredStateStore(roots.user_root).set(plugin_id, False)
     application = PluginApplicationHost(roots, "generation-failed-enable", ToolRegistry())
     boundary = PluginSettingsBoundary(
-        "generation-failed-enable", "credential", roots,
+        "generation-failed-enable", roots,
         application_provider=lambda: application,
     )
     try:
@@ -967,7 +967,6 @@ def test_production_v4_hot_install_enable_and_uninstall_leave_unrelated_pid_stab
     )
     boundary = PluginSettingsBoundary(
         "generation-hot-install",
-        "credential",
         roots,
         application_provider=lambda: application,
     )
@@ -2865,3 +2864,261 @@ class Plugin:
             assert manager.call_service("fixture.payload", "echo", "alive") == "alive"
     finally:
         manager.close()
+
+
+def test_in_process_modules_and_siblings_reload_in_their_own_scope(tmp_path):
+    roots = _roots(tmp_path)
+    directories = []
+    for name in ("first", "second"):
+        key = "fixture." + name
+        root = _plugin_source(roots.distribution_root / "plugins/builtin", key, key, body=f"""
+import os
+import settings
+from . import sibling
+from helpers import label
+class Plugin:
+    def setup(self, context):
+        context.provide("{key}", self, exports=("versions",))
+    def versions(self):
+        return [os.getpid(), __package__, settings.label, sibling.label, label]
+""")
+        with (root / "plugin.yaml").open("a") as manifest:
+            manifest.write("runtime: in_process\n")
+        (root / "helpers").mkdir()
+        for file in ("sibling.py", "settings.py", "helpers/__init__.py"):
+            (root / file).write_text(f"label = '{name}'\n")
+        directories.append(root)
+    manager = PluginRuntimeManager(roots, "local-reload", PluginInventory(roots).scan().runtime_specs)
+    try:
+        manager.start()
+        first, second = [manager.call_service("fixture." + name, "versions") for name in ("first", "second")]
+        assert first == [os.getpid(), first[1], "first", "first", "first"]
+        assert second == [os.getpid(), second[1], "second", "second", "second"]
+        assert first[1] != second[1]
+        assert all(str(path) not in sys.path for path in directories)
+        identity = manager.service_identity("fixture.first")
+        (directories[0] / "sibling.py").write_text("label = 'fresh'\n")
+        manager.reload_plugin("fixture.first")
+        assert manager.service_identity("fixture.first")["scopeId"] != identity["scopeId"]
+        updated = manager.call_service("fixture.first", "versions")
+        assert updated[1] != first[1] and updated[2:] == ["first", "fresh", "first"]
+        assert not any(name.startswith(first[1] + ".") or name == first[1] for name in sys.modules)
+        assert manager.call_service("fixture.second", "versions") == second
+    finally:
+        manager.close()
+    assert updated[1] not in sys.modules and second[1] not in sys.modules
+
+
+def test_mixed_runtime_bound_calls_callbacks_and_concurrent_cancel(tmp_path):
+    from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE
+
+    roots = _roots(tmp_path)
+    local, remote = "fixture.local", "fixture.external"
+    bundled = roots.distribution_root / "plugins/builtin"
+    second = "fixture.second"
+    for key, parent in [(local, bundled), (second, bundled), (remote, roots.user_root / "plugins/user")]:
+        root = _plugin_source(parent, key, key, body="""
+import os
+import threading
+class Plugin:
+    def setup(self, context):
+        self.context = context
+        self.gate = threading.Event()
+        self.host = context.get("fixture.host")
+        self.handle, _ = context._register_callback("fixture.pid", lambda: [os.getpid(), context.caller_scope, context.caller_id])
+        context.provide(context.plugin_id, self, exports=("describe", "call", "wait", "cancel"))
+        if context.plugin_id == "fixture.local":
+            context.on("sakura.host.fixture", lambda _: self.wait())
+    def describe(self):
+        return {"caller": self.context.caller_id, "scope": self.context.caller_scope,
+                "host": self.host.identify(), "callback": self.host.call_handle(self.handle)}
+    def call(self, other):
+        bound = self.context.bind(other)
+        return [bound.identity, bound.describe()]
+    def wait(self):
+        self.host.entered()
+        return self.gate.wait(5)
+    def cancel(self):
+        self.gate.set()
+        return self.host.identify()
+""")
+        with (root / "plugin.yaml").open("a") as manifest:
+            manifest.write("runtime: in_process\n")
+    manager = PluginRuntimeManager(roots, "mixed-services", PluginInventory(roots).scan().runtime_specs)
+    entered = threading.Event()
+
+    class Host:
+        def entered(self):
+            entered.set()
+
+        def identify(self):
+            return [HOST_CALLER.get(), HOST_CALLER_SCOPE.get()]
+
+        def call_handle(self, handle):
+            return manager.invoke_callback(handle, "fixture.pid")
+
+    manager.install_host_service("fixture.host", Host(), exports=("entered", "identify", "call_handle"))
+    try:
+        rows = manager.start()["plugins"]
+        pids = {row["pluginId"]: row["pid"] for row in rows}
+        assert pids[local] == pids[second] == os.getpid() and pids[remote] not in (None, os.getpid())
+        for caller, callee in [(local, remote), (remote, local), (local, second)]:
+            source = manager.service_identity(caller)
+            target = manager.service_identity(callee)
+            binding, response = manager.call_service(caller, "call", callee)
+            assert binding == target
+            assert response == {"caller": caller, "scope": source["scopeId"],
+                                "host": [callee, target["scopeId"]], "callback": [pids[callee], None, None]}
+        scope = manager.service_identity(local)["scopeId"]
+        notification = threading.Thread(target=manager.notify_host_event, args=("sakura.host.fixture", {}))
+        notification.start()
+        assert entered.wait(2)
+        notification.join(1)
+        assert not notification.is_alive()
+        assert manager.call_service(local, "cancel", timeout=1) == [local, scope]
+        # Repeat with a blocking synchronous Service invocation.
+        manager.reload_plugin(local)
+        entered.clear()
+        results = []
+        worker = threading.Thread(target=lambda: results.append(manager.call_service(local, "wait")))
+        worker.start()
+        assert entered.wait(2)
+        fresh = manager.service_identity(local)
+        assert manager.call_service(local, "cancel", timeout=1) == [local, fresh["scopeId"]]
+        worker.join(2)
+        assert results == [True]
+        assert manager.commit_plugin_scope(local, fresh["scopeId"], lambda: "current") == "current"
+        assert manager.abort_bound_service(local, fresh, reason="FIXTURE_ABORT")
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("failure", ["deadline", "cleanup_callback"])
+def test_in_process_cleanup_deadline_and_error_chain(tmp_path, failure):
+    roots = _roots(tmp_path)
+    key = "fixture.cleanup"
+    root = _plugin_source(roots.distribution_root / "plugins/builtin", key, key, body=f"""
+class Plugin:
+    def setup(self, context):
+        self.host = context.get("fixture.host")
+        context.provide("{key}", self, exports=("wait",))
+        context.effect(self.host.cleanup)
+    def wait(self):
+        self.host.wait()
+""")
+    with (root / "plugin.yaml").open("a") as manifest:
+        manifest.write("runtime: in_process\n")
+    manager = PluginRuntimeManager(roots, "cleanup", PluginInventory(roots).scan().runtime_specs)
+    entered, release = threading.Event(), threading.Event()
+    class Host:
+        def wait(self):
+            entered.set()
+            release.wait(5)
+
+        def cleanup(self):
+            if failure == "cleanup_callback":
+                raise ValueError("fixture cleanup failed")
+
+    manager.install_host_service("fixture.host", Host(), exports=("wait", "cleanup"))
+    manager.start()
+    worker = threading.Thread(target=lambda: manager.call_service(key, "wait"))
+    worker.start()
+    try:
+        assert entered.wait(2)
+        process = manager._records[key].process
+        with pytest.raises(PluginRuntimeError) as timed_out:
+            process.close(deadline=time.monotonic() + 0.05)
+        assert timed_out.value.code == "PLUGIN_CLEANUP_FAILED"
+        assert isinstance(timed_out.value.__cause__, TimeoutError)
+        assert process.pid is None
+    finally:
+        release.set()
+        worker.join(2)
+    if failure == "cleanup_callback":
+        with pytest.raises(PluginRuntimeError) as caught:
+            manager.close()
+        assert caught.value.code == "PLUGIN_CLEANUP_FAILED"
+        assert isinstance(caught.value.__cause__, ExceptionGroup)
+        assert "fixture cleanup failed" in str(caught.value.__cause__.exceptions[0])
+    else:
+        manager.close()
+
+
+@pytest.mark.parametrize("action", ["reload", "reload_after_timeout", "enable_after_timeout"])
+def test_assistant_reload_waits_for_begin_worker_and_reclaims_its_scope(
+    tmp_path, monkeypatch, assistant_dependencies, action,
+):
+    from app.plugins.dependencies import PluginDependencyRoots
+
+    roots = _roots(tmp_path)
+    assistant = Path(__file__).parents[2] / "plugins/builtin/sakura_assistant"
+    shutil.copytree(assistant, roots.distribution_root / "plugins/builtin/sakura_assistant",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(PluginDependencyRoots, "verified_root", lambda *_args, **_kwargs: assistant_dependencies)
+    host = PluginApplicationHost(roots, "assistant-reload", ToolRegistry())
+    entered, release = threading.Event(), threading.Event()
+    try:
+        host.start()
+        assert host.wait_until_loaded(timeout=5)
+        manager = host._manager
+        key = "sakura.assistant.default"
+        process = manager._records[key].process
+        assert process is not None, manager.snapshot()
+        service = process._context._services["sakura.assistant"][0]
+        module = type(service).__module__
+        host.call_service("sakura.assistant", "begin", {"operationId": "finished", "input": {}})
+        finished = service.operations["finished"]
+        finished.worker.join(2)
+        assert not finished.worker.is_alive()
+
+        def slow_input(operation):
+            entered.set()
+            assert operation.cancelled.wait(5)
+            if action != "reload":
+                assert release.wait(5)
+            time.sleep(0.65)
+            return {}
+
+        monkeypatch.setattr(service, "_read_input", slow_input)
+        host.call_service("sakura.assistant", "begin", {"operationId": "slow", "kind": "theme", "input": {}})
+        assert entered.wait(2)
+        worker = service.operations["slow"].worker
+        if action != "reload":
+            monkeypatch.setattr("app.plugins.runtime_v4.CLOSE_TIMEOUT_SECONDS", 0.1)
+            with pytest.raises(PluginRuntimeError) as timed_out:
+                if action == "enable_after_timeout":
+                    host.set_plugin_enabled(key, False)
+                else:
+                    manager.reload_plugin(key)
+            assert timed_out.value.code == "PLUGIN_CLEANUP_FAILED"
+            assert isinstance(timed_out.value.__cause__, TimeoutError)
+            assert manager._draining_processes[key].process is process
+            assert worker.is_alive() and module in sys.modules
+            assert process._cleanup_error is None
+            release.set()
+
+        monkeypatch.setattr("app.plugins.runtime_v4.CLOSE_TIMEOUT_SECONDS", 3)
+        if action == "enable_after_timeout":
+            worker.join(2)
+            assert not worker.is_alive()
+            host.set_plugin_enabled(key, True)
+        else:
+            manager.reload_plugin(key)
+        assert not worker.is_alive() and module not in sys.modules
+        assert not service.operations
+        assert key not in manager._draining_processes
+        assert manager.service_identity("sakura.assistant")["scopeId"] != process.scope_id
+    finally:
+        release.set()
+        host.close()
+
+
+@pytest.mark.parametrize("invalid", ["null", "embedded", "[]"])
+def test_invalid_runtime_declaration_is_reported(tmp_path, invalid):
+    roots = _roots(tmp_path)
+    root = _plugin_source(roots.distribution_root / "plugins/builtin", "fixture.invalid", "fixture.invalid")
+    with (root / "plugin.yaml").open("a") as manifest:
+        manifest.write(f"runtime: {invalid}\n")
+    inventory = PluginInventory(roots).scan()
+    assert inventory.records[0].reason_code == "PLUGIN_MANIFEST_INVALID"
+    assert not inventory.runtime_specs

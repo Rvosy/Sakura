@@ -159,8 +159,6 @@ def test_real_core_routes_scoped_screen_visual_and_detach_protocol(tmp_path):
                      "host.screen.result", "host.visual.claim", "host.visual.result"):
             rejected = desktop(name, {"generationId": "retired"})
             assert rejected["error"]["code"] == "GENERATION_MISMATCH"
-        unauthorized = desktop("host.interaction.detach", generationCredential="invalid")
-        assert unauthorized["error"]["code"] == "GENERATION_CREDENTIAL_MISMATCH"
         assert desktop("host.interaction.current")["payload"]["idle"], "rejected detach cannot change UI state"
 
         receipt = action("apply")
@@ -229,7 +227,7 @@ def test_visual_selection_reports_saved_preference_when_runtime_rebind_fails(tmp
         manifest["visuals"]["resources"].append({**manifest["visuals"]["resources"][0], "id": "numeric-2"})
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         user_root = package.parents[1]
-        settings = CharacterSettingsBoundary("generation", "credential", user_root,
+        settings = CharacterSettingsBoundary("generation", user_root,
             plugin_application_provider=lambda: application)
         registry = CharacterRegistry(user_root)
         settings._settings.save_character_selection(registry, "character", {})
@@ -279,13 +277,13 @@ def test_visual_selection_reserves_idle_chat_while_validating_resource(tmp_path,
         manifest["visuals"]["resources"].append({**manifest["visuals"]["resources"][0], "id": "numeric-2"})
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         user_root = package.parents[1]
-        settings = CharacterSettingsBoundary("generation", "credential", user_root,
+        settings = CharacterSettingsBoundary("generation", user_root,
             plugin_application_provider=lambda: application)
         registry = CharacterRegistry(user_root)
         settings._settings.save_character_selection(registry, "character", {})
         application.bind_visual_character(registry.get("character"))
         session = SimpleNamespace(character=registry.get("character"))
-        boundary = RealChatBoundary("generation", "credential", user_root, session_provider=lambda: session)
+        boundary = RealChatBoundary("generation", user_root, session_provider=lambda: session)
         application._chat_boundary = boundary
         application.bind_visual_selector(settings.select_visual_resource)
         state = boundary.current_host_state()

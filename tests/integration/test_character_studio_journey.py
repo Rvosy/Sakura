@@ -66,7 +66,7 @@ def _write_character(root: Path) -> None:
 
 def test_character_studio_current_character_publish_and_export_journey(tmp_path: Path) -> None:
     _write_character(tmp_path)
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     bootstrap = _call(boundary, "studio.bootstrap", {"initialCharacterId": "sakura"})
     assert bootstrap["selectedCharacterId"] == "sakura"
     opened = _call(boundary, "studio.character.open", {"characterId": "sakura"})
@@ -78,7 +78,7 @@ def test_character_studio_current_character_publish_and_export_journey(tmp_path:
         {"workspaceId": opened["workspaceId"], "doc": doc},
     )
 
-    resumed_boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    resumed_boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     resumed = _call(
         resumed_boundary,
         "studio.character.open",
@@ -110,7 +110,7 @@ def test_character_studio_current_character_publish_and_export_journey(tmp_path:
 
 
 def test_character_studio_reference_preview_descriptor_stays_core_private(tmp_path: Path) -> None:
-    boundary = CharacterStudioBoundary(GENERATION, CREDENTIAL, tmp_path)
+    boundary = CharacterStudioBoundary(GENERATION, tmp_path)
     created = _call(
         boundary,
         "studio.character.create",

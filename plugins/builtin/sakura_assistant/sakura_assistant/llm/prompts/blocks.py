@@ -96,25 +96,9 @@ def build_segment_protocol(
     return render_blocks(blocks)
 
 
-
-
-def context_acquisition_strategy_block(*, allow_screen_observation: bool) -> PromptBlock:
-    rules = [
-        "- 你是主动陪伴型 Agent；信息不足、用户输入简短模糊或需要核实时，可以直接使用低风险只读工具补上下文。",
-    ]
-    if allow_screen_observation:
-        rules.extend(
-            [
-                "- 需要理解当前画面、报错、界面状态或用户可能卡住时，可以调用 observe_screen。",
-                "- 本轮已有 screen_context、screen_contexts 或图片时，不要重复截图。",
-            ]
-        )
-    else:
-        rules.append("- 当前没有可用的自主屏幕观察工具；不要请求截图，也不要臆造当前屏幕内容。")
-    rules.extend(
-        [
-            "- 依赖最新、外部、公开或不确定的信息时，主动使用可用的网页搜索工具；搜索摘要不足以回答时，再读取具体网页正文。",
-            "- 信息足够就停止工具调用并自然回复，不要为了显得主动而循环调用。",
-        ]
+def context_acquisition_strategy_block() -> PromptBlock:
+    return PromptBlock(
+        None,
+        "在用户请求范围内，按本轮 tools 列表中的工具描述和参数 schema 按需发起原生 tool_calls。\n"
+        "依据已获得的信息回答，缺少依据时如实说明。信息足够或工具配额用尽时，按回复协议回答。",
     )
-    return PromptBlock(None, "主动获取上下文策略：\n" + "\n".join(rules))

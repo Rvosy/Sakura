@@ -87,7 +87,7 @@ def test_readiness_initialization_retains_uncaught_producer_error(tmp_path, monk
             pass
 
     controller = ReadinessController(
-        HostConfig(RuntimeRoots(tmp_path, tmp_path), "diagnostic-generation", "a" * 32),
+        HostConfig(RuntimeRoots(tmp_path, tmp_path), "diagnostic-generation"),
         initializer_factory=lambda *_args: Initializer(),
     )
     try:
@@ -101,19 +101,6 @@ def test_readiness_initialization_retains_uncaught_producer_error(tmp_path, monk
         assert "initialize" in attributes["exception_stack"]
     finally:
         controller.close()
-
-
-def test_host_config_repr_excludes_generation_credential() -> None:
-    config = HostConfig(
-        roots=RuntimeRoots(
-            Path("/isolated/not-read/secret-repr"),
-            Path("/isolated/not-read/secret-repr"),
-        ),
-        generation_id="generation",
-        generation_credential=PLANTED_CREDENTIAL,
-    )
-
-    assert PLANTED_CREDENTIAL not in repr(config)
 
 
 def test_reader_and_readiness_repr_hide_provider_secrets(tmp_path: Path) -> None:

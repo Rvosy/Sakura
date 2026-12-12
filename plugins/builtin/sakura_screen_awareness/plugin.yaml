@@ -4,6 +4,7 @@ name: 主动屏幕感知
 author: Rvosy
 description: 定时观察屏幕并与当前角色自然接话。
 version: 1.0.0
+runtime: in_process
 entry: plugin:ScreenAwarenessPlugin
 enabled: true
 provides: []

@@ -20,7 +20,7 @@ import yaml
 
 from app.plugins.app_compatibility import app_version_reason
 from app.plugins.dependencies import PluginDependencyError, PluginDependencyRoots
-from app.plugins.models import PLUGIN_API_V4_VERSION, PluginSpec
+from app.plugins.models import PLUGIN_API_V4_VERSION, PLUGIN_RUNTIME_MODES, PluginSpec
 from app.plugins.inventory import PluginDesiredStateStore, PluginInventory
 from app.plugins.visuals import visual_capabilities_from_manifest
 from app.storage.atomic import atomic_write_text
@@ -507,6 +507,7 @@ class LocalPluginInstaller:
             requires=declarations["requires"],
             plugin_root=plugin_root,
             source="user",
+            runtime=raw.get("runtime"),
             visuals=visual_capabilities_from_manifest(
                 raw.get("visuals", []), declarations["provides"], plugin_root=plugin_root, issues=[],
             ),
@@ -525,6 +526,8 @@ class LocalPluginInstaller:
         for key in ("enabled", "required"):
             if key in raw and not isinstance(raw[key], bool):
                 raise PluginInstallError("PLUGIN_MANIFEST_INVALID")
+        if "runtime" in raw and raw["runtime"] not in PLUGIN_RUNTIME_MODES:
+            raise PluginInstallError("PLUGIN_MANIFEST_INVALID")
         if "optional" in raw:
             raise PluginInstallError("PLUGIN_MANIFEST_INVALID")
         for key in ("permissions", "provides", "requires"):

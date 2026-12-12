@@ -28,7 +28,7 @@ test("menu positioning remains inside every viewport edge", () => {
   );
 });
 
-test("the capability manifest fails closed and ignores unknown actions", () => {
+test("the menu ignores unknown actions and defaults missing lists", () => {
   const manifest = validateProductMenuManifest({
     schemaVersion: 1,
     availableActions: [
@@ -55,12 +55,10 @@ test("the capability manifest fails closed and ignores unknown actions", () => {
   ]);
   assert.deepEqual(manifest.checkedActions, [PRODUCT_MENU_ACTIONS.subtitleZh, PRODUCT_MENU_ACTIONS.topmost]);
   assert.equal(manifest.unavailableReason, "尚未迁移");
-  assert.throws(() => validateProductMenuManifest({ schemaVersion: 1 }), /MANIFEST_INVALID/);
-  assert.throws(() => validateProductMenuManifest({
-    schemaVersion: 2,
-    availableActions: [],
-    checkedActions: [],
-  }), /MANIFEST_INVALID/);
+  assert.deepEqual(validateProductMenuManifest({}).availableActions, []);
+  assert.deepEqual(validateProductMenuManifest({ schemaVersion: 2,
+    availableActions: ["future", PRODUCT_MENU_ACTIONS.history], extra: true }).availableActions,
+    [PRODUCT_MENU_ACTIONS.history]);
 });
 
 test("keyboard focus wraps and supports Home and End", () => {

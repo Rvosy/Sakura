@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -40,24 +39,17 @@ class ToolSettingsBoundary:
     def __init__(
         self,
         generation_id: str,
-        generation_credential: str,
         app_root: Path,
         *,
         runtime_apply: Callable[[RuntimeLoopSettings], None] | None = None,
     ) -> None:
         self._generation_id = generation_id
-        self._generation_credential = generation_credential
         self._path = StoragePaths(app_root).system_config()
         self._save_lock = threading.Lock()
         self._runtime_apply = runtime_apply
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
-        supplied = request.get("generationCredential")
-        if (
-            request.get("generationId") != self._generation_id
-            or not isinstance(supplied, str)
-            or not hmac.compare_digest(supplied, self._generation_credential)
-        ):
+        if request.get("generationId") != self._generation_id:
             raise RuntimeError("GENERATION_IDENTITY_MISMATCH")
         try:
             name = request.get("name")
@@ -77,7 +69,6 @@ class ToolSettingsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=2,
                 payload=result,
             )
@@ -85,7 +76,6 @@ class ToolSettingsBoundary:
             return response(
                 request,
                 generation_id=self._generation_id,
-                generation_credential=self._generation_credential,
                 protocol_minor=2,
                 error=error.public_error(),
             )

@@ -38,7 +38,6 @@ def request(request_id: str, name: str, payload: dict[str, object] | None = None
         "protocolMinor": 1,
         "kind": "request",
         "generationId": GENERATION_ID,
-        "generationCredential": GENERATION_CREDENTIAL,
         "id": request_id,
         "name": name,
         "payload": payload if payload is not None else (
@@ -120,7 +119,6 @@ def start_host(
     )
     _capture_stderr(process)
     assert process.stdin is not None
-    process.stdin.write(bytes.fromhex(GENERATION_CREDENTIAL))
     process.stdin.flush()
     return process
 
@@ -292,65 +290,13 @@ def test_clean_stdin_eof_exits_without_output_or_residual_thread(tmp_path: Path)
         stop_host(process)
 
 
-@pytest.mark.parametrize("credential", [None, "77" * 16])
-def test_real_host_rejects_missing_or_wrong_message_credential_without_echo(
-    tmp_path: Path,
-    credential: str | None,
-) -> None:
+@pytest.mark.parametrize("extensions", [{}, {"generationCredential": "legacy", "futureField": 1}])
+def test_real_host_starts_with_a_framed_hello(tmp_path, extensions):
     process = start_host(isolated_app_root(tmp_path))
     try:
-        message = request("bad-credential", "system.hello")
-        if credential is None:
-            del message["generationCredential"]
-        else:
-            message["generationCredential"] = credential
-        assert process.stdin is not None
-        process.stdin.write(encode_frame(message))
-        process.stdin.flush()
-        assert process.wait(timeout=5) == 74
-        assert process.stdout is not None
-        assert process.stdout.read() == b""
-        assert process.stderr is not None
-        stderr = _stderr_text(process)
-        assert "CORE_HOST_TRANSPORT_ERROR TransportFailure" in stderr
-        assert GENERATION_CREDENTIAL not in stderr
-        if credential:
-            assert credential not in stderr
-    finally:
-        stop_host(process)
-
-
-def test_real_host_rejects_missing_bootstrap_credential_without_protocol_output(
-    tmp_path: Path,
-) -> None:
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "app.core_host",
-            "--distribution-root",
-            str(REPO_ROOT),
-            "--user-root",
-            str(isolated_app_root(tmp_path)),
-            "--generation-id",
-            GENERATION_ID,
-        ],
-        cwd=REPO_ROOT,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=flags,
-    )
-    _capture_stderr(process)
-    assert process.stdin is not None
-    process.stdin.close()
-    try:
-        assert process.wait(timeout=5) == 74
-        assert process.stdout is not None
-        assert process.stdout.read() == b""
-        assert process.stderr is not None
-        assert "TransportFailure" in _stderr_text(process)
+        hello = exchange(process, {**request("hello", "system.hello"), **extensions})
+        assert hello["ok"]
+        assert "generationCredential" not in hello
     finally:
         stop_host(process)
 

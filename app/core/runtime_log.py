@@ -1,22 +1,20 @@
 from __future__ import annotations
 
-import re
 import sys
 import threading
-from contextlib import contextmanager
+from functools import lru_cache
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from app.plugins.sakura_plugin_sdk import prepare_log_payload
 from app.storage.paths import StoragePaths
-from app.core.diagnostics import exception_diagnostics, DIAGNOSTIC_TEXT_KEYS, TRACE_LIMIT, safe_diagnostic_text
+from app.core.diagnostics import exception_diagnostics
+from app.core.interaction import get_interaction_id
 
 
 DEBUG_KEY = "SAKURA_DEBUG"
 DEBUG_BODY_KEY = "SAKURA_DEBUG_BODY"
-RUNTIME_LOG_EXTERNAL_ONLY_KEY = "SAKURA_RUNTIME_LOG_EXTERNAL_ONLY"
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _EXTERNAL_SINK_LOCK = threading.RLock()
 _EXTERNAL_SINK: Callable[["LogEvent"], object] | None = None
@@ -42,175 +40,21 @@ SEVERITY_DEBUG = "debug"
 SEVERITY_INFO = "info"
 SEVERITY_WARNING = "warning"
 SEVERITY_ERROR = "error"
-_SEVERITY_RANK = {
-    SEVERITY_TRACE: 0,
-    SEVERITY_DEBUG: 1,
-    SEVERITY_INFO: 2,
-    SEVERITY_WARNING: 3,
-    SEVERITY_ERROR: 4,
-}
+_SEVERITIES = {"trace", "debug", "info", "warning", "error"}
 _MAX_BODY_SUMMARY_CHARS = 160
 _MAX_LIST_ITEMS = 8
-
-
-_ERROR_MARKERS = (
-    "error",
-    "exception",
-    "fail",
-    "failed",
-    "timeout",
-    "不可用",
-    "失败",
-    "异常",
-    "错误",
-    "超时",
-    "无效",
-)
-_WARNING_MARKERS = (
-    "fallback",
-    "warning",
-    "回退",
-    "警告",
-)
-_SUPPRESSED_MESSAGES = {
-    ("plugineventbus", "订阅事件"),
-    ("plugineventbus", "派发事件"),
-    ("promptinspector", "Prompt 构建完成"),
-    ("promptspector", "Prompt 构建完成"),
-    ("api", "准备发送聊天补全请求"),
-    ("api", "准备发送原生工具聊天补全请求"),
-}
-_TRACE_MESSAGES: set[tuple[str, str]] = set()
-_DEBUG_MESSAGES = {
-    ("latency", "交互阶段"),
-    ("api", "准备发送聊天补全请求"),
-    ("api", "准备发送原生工具聊天补全请求"),
-    ("api", "HTTP 请求成功"),
-    ("api", "模型原始文本返回"),
-    ("api", "原生工具模型返回"),
-    ("promptspector", "Prompt 构建完成"),
-    ("promptinspector", "Prompt 构建完成"),
-    ("tts", "安排 Qt 多媒体播放器预热"),
-    ("tts", "开始预热 Qt 多媒体播放器"),
-    ("tts", "Qt 多媒体播放器已初始化"),
-}
-_LATENCY_STAGE_EVENT = "agent.interaction.stage"
-_KEY_EVENT_MESSAGES = {
-    ("api", "准备发送聊天补全请求"): ("api.request.started", "发送模型请求"),
-    ("api", "准备发送原生工具聊天补全请求"): ("api.request.started", "发送模型请求"),
-    ("api", "HTTP 请求成功"): ("api.request.finished", "模型请求成功"),
-    ("api", "HTTP 请求失败"): ("api.request.failed", "模型请求失败"),
-    ("api", "模型原始文本返回"): ("api.response.received", "收到模型回复"),
-    ("api", "原生工具模型返回"): ("api.response.received", "收到模型回复"),
-    ("agentruntime", "开始处理用户消息"): ("agent.turn.started", "开始处理用户消息"),
-    ("agentruntime", "多步循环完成，返回模型回复"): ("agent.turn.finished", "模型回复已生成"),
-    ("agentruntime", "工具调用完成"): ("tool.execution.finished", "工具执行完成"),
-    ("agentruntime", "准备工具调用"): ("tool.execution.started", "准备执行工具"),
-    ("agentruntime", "工具调用等待用户确认"): ("tool.execution.waiting_confirmation", "工具等待确认"),
-    ("agentruntime", "请求屏幕观察 follow-up"): ("screen.capture.started", "模型请求观察屏幕"),
-    ("agentruntime", "最终回复生成完成"): ("reply.processing.finished", "回复处理完成"),
-    ("agentruntime", "最终回复结构异常，准备请求模型修复"): ("reply.processing.repair_started", "回复格式异常，尝试修复"),
-    ("agentruntime", "最终回复修复后仍不合格，使用安全兜底"): ("reply.processing.failed", "回复修复失败，使用安全兜底"),
-    ("agentruntime", "最终回复结构修复成功"): ("reply.processing.finished", "回复格式修复完成"),
-    ("toolregistry", "准备工具执行"): ("tool.execution.started", "准备执行工具"),
-    ("toolregistry", "开始执行工具"): ("tool.execution.started", "开始执行工具"),
-    ("toolregistry", "工具等待用户确认"): ("tool.execution.waiting_confirmation", "工具等待确认"),
-    ("toolregistry", "工具执行成功"): ("tool.execution.finished", "工具执行完成"),
-    ("toolregistry", "工具执行失败"): ("tool.execution.failed", "工具执行失败"),
-    ("toolregistry", "工具执行异常"): ("tool.execution.failed", "工具执行异常"),
-    ("tts", "发送 GPT-SoVITS 请求"): ("tts.request.started", "送入 TTS：GPT-SoVITS"),
-    ("tts", "发送 Genie TTS 请求"): ("tts.request.started", "送入 TTS：Genie"),
-    ("tts", "GPT-SoVITS 请求成功"): ("tts.request.finished", "TTS 合成完成：GPT-SoVITS"),
-    ("tts", "GPT-SoVITS HTTP 失败"): ("tts.request.failed", "TTS 合成失败：GPT-SoVITS"),
-    ("tts", "GPT-SoVITS 请求失败"): ("tts.request.failed", "TTS 合成失败：GPT-SoVITS"),
-    ("tts", "GPT-SoVITS 请求超时"): ("tts.request.failed", "TTS 合成失败：GPT-SoVITS"),
-    ("tts", "GPT-SoVITS 返回空音频"): ("tts.request.failed", "TTS 合成失败：GPT-SoVITS"),
-    ("tts", "Genie 临时音频已写入"): ("tts.request.finished", "TTS 合成完成：Genie"),
-    ("tts", "音频请求失败"): ("tts.request.failed", "TTS 合成失败"),
-    ("tts", "开始播放音频"): ("tts.playback.started", "开始播放音频"),
-    ("tts", "音频播放完成"): ("tts.playback.finished", "音频播放完成"),
-    ("tts", "提交播放请求"): ("tts.synthesis.started", "开始合成语音"),
-    ("tts", "提交预生成请求"): ("tts.synthesis.started", "开始预生成语音"),
-    ("tts", "预生成音频已就绪"): ("tts.synthesis.finished", "语音预生成完成"),
-    ("tts", "播放失败，已继续显示字幕"): ("tts.playback.failed", "语音播放失败，已继续显示字幕"),
-    ("tts", "预生成失败，已继续字幕流程"): ("tts.synthesis.failed", "语音预生成失败，已继续字幕流程"),
-    ("tts", "开始后台预热 TTS 服务"): ("tts.service.started", "开始预热 TTS 服务"),
-    ("tts", "后台预热 TTS 服务完成"): ("tts.service.ready", "TTS 服务预热完成"),
-    ("tts", "后台预热 TTS 服务失败"): ("tts.service.failed", "TTS 服务预热失败"),
-    ("tts", "后台预热 TTS 服务异常"): ("tts.service.failed", "TTS 服务预热异常"),
-    ("petwindow", "开始手动框选截图"): ("screen.capture.started", "开始框选截图"),
-    ("petwindow", "手动框选截图启动失败"): ("screen.capture.failed", "截图启动失败"),
-    ("petwindow", "手动框选截图已附加到下一条消息"): ("screen.capture.attached", "截图已附加到下一条消息"),
-    ("petwindow", "手动框选截图已取消"): ("screen.capture.cancelled", "截图已取消"),
-    ("petwindow", "屏幕观察失败"): ("screen.capture.failed", "屏幕观察失败"),
-    ("petwindow", "屏幕观察 follow-up 已排队"): ("screen.capture.attached", "屏幕观察已附加到模型请求"),
-    ("petwindow", "主动事件屏幕观察 follow-up 已排队"): ("screen.capture.attached", "主动屏幕观察已附加"),
-    ("screenawareness", "主动屏幕上下文已缓存"): ("screen.capture.attached", "主动截图已缓存"),
-    ("screenawareness", "主动屏幕上下文批次已附加"): ("screen.capture.attached", "截图批次已附加"),
-    ("petwindow", "用户消息入队"): ("chat.request.received", "对话请求已接收"),
-    ("petwindow", "收到 Agent 回复"): ("reply.display.completed", "回复已送达界面"),
-    ("tts", "已启动本地 GPT-SoVITS 服务"): ("tts.service.started", "已启动 GPT-SoVITS 服务"),
-    ("tts", "本地 GPT-SoVITS 服务启动并探测成功"): ("tts.service.ready", "GPT-SoVITS 服务已就绪"),
-    ("tts", "已启动本地 Genie TTS 服务"): ("tts.service.started", "已启动 Genie TTS 服务"),
-    ("tts", "本地 Genie TTS 服务启动并探测成功"): ("tts.service.ready", "Genie TTS 服务已就绪"),
-    ("tts", "服务探测成功"): ("tts.service.ready", "TTS 服务探测成功"),
-    ("tts", "Genie 服务探测成功"): ("tts.service.ready", "Genie TTS 服务探测成功"),
-    ("tts", "Genie API 端点探测失败"): ("tts.service.probe.failed", "Genie TTS 服务探测失败"),
-    ("tts", "Genie API 端点探测返回非 JSON"): ("tts.service.probe.failed", "Genie TTS 服务探测响应无效"),
-    ("tts", "角色权重切换完成"): ("tts.weights.ready", "TTS 角色权重切换完成"),
-    ("startup", "初始主窗口服务已创建"): ("startup.window_services.created", "初始主窗口服务已创建"),
-    ("startup", "后台启动服务已创建"): ("startup.background_services.created", "后台启动服务已创建"),
-    ("startup", "后台启动服务已注入窗口"): ("startup.background_services.injected", "后台启动服务已注入窗口"),
-    ("pluginmanager", "插件已加载"): ("plugin.loaded", "插件已加载"),
-    ("context", "Prompt 依赖已就绪"): ("context.dependencies.ready", "Prompt 依赖已就绪"),
-    ("context", "Prompt 依赖未就绪，继续降级对话"): ("context.dependencies.degraded", "Prompt 依赖未就绪，继续降级对话"),
-    ("memory", "开始后台记忆整理"): ("memory.curation.started", "开始后台记忆整理"),
-    ("memory", "后台记忆整理完成"): ("memory.curation.finished", "后台记忆整理完成"),
-    ("memory", "后台记忆整理失败，稍后将重试"): ("memory.curation.failed", "后台记忆整理失败，稍后将重试"),
-}
-_CHANNEL_ALIASES = {
-    "api": "api",
-    "agentruntime": "agent",
-    "chat": "chat",
-    "chatworker": "agent",
-    "latency": "agent",
-    "context": "context",
-    "memory": "memory",
-    "screen": "screen",
-    "screenawareness": "screen",
-    "reply": "reply",
-    "toolregistry": "tool",
-    "tool": "tool",
-    "tts": "tts",
-    "plugin": "plugin",
-    "pluginmanager": "plugin",
-    "plugineventbus": "plugin",
-    "startup": "app",
-    "crash": "app",
-    "config": "config",
-    "migration": "config",
-    "history": "storage",
-    "storage": "storage",
-    "ui": "ui",
-    "input": "ui",
-    "petwindow": "ui",
-}
 
 
 @dataclass(frozen=True)
 class LogEvent:
     timestamp: str
     severity: str
-    verbosity: int
     channel: str
     event: str
     message: str
-    trace_id: str = ""
     attributes: Any | None = None
-    event_is_fixed: bool = False
     plugin_id: str | None = None
     plugin_name: str | None = None
-    custom: bool = False
 
 
 def register_external_sink(sink: Callable[[LogEvent], object]) -> None:
@@ -285,73 +129,37 @@ def log_event(
     当前调用链存在交互 ID 时自动附加 interaction_id 字段，
     使一次交互的全链路日志（模型/工具/TTS/存储）可按 ID 串联。
     """
-    external_sink = _registered_external_sink()
-    if external_sink is None:
-        return
-    channel_key = _channel_key(channel)
-    if (channel_key, str(message)) in _SUPPRESSED_MESSAGES:
-        return
-    attributes = _attach_interaction_id(attributes)
-    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    normalized_channel = _normalize_channel(channel_key)
-    event_is_fixed = bool(str(event or "").strip()) or (
-        channel_key,
-        str(message),
-    ) in _KEY_EVENT_MESSAGES
-    event_name, display_message = _resolve_event(channel_key, normalized_channel, message, event)
-    attributes = _with_body_free_metrics(event_name, attributes)
-    display_message = _message_with_attributes(event_name, display_message, attributes)
-    resolved_severity = _normalize_severity(
-        severity or _infer_severity(message, attributes)
-    )
-    # Like logging.exception(), capture the handled failure before its context is
-    # lost. Explicit producer diagnostics remain authoritative.
-    current_error = sys.exception()
-    if current_error is not None and resolved_severity in {"warning", "error"}:
-        fields = dict(attributes) if isinstance(attributes, dict) else {}
-        captured = diagnostic_attributes(current_error, reason_code=str(fields.get("code", event_name)), stage=str(fields.get("stage", event_name)))
-        attributes = {**captured, **fields}
-    resolved_verbosity = (
-        int(verbosity)
-        if verbosity is not None
-        else _default_verbosity(channel_key, message, resolved_severity, event_name)
-    )
-    trace_id = _trace_id_from_attributes(attributes)
-    record = LogEvent(
-        timestamp=timestamp,
-        severity=resolved_severity,
-        verbosity=resolved_verbosity,
-        channel=normalized_channel,
-        event=event_name,
-        message=display_message,
-        trace_id=trace_id,
-        attributes=attributes,
-        event_is_fixed=event_is_fixed,
-        plugin_id=plugin_id,
-        plugin_name=plugin_name,
-    )
-
-    try:
-        external_sink(record)
-    except Exception:
-        # Logging must never affect Core work.
-        pass
+    _submit(severity or ("error" if sys.exception() is not None else "info"), channel, message, attributes,
+            event, plugin_id, plugin_name)
 
 
-@contextmanager
-def suppress_runtime_logs():
-    """Compatibility scope: host logging has no fallback outputs to suppress."""
-    yield
+def _submit(
+    severity: str, channel: str, message: str, fields: Any, event: str | None,
+    plugin_id: str | None, plugin_name: str | None,
+) -> bool:
+    if not external_runtime_sink_active():
+        return False
+    severity = normalize_severity(severity)
+    fields = _attach_interaction_id(fields)
+    attributes = dict(fields) if isinstance(fields, dict) else {}
+    event = event or attributes.get("event") or "runtime.message"
+    error = sys.exception()
+    if error is not None and severity in {"warning", "error"}:
+        captured = diagnostic_attributes(
+            error, reason_code=str(attributes.get("reason_code") or attributes.get("code") or event),
+            stage=str(attributes.get("stage") or channel),
+        )
+        attributes = {**captured, **attributes}
+    return submit_external_log_event(LogEvent(
+        timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), severity=severity,
+        channel=str(channel or "app").lower(), event=str(event), message=message,
+        attributes=attributes, plugin_id=plugin_id, plugin_name=plugin_name,
+    ))
 
 
 def _attach_interaction_id(data: Any) -> Any:
     """data 为 dict 或 None 时附加当前 interaction_id；调用方已显式给出则不覆盖。"""
-    try:
-        from app.core.interaction import get_interaction_id
-
-        interaction_id = get_interaction_id()
-    except Exception:
-        return data
+    interaction_id = get_interaction_id()
     if not interaction_id:
         return data
     if data is None:
@@ -361,183 +169,13 @@ def _attach_interaction_id(data: Any) -> Any:
     return data
 
 
-def _channel_key(channel: str) -> str:
-    return str(channel or "runtime").strip().lower()
-
-
-def _normalize_channel(channel_key: str) -> str:
-    return _CHANNEL_ALIASES.get(channel_key, channel_key or "runtime")
-
-
-def _resolve_event(
-    channel_key: str,
-    normalized_channel: str,
-    message: str,
-    event: str | None,
-) -> tuple[str, str]:
-    if event:
-        return _normalize_event_name(event, normalized_channel, message), str(message)
-    rule = _KEY_EVENT_MESSAGES.get((channel_key, str(message)))
-    if rule is not None:
-        return rule
-    return _derive_event_name(normalized_channel, message), str(message)
-
-
-def _message_with_attributes(event_name: str, message: str, attributes: Any | None) -> str:
-    if event_name == _LATENCY_STAGE_EVENT and isinstance(attributes, dict):
-        label = attributes.get("stage_label")
-        if isinstance(label, str) and label.strip():
-            return f"交互阶段：{label.strip()}"
-    if event_name == "api.response.received" and isinstance(attributes, dict):
-        names = _tool_call_names(attributes.get("tool_calls"))
-        if names:
-            return f"收到工具调用：{names}"
-        if attributes.get("tool_calls") == []:
-            return "收到模型回复"
-    if event_name == "tool.execution.finished" and isinstance(attributes, dict):
-        name = attributes.get("tool_name") or attributes.get("name")
-        elapsed = attributes.get("elapsed_ms")
-        if name and elapsed is not None:
-            return f"工具执行完成：{name} {elapsed}ms"
-        if name:
-            return f"工具执行完成：{name}"
-    if event_name == "tool.execution.failed" and isinstance(attributes, dict):
-        name = attributes.get("tool_name") or attributes.get("name")
-        if name:
-            return f"工具执行失败：{name}"
-    if event_name == "tts.request.started" and isinstance(attributes, dict):
-        text = attributes.get("text")
-        if isinstance(text, str):
-            return f"{message} {len(text)}字"
-    if event_name == "tts.request.failed" and isinstance(attributes, dict):
-        error = attributes.get("error") or attributes.get("message") or attributes.get("reason")
-        if error:
-            return f"{message}：{error}"
-    if event_name == "tts.request.finished" and isinstance(attributes, dict):
-        pieces: list[str] = []
-        byte_count = attributes.get("bytes") or attributes.get("audio_bytes")
-        duration_ms = attributes.get("duration_ms")
-        if byte_count is not None:
-            pieces.append(f"{byte_count}B")
-        if duration_ms is not None:
-            pieces.append(f"{duration_ms}ms")
-        if pieces:
-            return f"{message} {' '.join(pieces)}"
-    return message
-
-
-def _with_body_free_metrics(event_name: str, attributes: Any | None) -> Any:
-    if not isinstance(attributes, dict):
-        return attributes
-    output = attributes
-    if event_name.startswith(("tts.request.", "tts.synthesis.")):
-        text = attributes.get("text")
-        if isinstance(text, str) and "text_chars" not in attributes:
-            output = {**attributes, "text_chars": len(text)}
-    return output
-
-
-def _tool_call_names(tool_calls: Any) -> str:
-    if not isinstance(tool_calls, list) or not tool_calls:
-        return ""
-    names: list[str] = []
-    for call in tool_calls:
-        if not isinstance(call, dict):
-            continue
-        name = call.get("name")
-        if not name and isinstance(call.get("function"), dict):
-            name = call["function"].get("name")
-        if name:
-            names.append(str(name))
-    if not names:
-        return ""
-    if len(names) > 3:
-        return "、".join(names[:3]) + f" 等 {len(names)} 个"
-    return "、".join(names)
-
-
-def _normalize_event_name(event: str, channel: str, message: str) -> str:
-    text = str(event or "").strip().lower()
-    if text:
-        cleaned = re.sub(r"[^a-z0-9_.-]+", "_", text).strip("._-")
-        if cleaned:
-            return cleaned
-    return _derive_event_name(channel, message)
-
-
-def _derive_event_name(channel: str, message: str) -> str:
-    ascii_text = str(message).encode("ascii", errors="ignore").decode("ascii").lower()
-    slug = re.sub(r"[^a-z0-9]+", "_", ascii_text).strip("_")
-    if not slug:
-        slug = "event"
-    return f"{channel}.{slug[:64]}"
-
-
-def _infer_severity(message: str, attributes: Any | None) -> str:
-    text = str(message).lower()
-    if any(marker.lower() in text for marker in _ERROR_MARKERS):
-        return SEVERITY_ERROR
-    if _data_has_error_value(attributes):
-        return SEVERITY_ERROR
-    if any(marker.lower() in text for marker in _WARNING_MARKERS):
-        return SEVERITY_WARNING
-    return SEVERITY_INFO
-
-
-def _data_has_error_value(data: Any | None) -> bool:
-    if not isinstance(data, dict):
-        return False
-    for key, value in data.items():
-        normalized = str(key).lower()
-        if normalized not in {"error", "exception", "error_body", "reason", "message"}:
-            continue
-        if value in (None, "", False, 0):
-            continue
-        if normalized in {"reason", "message"} and "失败" not in str(value) and "error" not in str(value).lower():
-            continue
-        return True
-    return False
-
-
-def _normalize_severity(severity: str) -> str:
+def normalize_severity(severity: object) -> str:
     value = str(severity or SEVERITY_INFO).strip().lower()
     if value == "warn":
         value = SEVERITY_WARNING
     if value == "fatal":
         value = SEVERITY_ERROR
-    return value if value in _SEVERITY_RANK else SEVERITY_INFO
-
-
-def _default_verbosity(
-    channel_key: str,
-    message: str,
-    severity: str,
-    event_name: str,
-) -> int:
-    if _SEVERITY_RANK.get(severity, 0) >= _SEVERITY_RANK[SEVERITY_WARNING]:
-        return 0
-    key = (channel_key, str(message))
-    if key in _TRACE_MESSAGES:
-        return 5
-    if key in _DEBUG_MESSAGES:
-        return 3
-    if event_name == _LATENCY_STAGE_EVENT:
-        return 3
-    if key in _KEY_EVENT_MESSAGES or event_name == "chat.finished":
-        return 1
-    if event_name.startswith(("startup.", "crash.", "api.", "tts.", "tool.", "plugin.")):
-        return 1
-    if channel_key in {"ui", "input", "petwindow"}:
-        return 5
-    return 3
-
-
-def _trace_id_from_attributes(attributes: Any | None) -> str:
-    if isinstance(attributes, dict):
-        value = attributes.get("trace_id")
-        if value:
-            return str(value)
-    return ""
+    return value if value in _SEVERITIES else SEVERITY_INFO
 
 
 def summarize_text(
@@ -628,8 +266,18 @@ def _bool_value(value: Any, default: bool) -> bool:
 
 
 def _load_debug_values() -> dict[str, Any]:
-    from app.config.yaml_config import load_yaml_mapping
     config_path = StoragePaths(Path(__file__).resolve().parents[2]).system_config()
+    try:
+        modified = config_path.stat().st_mtime_ns
+    except OSError:
+        return {}
+    return _cached_debug_values(config_path, modified)
+
+
+@lru_cache(maxsize=1)
+def _cached_debug_values(config_path: Path, modified: int) -> dict[str, Any]:
+    from app.config.yaml_config import load_yaml_mapping
+
     try:
         system_config = load_yaml_mapping(config_path)
     except (OSError, ValueError):
@@ -642,26 +290,4 @@ def log_message(
     severity: str, message: str, *, fields: Any = None,
     component: str = "app", plugin_id: str | None = None, plugin_name: str | None = None,
 ) -> bool:
-    """Submit a custom event to the same host pipeline as fixed runtime events."""
-    try:
-        message, attributes = prepare_log_payload(message, fields)
-        # Custom log fields normally have a small display budget. Exception
-        # diagnostics use the same dedicated, bounded path as fixed events.
-        diagnostics = {}
-        current_error = sys.exception()
-        if current_error is not None and severity in {"warning", "warn", "error"}:
-            context = fields if isinstance(fields, dict) else {}
-            diagnostics = diagnostic_attributes(current_error,
-                reason_code=str(context.get("reason_code", context.get("code", "RUNTIME_ERROR"))),
-                stage=str(context.get("stage", component)))
-        if isinstance(fields, dict):
-            diagnostics.update({key: value for key, value in fields.items() if key in DIAGNOSTIC_TEXT_KEYS or key in {"cause_type", "cause_code", "validation_field", "error_type", "exception_site", "errno", "winerror"}})
-        attributes.update({key: safe_diagnostic_text(value, TRACE_LIMIT) if isinstance(value, str) else value for key, value in diagnostics.items()})
-        attributes = _attach_interaction_id(attributes)
-        return submit_external_log_event(LogEvent(
-            timestamp="", severity=severity, verbosity=2, channel=component,
-            event="runtime.message", message=message, attributes=attributes,
-            plugin_id=plugin_id, plugin_name=plugin_name, custom=True,
-        ))
-    except Exception:
-        return False
+    return _submit(severity, component, message, fields, None, plugin_id, plugin_name)

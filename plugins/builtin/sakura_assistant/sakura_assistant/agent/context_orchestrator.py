@@ -306,6 +306,7 @@ def _collect_provider_fragments(
                         "ContextOrchestrator",
                         "插件上下文片段类型无效，已跳过",
                         {"provider_id": provider.provider_id, "index": index},
+                        severity="warning",
                     )
                     continue
                 if fragment.required and not fragment.content.strip():
@@ -342,6 +343,7 @@ def _collect_provider_fragments(
                         stage="context_provider",
                     ),
                 },
+                severity="warning",
             )
             normalized = []
         check_cancelled(cancel_checker)
@@ -354,6 +356,9 @@ def _collect_provider_fragments(
 def _recent_context_messages(messages: Sequence[ChatMessage]) -> tuple[ContextMessage, ...]:
     normalized: list[ContextMessage] = []
     for message in messages:
+        provenance = message_provenance(message)
+        if provenance is not None and provenance.kind == "tool_result":
+            continue
         role = str(message.get("role", "")).strip()
         if role not in {"user", "assistant"}:
             continue

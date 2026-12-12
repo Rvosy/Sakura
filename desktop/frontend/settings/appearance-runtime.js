@@ -1,3 +1,7 @@
+import { APPEARANCE_LIMITS, validateAppearanceValues } from "../pet/appearance.js";
+import { settingLimits } from "../core/setting-values.js";
+export { validateAppearanceValues };
+
 import { toLegacyThemeTokens } from "../core/theme-runtime.js";
 
 const THEME_FIELDS = Object.freeze([
@@ -13,17 +17,6 @@ const THEME_FIELDS = Object.freeze([
   ["bubbleBackground", "bubble_background_color", "气泡背景色"],
   ["border", "border_color", "边框色"],
 ]);
-const VALUE_FIELDS = Object.freeze([
-  "portraitScalePercent",
-  "controlPanelWidth",
-  "bubbleMaxHeight",
-  "controlPanelVerticalOffset",
-  "inputBarOffset",
-  "speechFontSize",
-  "nameFontSize",
-  "inputFontSize",
-]);
-const VISUAL_EFFECT_MODES = new Set(["solid", "gaussian_blur", "liquid_glass"]);
 const LAYOUT_FIELDS = Object.freeze([
   "controlPanelWidth",
   "bubbleMaxHeight",
@@ -36,7 +29,6 @@ const LAYOUT_TRACE_KINDS = Object.freeze({
   controlPanelVerticalOffset: "layout-control-panel-vertical-offset",
   inputBarOffset: "layout-input-bar-offset",
 });
-const HEX = /^#[0-9a-f]{6}$/i;
 const NOOP_INTERACTION_TRACE = Object.freeze({
   enabled: false,
   createGesture: () => null,
@@ -55,50 +47,7 @@ function stable(value) {
 
 function transientCharacterPresentationError(error) {
   return /CHARACTER_PRESENTATION_(?:NOT_READY|UNAVAILABLE)|LIFECYCLE_STATE_UNAVAILABLE/i
-    .test(String(error?.message || error || ""));
-}
-
-export function validateAppearanceValues(values, limits) {
-  if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error("外观设置格式无效");
-  const output = {};
-  for (const field of VALUE_FIELDS) {
-    const limit = limits?.[field];
-    const value = values[field];
-    if (
-      !Array.isArray(limit)
-      || limit.length !== 3
-      || !limit.every(Number.isSafeInteger)
-      || !Number.isSafeInteger(value)
-      || value < limit[0]
-      || value > limit[1]
-    ) {
-      throw new Error(`外观字段超出允许范围：${field}`);
-    }
-    output[field] = value;
-  }
-  if (!VISUAL_EFFECT_MODES.has(values.visualEffectMode)) {
-    throw new Error("输入栏外观效果无效");
-  }
-  output.visualEffectMode = values.visualEffectMode;
-  if (typeof values.bubbleAutoExpand !== "boolean") {
-    throw new Error("气泡扩展设置无效");
-  }
-  output.bubbleAutoExpand = values.bubbleAutoExpand;
-  const theme = values.themeTokens;
-  if (
-    !theme
-    || typeof theme !== "object"
-    || Array.isArray(theme)
-    || Object.keys(theme).length !== THEME_FIELDS.length
-  ) {
-    throw new Error("角色主题字段不完整");
-  }
-  output.themeTokens = {};
-  for (const [field] of THEME_FIELDS) {
-    if (!HEX.test(theme[field] || "")) throw new Error(`主题颜色无效：${field}`);
-    output.themeTokens[field] = theme[field].toLowerCase();
-  }
-  return Object.freeze(output);
+    .test(String(error?.code || error?.message || error || ""));
 }
 
 export function validateAppearanceSnapshot(snapshot) {
@@ -118,9 +67,10 @@ export function validateAppearanceSnapshot(snapshot) {
   }
   return Object.freeze({
     ...snapshot,
+    limits: settingLimits(APPEARANCE_LIMITS, snapshot.limits),
     appearance: Object.freeze({
       ...publication,
-      values: validateAppearanceValues(publication.values, snapshot.limits),
+      values: validateAppearanceValues(publication.values, snapshot.limits, presentation.themeTokens),
     }),
   });
 }

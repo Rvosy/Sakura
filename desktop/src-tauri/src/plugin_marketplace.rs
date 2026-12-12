@@ -1,4 +1,5 @@
 //! Registry downloads stay in the Shell; Core owns plugin installation.
+use crate::shell_lifecycle::CoreCommandError;
 use crate::{
     download_sources::{self, DownloadSources},
     product_shell,
@@ -257,7 +258,7 @@ pub(crate) async fn settings_marketplace_catalog(
     market: State<'_, MarketplaceState>,
     progress: Channel<Value>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let context = settings_response_payload(
         dispatch_settings_request(
@@ -327,7 +328,7 @@ pub(crate) async fn startup_plugin_catalog(
     market: State<'_, MarketplaceState>,
     lifecycle: State<'_, ShellLifecycleState>,
     coordinator: State<'_, crate::update_settings::UpdateCoordinator>,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<Value>, CoreCommandError> {
     if window.label() != "main" {
         return Err("PET_WINDOW_REQUIRED".into());
     }
@@ -390,7 +391,7 @@ pub(crate) async fn settings_marketplace_install(
     sources: State<'_, DownloadSources>,
     shell: State<'_, product_shell::ProductShellState>,
     lifecycle: State<'_, ShellLifecycleState>,
-) -> Result<Value, String> {
+) -> Result<Value, CoreCommandError> {
     product_shell::validate_settings_window(&window)?;
     let handle = settings_core_handle(&lifecycle)?;
     product_shell::assert_settings_identity(

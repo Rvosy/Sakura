@@ -16,9 +16,6 @@ from plugins.optional.sakura_mem0.boundary import MemoryBoundary
 
 
 GENERATION_A = "generation-character-a"
-GENERATION_B = "generation-character-b"
-CREDENTIAL_A = "credential-character-a"
-CREDENTIAL_B = "credential-character-b"
 NOW = "2026-08-29T12:00:00+08:00"
 
 
@@ -54,7 +51,6 @@ def _character_request(character_id: str) -> dict[str, object]:
         "protocolMinor": 2,
         "kind": "request",
         "generationId": GENERATION_A,
-        "generationCredential": CREDENTIAL_A,
         "id": "switch-to-b",
         "name": "characters.settings.select",
         "payload": {"characterId": character_id},
@@ -63,7 +59,6 @@ def _character_request(character_id: str) -> dict[str, object]:
 
 def _history_request(
     generation_id: str,
-    credential: str,
     character_id: str,
     *,
     cursor: str | None = None,
@@ -73,7 +68,6 @@ def _history_request(
         "protocolMinor": 2,
         "kind": "request",
         "generationId": generation_id,
-        "generationCredential": credential,
         "id": f"history-{generation_id}",
         "name": "ui.history.page",
         "payload": {
@@ -203,8 +197,9 @@ def test_a_b_a_switch_keeps_character_memory_history_and_generation_services_iso
     _select_on_disk(root, "alpha")
 
     old_character_service = PluginCharacterStore(root)
-    settings = CharacterSettingsBoundary(GENERATION_A, CREDENTIAL_A, root,
-        apply_switch=lambda: old_character_service.set_current("beta"))
+    settings = CharacterSettingsBoundary(
+        GENERATION_A, root, apply_switch=lambda: old_character_service.set_current("beta")
+    )
     changed = settings.handle(_character_request("beta"))
     assert changed["payload"]["changePlan"] == "character_switch"
     assert changed["payload"]["snapshot"]["currentCharacterId"] == "beta"
@@ -247,28 +242,27 @@ def test_a_b_a_switch_keeps_character_memory_history_and_generation_services_iso
     _append_history(timeline, "beta", 1)
     alpha_history = HistoryBoundary(
         GENERATION_A,
-        CREDENTIAL_A,
         root,
         character_provider=lambda: "alpha",
     )
     beta_history = HistoryBoundary(
         GENERATION_A,
-        CREDENTIAL_A,
         root,
         character_provider=lambda: "beta",
     )
     alpha_page = alpha_history.handle(
-        _history_request(GENERATION_A, CREDENTIAL_A, "alpha")
+        _history_request(GENERATION_A, "alpha")
     )
     beta_page = beta_history.handle(
-        _history_request(GENERATION_A, CREDENTIAL_A, "beta")
+        _history_request(GENERATION_A, "beta")
     )
-    stale_cursor = beta_history.handle(
+    alpha_cursor = alpha_page["payload"]["beforeCursor"]
+    assert alpha_cursor
+    reset_page = beta_history.handle(
         _history_request(
             GENERATION_A,
-            CREDENTIAL_A,
             "beta",
-            cursor=alpha_page["payload"]["beforeCursor"],
+            cursor=alpha_cursor,
         )
     )
     assert {item["payload"]["text"] for item in alpha_page["payload"]["entries"]} <= {
@@ -278,8 +272,10 @@ def test_a_b_a_switch_keeps_character_memory_history_and_generation_services_iso
     assert [item["payload"]["text"] for item in beta_page["payload"]["entries"]] == [
         "beta history 1"
     ]
-    assert stale_cursor["ok"] is False
-    assert stale_cursor["error"]["code"] == "TIMELINE_CURSOR_INVALID"
+    assert reset_page["ok"] is True
+    assert reset_page["payload"]["cursorReset"] is True
+    assert reset_page["payload"]["characterId"] == "beta"
+    assert reset_page["payload"]["entries"] == beta_page["payload"]["entries"]
 
     _select_on_disk(root, "alpha")
     assert PluginCharacterStore(root).current("fixture.plugin")["id"] == "alpha"

@@ -14,7 +14,7 @@ window.fixture = {
   calls: [], listeners: {},
   snapshot: {
     title: '语音合成失败', message: '模型加载失败', themeTokens: {},
-    details: 'TTS_SYNTHESIS_FAILED|voice|model|FileNotFoundError: C:\\角色\\voice.ckpt\n'
+    details: 'FileNotFoundError: C:\\角色\\voice.ckpt\n'
       + '异常链：PluginApiError: synthesis failed\nCaused by: FileNotFoundError: voice.ckpt\n\n'
       + '调用栈：Traceback (most recent call last):\n'
       + '  File "C:\\Sakura\\provider.py", line 42, in load_model\n'.repeat(400)

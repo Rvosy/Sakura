@@ -1,29 +1,37 @@
-"""Core-owned Plugin Runtime v4 manager and per-plugin process clients."""
+"""Core-owned Plugin Runtime v4 for bundled and isolated plugins."""
 
 from __future__ import annotations
 
-import os
+import builtins
+import codecs
+import importlib
+import importlib.machinery
 import math
+import os
 import secrets
 import signal
 import subprocess
 import sys
 import threading
 import time
-import codecs
+from collections import deque
+from concurrent.futures import Future, wait
+from contextlib import ExitStack, contextmanager
+from contextvars import Context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Mapping, Sequence
 
 from app.plugin_sdk.sakura_process import terminate_process_tree
 from app.plugins.dependencies import PluginDependencyError, PluginDependencyRoots
+from app.plugins.dependency_imports import dependency_dll_handles, dependency_import_paths
 from app.plugins.inventory import RuntimePluginSpec
 from app.plugins.models import PLUGIN_API_V4_VERSION, PluginSpec
 from app.plugins.process_paths import process_path
 from app.plugins.host_services import HOST_CALLER, HOST_CALLER_LOG_METADATA, HOST_CALLER_SCOPE
-from app.plugins.sakura_plugin_sdk import PluginApiError, RpcPeer, json_value
+from app.plugins.sakura_plugin_sdk import PluginApiError, PluginContext, RpcPeer, json_value, _exception_diagnostics, _safe_exception_message
 from app.storage.paths import StoragePaths
 from app.storage.runtime_roots import RuntimeRoots, coerce_runtime_roots
 
@@ -144,7 +152,7 @@ class _RuntimeRecord:
     spec: PluginSpec
     state: str = "failed"
     reason_code: str = "NOT_STARTED"
-    process: "_PluginProcess | None" = None
+    process: "_InProcessPlugin | _PluginProcess | None" = None
     pid: int | None = None
     compatibility_reason: str = "READY"
     diagnostics: dict[str, object] = field(default_factory=dict)
@@ -154,7 +162,7 @@ class _RuntimeRecord:
 class _ServiceBinding:
     provider_id: str
     exports: frozenset[str]
-    process: "_PluginProcess | None" = None
+    process: "_InProcessPlugin | _PluginProcess | None" = None
     host_service: object | None = None
 
 
@@ -162,7 +170,7 @@ class _ServiceBinding:
 class _CallbackBinding:
     plugin_id: str
     shape: str
-    process: "_PluginProcess"
+    process: "_InProcessPlugin | _PluginProcess"
 
 
 @dataclass(frozen=True)
@@ -174,7 +182,7 @@ class _HostRegistration:
 
 @dataclass(frozen=True)
 class _DrainingProcess:
-    process: "_PluginProcess"
+    process: "_InProcessPlugin | _PluginProcess"
     deadline: float
 
 
@@ -523,7 +531,7 @@ class _PluginProcess:
     def close(self, *, deadline: float | None = None) -> None:
         snapshot = self._snapshot_for_close()
         if snapshot is None:
-            self.wait_for_cleanup()
+            self.wait_for_cleanup(deadline=deadline)
             return
         self._run_cleanup(lambda: self._close_owned_process(snapshot, deadline))
 
@@ -612,9 +620,12 @@ class _PluginProcess:
             # Completion means the attempt returned, not that stopping succeeded.
             self._cleanup_complete.set()
 
-    def wait_for_cleanup(self) -> None:
+    def wait_for_cleanup(self, *, deadline: float | None = None) -> None:
         """A removed Service is not evidence that its owned process has stopped."""
-        self._cleanup_complete.wait()
+        timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        if not self._cleanup_complete.wait(timeout):
+            raise PluginRuntimeError("PLUGIN_CLEANUP_FAILED", plugin_id=self._spec.plugin_id) from TimeoutError(
+                "插件进程清理尚未结束")
         if self._cleanup_error is not None:
             raise PluginRuntimeError("PLUGIN_CLEANUP_FAILED", plugin_id=self._spec.plugin_id) from self._cleanup_error
 
@@ -685,6 +696,292 @@ class _PluginProcess:
         close_handle.argtypes = [wintypes.HANDLE]
         close_handle.restype = wintypes.BOOL
         close_handle(wintypes.HANDLE(handle))
+
+
+_path_lock = threading.Lock()
+_path_users: dict[str, int] = {}
+
+
+@contextmanager
+def _import_path(path):
+    name = str(path)
+    with _path_lock:
+        if name in _path_users:
+            _path_users[name] += 1
+        elif name not in sys.path:
+            sys.path.append(name)
+            _path_users[name] = 1
+    try:
+        yield
+    finally:
+        with _path_lock:
+            if name in _path_users:
+                _path_users[name] -= 1
+                if not _path_users[name]:
+                    del _path_users[name]
+                    sys.path.remove(name)
+
+
+class _PluginSource(importlib.machinery.SourceFileLoader):
+    def __init__(self, name, path, scoped_import):
+        super().__init__(name, path)
+        self.scoped_import = scoped_import
+
+    def exec_module(self, module):
+        # Each scope sees the current source even for same-size edits in one second.
+        module.__dict__["__builtins__"] = {**vars(builtins), "__import__": self.scoped_import}
+        exec(self.source_to_code(self.get_data(self.path), self.path), module.__dict__)
+
+
+class _PluginImports:
+    def __init__(self, plugin_id, scope_id, plugin_root):
+        self.name = "_sakura_inproc_" + plugin_id.replace(".", "_").replace("-", "_") + "_" + scope_id
+        self.root = plugin_root
+        self._resources = ExitStack()
+
+    def open(self, dependency_root):
+        packages = {p.name for p in self.root.iterdir() if (p / "__init__.py").is_file()}
+        self._local_names = packages | {p.stem for p in self.root.glob("*.py")}
+        if dependency_root is not None:
+            for path in dependency_import_paths(dependency_root, windows=os.name == "nt"):
+                self._resources.enter_context(_import_path(path))
+            for handle in dependency_dll_handles(dependency_root):
+                self._resources.callback(handle.close)
+        package = ModuleType(self.name)
+        package.__package__ = self.name
+        package.__path__ = [str(self.root)]
+        sys.modules[self.name] = package
+        sys.meta_path.insert(0, self)
+        self._resources.callback(sys.meta_path.remove, self)
+
+    def find_spec(self, fullname, path, target=None):
+        if not fullname.startswith(self.name + "."):
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        if spec and isinstance(spec.loader, importlib.machinery.SourceFileLoader):
+            spec.loader = _PluginSource(fullname, spec.origin, self._import)
+        return spec
+
+    def _import(self, name, globals=None, locals=None, fromlist=(), level=0):
+        first = name.partition(".")[0]
+        if level == 0 and first in self._local_names:
+            qualified = self.name + "." + name
+            if fromlist:
+                return builtins.__import__(qualified, globals, locals, fromlist)
+            importlib.import_module(qualified)
+            return sys.modules[self.name + "." + first]
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    def close(self):
+        self._resources.close()
+        for name in tuple(sys.modules):
+            if name == self.name or name.startswith(self.name + "."):
+                sys.modules.pop(name, None)
+
+
+class _InProcessPlugin:
+    def __init__(self, *, roots, spec, dependency_root, request_handler):
+        self._spec = spec
+        self.scope_id = secrets.token_hex(16)
+        self._root = spec.plugin_root.resolve()
+        self._data_dir = StoragePaths(roots.user_root).plugin_data_for(spec.plugin_id)
+        self._imports = _PluginImports(spec.plugin_id, self.scope_id, self._root)
+        self._dependency_root = dependency_root
+        self._request_handler = request_handler
+        self._state = threading.Lock()
+        self._context: PluginContext | None = None
+        self._closing = False
+        self._initializing = False
+        self._active_calls = 0
+        self._context_closed = False
+        self._close_deadline = None
+        self._cleanup_complete = threading.Event()
+        self._cleanup_error = None
+        self._notifications = deque()
+        self._notifying = False
+        self._started = time.monotonic()
+        self._stage = "prepare"
+
+    @property
+    def pid(self):
+        with self._state:
+            return os.getpid() if self._context and self._stage == "ready" and not self._closing else None
+
+    def startup_diagnostics(self):
+        return {"detail_stage": self._stage, "elapsed_ms": round((time.monotonic() - self._started) * 1000, 2)}
+
+    @contextmanager
+    def _map_errors(self):
+        try:
+            yield
+        except PluginApiError as error:
+            raise PluginRuntimeError.from_api(error) from error
+        except Exception as error:
+            raise PluginRuntimeError("PLUGIN_CALL_FAILED", _safe_exception_message(error),
+                plugin_id=self._spec.plugin_id, diagnostics=_exception_diagnostics(error)) from error
+
+    def start(self):
+        with self._state:
+            if self._closing:
+                raise PluginRuntimeError("GENERATION_INVALIDATED", plugin_id=self._spec.plugin_id)
+            self._initializing = True
+        try:
+            with self._map_errors():
+                self._data_dir.mkdir(parents=True, exist_ok=True)
+                self._context = context = PluginContext(self._spec.plugin_id, self._root, self._data_dir,
+                    self._call_remote, self._request_remote, in_process=True)
+                self._stage = "import"
+                self._imports.open(self._dependency_root)
+                module_name, _, class_name = self._spec.entry.partition(":")
+                module = importlib.import_module(f"{self._imports.name}.{module_name}")
+                self._stage = "setup"
+                getattr(module, class_name)().setup(context)
+                self._stage = "commit"
+                context.commit()
+                self._stage = "ready"
+                return {"pid": os.getpid(), "provides": context.service_exports()}
+        finally:
+            with self._state:
+                self._initializing = False
+                closing = self._closing
+            if closing:
+                self._close_context()
+
+    def _call_remote(self, service_key, method, args):
+        return self._request_remote("service.call", {"serviceKey": service_key, "method": method, "args": list(args)})
+
+    def _request_remote(self, name, payload):
+        result = self._before_deadline(payload.get("timeoutSeconds"), self._request_handler, name, payload)
+        return deepcopy(result)
+
+    @contextmanager
+    def _active_context(self):
+        with self._state:
+            context = self._context
+            if self._closing or context is None:
+                raise PluginRuntimeError("PLUGIN_PROCESS_UNAVAILABLE", plugin_id=self._spec.plugin_id)
+            self._active_calls += 1
+        try:
+            with self._map_errors():
+                yield context
+        finally:
+            with self._state:
+                self._active_calls -= 1
+                finished = self._context_closed and not self._active_calls
+            if finished:
+                self._finish_cleanup()
+
+    def _before_deadline(self, timeout, callback, *args, **kwargs):
+        if timeout is None:
+            return callback(*args, **kwargs)
+        result = Future()
+
+        def run():
+            try:
+                result.set_result(callback(*args, **kwargs))
+            except BaseException as error:
+                result.set_exception(error)
+
+        threading.Thread(target=run, name=f"{self._spec.plugin_id}-call", daemon=True).start()
+        if not wait((result,), timeout=timeout).done:
+            raise PluginApiError("PLUGIN_CALL_TIMEOUT", plugin_id=self._spec.plugin_id)
+        return result.result()
+
+    def _call(self, method, *args, **kwargs):
+        with self._active_context() as context:
+            # RPC dispatch starts with fresh caller variables, including reentrant callbacks.
+            return deepcopy(Context().run(getattr(context, method), *args, **kwargs))
+
+    def _timed_call(self, timeout, method, *args, **kwargs):
+        try:
+            return self._before_deadline(timeout, self._call, method, *args, **kwargs)
+        except PluginApiError as error:
+            raise PluginRuntimeError.from_api(error) from error
+
+    def call_service(self, service_key, method, args, *, timeout=None, caller_id="sakura.core", caller_scope=None):
+        return self._timed_call(timeout, "call_local", service_key, method, args,
+                                caller_id=caller_id, caller_scope=caller_scope)
+
+    def invoke_callback(self, handle, shape, args, *, timeout=None):
+        return self._timed_call(timeout, "invoke_callback", handle, shape, args)
+
+    def emit(self, name, payload):
+        self._call("emit", name, deepcopy(payload))
+
+    def notify(self, name, payload):
+        with self._state:
+            if self._closing:
+                return
+            self._notifications.append((name, payload))
+            if self._notifying:
+                return
+            self._notifying = True
+        threading.Thread(target=self._deliver_notifications, name=f"{self._spec.plugin_id}-observer", daemon=True).start()
+
+    def _deliver_notifications(self):
+        while True:
+            with self._state:
+                if self._closing or not self._notifications:
+                    self._notifying = False
+                    return
+                name, payload = self._notifications.popleft()
+            try:
+                self.emit(name, payload)
+            except PluginRuntimeError as error:
+                if not self._closing:
+                    from app.core.runtime_log import log_event
+                    log_event("PluginManager", "插件观察通知未处理", {"event_name": name, "reason": error.code},
+                              event="plugin.notification.dropped", plugin_id=self._spec.plugin_id, severity="warning")
+
+    def apply_config(self, values):
+        with self._active_context() as context:
+            return {"applicationState": context.config.update(dict(values))}
+
+    def close(self, *, deadline=None):
+        close_deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS if deadline is None else deadline
+        with self._state:
+            first = not self._closing
+            self._closing = True
+            if first:
+                self._close_deadline = close_deadline
+                self._notifications.clear()
+            close_context = first and not self._initializing
+        if close_context:
+            # Cleanup callbacks may block. The caller owns the shutdown deadline.
+            threading.Thread(target=self._close_context, name=f"{self._spec.plugin_id}-cleanup", daemon=True).start()
+        self.wait_for_cleanup(deadline=close_deadline)
+
+    def _close_context(self):
+        with self._state:
+            context, self._context = self._context, None
+        try:
+            if context is not None:
+                context.close()
+        except BaseException as error:
+            self._cleanup_error = error
+        finally:
+            with self._state:
+                self._context_closed = True
+                finished = not self._active_calls
+            if finished:
+                self._finish_cleanup()
+
+    def _finish_cleanup(self):
+        try:
+            self._imports.close()
+        except BaseException as error:
+            self._cleanup_error = error
+        finally:
+            self._cleanup_complete.set()
+
+    def wait_for_cleanup(self, *, deadline=None):
+        if deadline is None:
+            deadline = self._close_deadline or time.monotonic() + CLOSE_TIMEOUT_SECONDS
+        if not self._cleanup_complete.wait(max(0, deadline - time.monotonic())):
+            raise PluginRuntimeError("PLUGIN_CLEANUP_FAILED", plugin_id=self._spec.plugin_id) from TimeoutError(
+                "插件调用或清理回调尚未结束")
+        if self._cleanup_error is not None:
+            raise PluginRuntimeError("PLUGIN_CLEANUP_FAILED", plugin_id=self._spec.plugin_id) from self._cleanup_error
 
 
 class PluginRuntimeManager:
@@ -875,6 +1172,11 @@ class PluginRuntimeManager:
                     return {"providerId": record.spec.plugin_id, "scopeId": record.process.scope_id}
         raise self._unavailable_service_error(service_key)
 
+    def service_in_process(self, service_key: str) -> bool:
+        with self._lock:
+            binding = self._services.get(service_key)
+            return binding is not None and isinstance(binding.process, _InProcessPlugin)
+
     def service_exports(self, service_key: str) -> frozenset[str]:
         with self._lock:
             binding = self._services.get(service_key)
@@ -965,7 +1267,7 @@ class PluginRuntimeManager:
                 if not enabled:
                     consumers = self._hard_dependents_locked(plugin_id)
                 else:
-                    consumers = []
+                    draining = plugin_id in self._draining_processes
             if not enabled:
                 for consumer_id in consumers:
                     self._stop_process(
@@ -975,6 +1277,12 @@ class PluginRuntimeManager:
                     )
                 self._stop_process(plugin_id, reason="PLUGIN_DISABLED", failed=False)
                 return self.snapshot()
+            if draining:
+                try:
+                    self._stop_process(plugin_id, reason="PLUGIN_DISABLED", failed=False)
+                except PluginRuntimeError:
+                    # _stop_process retains the scope and its cleanup diagnostics.
+                    return self.snapshot()
             if record.compatibility_reason != "READY":
                 with self._lock:
                     record.state = "failed"
@@ -1451,7 +1759,7 @@ class PluginRuntimeManager:
                 record.reason_code = record.compatibility_reason
                 return False
             if spec.plugin_id in self._draining_processes:
-                # A failed stop retains its exact process until Core shutdown.
+                # A new scope can start only after the previous cleanup completes.
                 record.state = "failed"
                 record.reason_code = "PLUGIN_CLEANUP_FAILED"
                 return False
@@ -1487,19 +1795,16 @@ class PluginRuntimeManager:
                 record.reason_code = code
                 record.diagnostics = dict(diagnostics)
             return False
-        process = _PluginProcess(
-            roots=self._roots,
-            generation_id=self._generation_id,
-            spec=spec,
-            dependency_root=dependency_root,
-            request_handler=lambda name, payload: self._handle_plugin_request(
-                spec.plugin_id,
-                name,
-                payload,
-                calling_process=process,
-            ),
-            on_exit=self._plugin_exited,
-        )
+        def handle_request(name, payload):
+            return self._handle_plugin_request(spec.plugin_id, name, payload, calling_process=process)
+
+        if spec.runtime == "in_process" and spec.source != "user":
+            process = _InProcessPlugin(roots=self._roots, spec=spec, dependency_root=dependency_root,
+                                       request_handler=handle_request)
+        else:
+            process = _PluginProcess(roots=self._roots, spec=spec, dependency_root=dependency_root,
+                                     generation_id=self._generation_id, request_handler=handle_request,
+                                     on_exit=self._plugin_exited)
         with self._lock:
             if self._closed:
                 record.state = "failed"
@@ -1609,7 +1914,6 @@ class PluginRuntimeManager:
             plugin_id=spec.plugin_id,
             plugin_name=spec.name,
             severity="info",
-            verbosity=1,
         )
         return True
 
@@ -1619,7 +1923,7 @@ class PluginRuntimeManager:
         name: str,
         payload: Mapping[str, Any],
         *,
-        calling_process: _PluginProcess | None = None,
+        calling_process: _InProcessPlugin | _PluginProcess | None = None,
     ) -> object:
         if calling_process is not None:
             with self._lock:
@@ -1694,6 +1998,7 @@ class PluginRuntimeManager:
                 str(error),
                 plugin_id=error.plugin_id,
                 service_key=error.service_key,
+                diagnostics=error.diagnostics,
             ) from error
 
     def _route_service_call(
@@ -1986,13 +2291,13 @@ class PluginRuntimeManager:
             if record is None:
                 return
             process = record.process
+            close_deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS if deadline is None else deadline
             already_draining = process is None
             if already_draining:
                 draining = self._draining_processes.get(plugin_id)
                 process = draining.process if draining is not None else None
-            else:
-                deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS if deadline is None else deadline
-                self._draining_processes[plugin_id] = _DrainingProcess(process, deadline)
+            if process is not None:
+                self._draining_processes[plugin_id] = _DrainingProcess(process, close_deadline)
             record.process = None
             record.pid = None
             record.state = "failed" if failed else "disabled"
@@ -2007,9 +2312,9 @@ class PluginRuntimeManager:
         if process is not None:
             try:
                 if already_draining:
-                    process.wait_for_cleanup()
+                    process.wait_for_cleanup(deadline=close_deadline)
                 else:
-                    process.close(deadline=deadline)
+                    process.close(deadline=close_deadline)
             except BaseException as error:
                 from app.core.diagnostics import exception_diagnostics
 

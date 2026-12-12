@@ -102,7 +102,7 @@ def test_late_capture_cannot_create_resources_after_scope_clear(tmp_path, monkey
 def test_late_chat_releases_real_admission_without_starting_a_turn(tmp_path, monkeypatch, replacement):
     manager, process = _manager(tmp_path)
     session = SimpleNamespace(character=SimpleNamespace(id="character", display_name="测试角色"))
-    boundary = RealChatBoundary("generation", "credential", tmp_path,
+    boundary = RealChatBoundary("generation", tmp_path,
         session_provider=lambda: session, timeline_store=object())
     session_id = boundary.current_host_state()["sessionId"]
     screen = ScreenHost("generation", session_provider=lambda: session_id, emit_callback=lambda *args: None)
@@ -168,7 +168,7 @@ def test_late_conversation_releases_reservation_after_scope_clear(tmp_path, monk
     from app.core_host.conversation_host import ConversationHostService
 
     manager, process = _manager(tmp_path)
-    boundary = RealChatBoundary("generation", "credential", tmp_path,
+    boundary = RealChatBoundary("generation", tmp_path,
         session_provider=lambda: SimpleNamespace(character=SimpleNamespace(id="character", display_name="测试角色")), timeline_store=object())
     host = ConversationHostService(chat_boundary_provider=lambda: boundary,
         artifact_resolver=lambda _id: pytest.fail("no image expected"), artifact_releaser=lambda _id: True,

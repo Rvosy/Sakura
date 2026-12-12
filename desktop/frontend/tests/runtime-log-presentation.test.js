@@ -5,7 +5,7 @@ import {
   applyViewerSnapshot,
   collapseViewerRecords,
   filterViewerRecords,
-  validateViewerSnapshot,
+  normalizeViewerSnapshot,
   viewerCopyText,
   viewerItemKey,
   viewerProblemCount,
@@ -20,7 +20,7 @@ function record(sequence, overrides = {}) {
   return {
     source: "rust",
     sequence,
-    timestamp: "12:34:56",
+    timestamp: "2026-12-02 12:34:56",
     scopes: ["software"],
     severity: "info",
     category: "APP",
@@ -82,8 +82,6 @@ test("unified snapshots filter plugins by trusted identity and preserve file fai
   const copied = viewerCopyText({ record: one });
   assert.ok(copied.includes(one.pluginName));
   assert.match(copied, /<img src=x onerror=alert\(1\)>/);
-  assert.throws(() => validateViewerSnapshot(snapshot([{ ...one, source: "core" }])));
-  assert.throws(() => validateViewerSnapshot(snapshot([one], { failedFiles: ["C:/private"] })));
   assert.deepEqual(applyViewerSnapshot(state, snapshot([], { latestSequence: 3 })).failedFiles, []);
 });
 
@@ -117,7 +115,7 @@ test("TTS completion details remain readable and copyable beyond 28 fields", () 
     eventCode: "runtime.message", message: "SakuraTTS 操作结束",
     details: Object.entries(fields).map(([label, value]) => ({ label, value })),
   });
-  const state = applyViewerSnapshot(null, validateViewerSnapshot(snapshot([completion])));
+  const state = applyViewerSnapshot(null, normalizeViewerSnapshot(snapshot([completion])));
   const rows = collapseViewerRecords(filterViewerRecords(state.records, "tts"), "tts");
   assert.equal(rows.length, 1);
   const copied = viewerCopyText(rows[0]);
@@ -190,5 +188,24 @@ test("plugin names drive display while TTS records stay exclusively in their own
   assert.deepEqual(filterViewerRecords(state.records, "plugins"), [memory]);
   assert.deepEqual(filterViewerRecords(state.records, "tts"), [voice]);
   assert.deepEqual(viewerScopeCounts(state.records), { software: 0, plugins: 1, tts: 1 });
-  assert.throws(() => validateViewerSnapshot(snapshot([{ ...voice, scopes: ["tts", "plugins"] }])));
+});
+
+test("damaged rows and optional metadata survive refresh, search and problem filtering", () => {
+  const input = snapshot(["原始行", null, record(7, { timestamp: "昨天", other: true, details: [
+    { label: "操作编号", value: "" }, null, { label: "", value: "skip" }, { label: "次数", value: 0 },
+  ] }), record(7, { category: "NET", severity: "warning", pluginName: "网络插件", correlationId: "任务 42",
+    eventCode: "net.timeout", message: "连接失败", details: [{ label: "服务地址", value: { host: "example.org" } }] }),
+    {sequence: -18, message: "最后一行"}], { latestSequence: 10 });
+  const state = applyViewerSnapshot(null, normalizeViewerSnapshot(input));
+  const rows = collapseViewerRecords(state.records, "software");
+  assert.equal(rows.length, 5);
+  assert.equal(new Set(rows.map(row => viewerItemKey(row, "software"))).size, 5);
+  assert.deepEqual(rows[2].record.details, [{ label: "次数", value: "0" }]);
+  assert.equal(rows[2].record.timestamp, "昨天");
+  assert.equal(rows[0].record.message, "原始行");
+  assert.equal(state.latestSequence, 10);
+  for (const keyword of ["net", "网络插件", "TIMEOUT", "任务 42", "服务地址", "example.org", "连接失败"]) {
+    assert.deepEqual(filterViewerRecords(state.records, "software", "problems", "", keyword), [rows[3].record]);
+    assert.equal(filterViewerRecords(state.records, "plugins", "all", "", keyword).length, 0);
+  }
 });

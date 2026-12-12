@@ -74,9 +74,6 @@ pub fn validate_envelope(message: &Value) -> Result<(), IpcError> {
         return Err(IpcError::new("INVALID_ENVELOPE", "unknown message kind"));
     }
     non_empty_string(message, "generationId")?;
-    if kind == "response" || kind == "event" || message.contains_key("generationCredential") {
-        non_empty_string(message, "generationCredential")?;
-    }
     non_empty_string(message, "id")?;
     non_empty_string(message, "name")?;
     if !message.get("payload").is_some_and(Value::is_object) {

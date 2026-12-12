@@ -102,7 +102,7 @@ async def run():
                 ]}}), encoding="utf-8")
             application = PluginApplicationHost(RuntimeRoots(distribution, user), "g", ToolRegistry())
             application.start()
-            bridge = BrowserRouter(CharacterStudioBoundary("g", "c", user, plugin_application_provider=lambda: application))
+            bridge = BrowserRouter(CharacterStudioBoundary("g", user, plugin_application_provider=lambda: application))
             try:
                 async with async_playwright() as playwright:
                     browser = await playwright.chromium.launch(channel=os.environ.get("SAKURA_BROWSER_CHANNEL") or ("msedge" if sys.platform == "win32" else None))

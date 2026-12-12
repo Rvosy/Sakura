@@ -48,7 +48,7 @@ def run():
     origin = f"http://127.0.0.1:{server.server_port}"
     try:
         with tempfile.TemporaryDirectory(prefix="sakura-visual-browser-") as temporary, fixture.numeric_application(Path(temporary)) as (application, package, resource), sync_playwright() as playwright:
-            boundary = CharacterStudioBoundary("g", "c", package.parents[1], plugin_application_provider=lambda: application)
+            boundary = CharacterStudioBoundary("g", package.parents[1], plugin_application_provider=lambda: application)
             # Distinct imported voice drafts make cross-character autosave corruption observable.
             voice_paths = {}
             for character_id in ("character", "other"):

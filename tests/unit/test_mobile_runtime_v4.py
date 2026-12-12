@@ -275,7 +275,6 @@ def test_mobile_v4_slow_chat_publishes_desktop_events_without_transferring_image
     timeline = TimelineStore(StoragePaths(roots.user_root).timeline_database())
     boundary = RealChatBoundary(
         "generation-mobile-real",
-        "44" * 16,
         roots.user_root,
         session_provider=lambda: session,
         timeline_store=timeline,
@@ -345,7 +344,6 @@ def test_mobile_host_image_busy_does_not_poison_the_next_attachment(tmp_path: Pa
     store.initialize()
     boundary = RealChatBoundary(
         "generation-mobile-busy",
-        "45" * 16,
         tmp_path,
         session_provider=lambda: session,
         timeline_store=store,

@@ -2,12 +2,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { computePetLayout, validateLayoutContract } from "../pet/layout.js";
+import { computePetLayout } from "../pet/layout.js";
 import * as hitRegions from "../pet/hit-regions.js";
 
-const contract = validateLayoutContract(
-  JSON.parse(await readFile(new URL("../pet/layout-contract.json", import.meta.url), "utf8")),
-);
+const contract = JSON.parse(await readFile(new URL("../pet/layout-contract.json", import.meta.url), "utf8"));
 
 test("interactive controls win over an overlapping portrait drag region", () => {
   const product = hitRegions.computeHitRegions(computePetLayout(contract));

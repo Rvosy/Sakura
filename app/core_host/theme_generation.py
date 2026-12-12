@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import hmac
 import json
 from pathlib import Path
 import threading
@@ -23,18 +22,15 @@ THEME_REQUEST_NAMES = frozenset({"theme.generate", "theme.cancel"})
 
 
 class ThemeGenerationBoundary:
-    def __init__(self, generation_id, generation_credential, user_root, *, application_provider):
+    def __init__(self, generation_id, user_root, *, application_provider):
         self._generation_id = generation_id
-        self._credential = generation_credential
         self._user_root = Path(user_root)
         self._application_provider = application_provider
         self._lock = threading.Lock()
         self._operations = {}
 
     def _validate(self, request):
-        credential = request.get("generationCredential")
-        if (request.get("generationId") != self._generation_id or not isinstance(credential, str)
-                or not hmac.compare_digest(credential, self._credential)):
+        if request.get("generationId") != self._generation_id:
             raise RuntimeError("GENERATION_IDENTITY_MISMATCH")
         name, payload = request.get("name"), request.get("payload")
         fields = {"operationId", "characterId"} if name == "theme.generate" else {"operationId"}
@@ -98,7 +94,7 @@ class ThemeGenerationBoundary:
 
     def _response(self, request, **kwargs):
         return response(request, generation_id=self._generation_id,
-                        generation_credential=self._credential, protocol_minor=2, **kwargs)
+                        protocol_minor=2, **kwargs)
 
     def _generate(self, payload, cancelled):
         def check():

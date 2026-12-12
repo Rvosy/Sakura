@@ -123,7 +123,7 @@ def test_typed_entries_round_trip_and_are_character_scoped(tmp_path: Path) -> No
 @pytest.mark.parametrize(
     ("entry", "code"),
     [
-        (_entry(TimelineKind.HUMAN, {"text": "", "extra": 1}), "TIMELINE_PAYLOAD_SHAPE_INVALID"),
+        (_entry(TimelineKind.HUMAN, {"text": []}), "TIMELINE_TEXT_INVALID"),
         (_entry(TimelineKind.ASSISTANT, {"segments": []}), "TIMELINE_SEGMENTS_INVALID"),
         (
             NewTimelineEntry(
@@ -133,9 +133,9 @@ def test_typed_entries_round_trip_and_are_character_scoped(tmp_path: Path) -> No
                 kind=TimelineKind.OBSERVATION,
                 origin="manual_screen",
                 created_at=NOW,
-                payload={"text": "safe", "visual": {"resourceToken": "secret"}},
+                payload={"text": "safe", "visual": {"images": "invalid"}},
             ),
-            "TIMELINE_VISUAL_INVALID",
+            "TIMELINE_IMAGE_INVALID",
         ),
         (
             _entry(
@@ -604,3 +604,18 @@ def test_timeline_host_service_paginates_before_private_frame_limit(tmp_path: Pa
             break
 
     assert seen == [f"large-{index}" for index in range(9)]
+
+
+def test_extended_payloads_can_be_written_and_reimported_without_conflicts(tmp_path):
+    from app.storage.timeline import timeline_record
+
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    value = _entry(TimelineKind.ASSISTANT, {"future": "metadata", "segments": [
+        {"text": str(i), "translation": "", "tone": "", "portrait": "", "suppressTts": False, "extra": i}
+        for i in range(80)
+    ]})
+    record = timeline_record(store.append(value))
+    assert store.import_records(value.character_id, [record], preview=True)["identical"] == 1
+    segments = store.get_entry(value.character_id, value.entry_id).payload["segments"]
+    assert len(segments) == 80 and "extra" not in segments[0]

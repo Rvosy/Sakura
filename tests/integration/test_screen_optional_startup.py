@@ -36,7 +36,7 @@ def test_damaged_screen_config_fails_only_that_plugin_and_preserves_management(t
     try:
         application.start()
         assert application.wait_until_loaded(timeout=5)
-        boundary = PluginSettingsBoundary("damaged-screen", "a" * 32, roots,
+        boundary = PluginSettingsBoundary("damaged-screen", roots,
             application_provider=lambda: application)
         snapshot = boundary.snapshot()
         screen = next(row for row in snapshot["plugins"] if row["pluginId"] == "sakura.screen_awareness")
@@ -103,7 +103,7 @@ def test_screen_migration_io_failure_preserves_config_and_management_can_disable
     application = PluginApplicationHost(roots, "screen-migration", ToolRegistry())
     try:
         application.start()
-        boundary = PluginSettingsBoundary("screen-migration", "a" * 32, roots,
+        boundary = PluginSettingsBoundary("screen-migration", roots,
             application_provider=lambda: application)
         snapshot = boundary.snapshot()
         rows = {row["pluginId"]: row for row in snapshot["plugins"]}

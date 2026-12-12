@@ -65,7 +65,7 @@ test("a request interrupted by Core restart is cancelled while real transport fa
   await env.diagnostics.flush();
   const entries = env.calls.find(([command]) => command === RUNTIME_DIAGNOSTICS_COMMAND)[1].entries;
   assert.ok(entries.some(entry => entry.outcome === "cancelled" && entry.level === "debug" && entry.diagnostic === "Core generation is stopping"));
-  assert.ok(entries.some(entry => entry.outcome === "failed" && entry.level === "warn" && entry.diagnostic === "Core exited with status 5"));
+  assert.ok(entries.some(entry => entry.outcome === "failed" && entry.level === "warning" && entry.diagnostic === "Core exited with status 5"));
 });
 
 test("coded invoke failures preserve only a bounded redacted diagnostic", async () => {
@@ -76,9 +76,10 @@ test("coded invoke failures preserve only a bounded redacted diagnostic", async 
 
   const [, payload] = env.calls.find(([command]) => command === RUNTIME_DIAGNOSTICS_COMMAND);
   assert.deepEqual(payload.entries.filter((entry) => entry.outcome === "failed"), [{
-    level: "warn",
+    level: "warning",
     event: "webview.command.failed",
     command: "chat_send",
+    message: "chat_send 失败",
     outcome: "failed",
     code: "REQUEST_DEADLINE_EXCEEDED",
     diagnostic: "Provider token=[REDACTED] did not respond",
@@ -86,28 +87,21 @@ test("coded invoke failures preserve only a bounded redacted diagnostic", async 
   }]);
 });
 
-test("batches contain only controlled fields and never arbitrary attributes", async () => {
+test("new events keep free fields and optional operation IDs", async () => {
   const env = harness();
-  assert.equal(env.diagnostics.record({
-    level: "info",
-    event: "webview.chat.terminal",
-    outcome: "completed",
-    operationId: "operation-7",
-    revision: 3,
-    arguments: { secret: "WP4L01 TOOL ARGUMENT" },
-    result: "WP4L01 CHAT BODY",
-    attributes: { arbitrary: true },
-  }), true);
+  for (const operationId of [undefined, "", "操作 / 7"]) {
+    assert.ok(env.diagnostics.record({ event: "future.ready", message: "准备就绪", operationId,
+      fields: { "业务字段": 42, prompt_tokens: 40, token: "private-secret" } }));
+  }
   await env.diagnostics.flush();
-
-  const [, payload] = env.calls.find(([command]) => command === RUNTIME_DIAGNOSTICS_COMMAND);
-  assert.deepEqual(payload.entries, [{
-    level: "info",
-    event: "webview.chat.terminal",
-    outcome: "completed",
-    operationId: "operation-7",
-    revision: 3,
-  }]);
+  const [, {entries}] = env.calls.find(([command]) => command === RUNTIME_DIAGNOSTICS_COMMAND);
+  assert.equal(entries.length, 3);
+  assert.equal(entries[2].operationId, "操作 / 7");
+  for (const entry of entries) {
+    assert.equal(entry.level, "info");
+    assert.equal(entry.message, "准备就绪");
+    assert.deepEqual(entry.fields, { "业务字段": 42, prompt_tokens: 40, token: "[REDACTED]" });
+  }
 });
 
 test("diagnostic transport failure never changes a successful product command", async () => {
@@ -127,7 +121,7 @@ test("diagnostic transport failure never changes a successful product command", 
 
   assert.equal(await diagnostics.invoke("settings_tools_get"), result);
   await diagnostics.flush();
-  assert.equal(calls.filter(([command]) => command === "settings_tools_get").length, 1);
+  assert.deepEqual(calls.map(([command]) => command), ["settings_tools_get"]);
 });
 
 for (const transportFails of [false, true]) {
@@ -152,7 +146,7 @@ for (const transportFails of [false, true]) {
     diagnostics.message("info", "first batch");
     const inFlight = diagnostics.flush();
     for (let count = 1; count <= 70; count += 1) {
-      diagnostics.message("warn", "probe summary", { count });
+      diagnostics.message("warning", "probe summary", { count });
     }
     diagnostics.dispose();
     assert.equal(batches.length, 1, "diagnostic sends remain serialized");
@@ -178,8 +172,7 @@ test("custom messages are bounded and cleaned before IPC without changing plain 
   await env.diagnostics.flush();
   const [, payload] = env.calls.find(([command]) => command === RUNTIME_DIAGNOSTICS_COMMAND);
   const entry = payload.entries[0];
-  assert.ok(new TextEncoder().encode(entry.message).length <= 1024);
-  assert.ok(entry.message.includes("[truncated]"));
+  assert.equal(entry.message, "中文".repeat(800));
   assert.equal(entry.fields.nested.count, 2);
   assert.equal(entry.fields.html, "<b>纯文本</b>");
   assert.ok(!JSON.stringify(payload).includes("private-"));
@@ -241,7 +234,7 @@ test("Studio polling remains debug and failed calls keep the method without requ
 });
 
 test("Core rejections keep a propagation breadcrumb without reporting the same failure again", async () => {
-  const failure = "VISUAL_RESOURCE_INVALID|||invalid expression label token=fixture-secret";
+  const failure = {code: "VISUAL_RESOURCE_INVALID", message: "invalid expression label token=fixture-secret", fromCore: true};
   const env = harness(async () => { throw failure; });
   for (let attempt = 0; attempt < 2; attempt++) {
     await assert.rejects(env.diagnostics.invoke("studio_request", { method: "studio.character.publish" }),
@@ -263,6 +256,21 @@ test("native failures without a Core response envelope remain reportable", async
     await assert.rejects(env.diagnostics.invoke("settings_voice_get"), error => error === failure);
     await env.diagnostics.flush();
     const entries = env.calls.find(([command]) => command === RUNTIME_DIAGNOSTICS_COMMAND)[1].entries;
-    assert.equal(entries.find(entry => entry.outcome === "failed").level, "warn");
+    assert.equal(entries.find(entry => entry.outcome === "failed").level, "warning");
   }
+});
+
+test("oversized diagnostics keep a bounded frame and the structured exception location", async () => {
+  const env = harness();
+  const details = { stage: "javascript", file: "desktop/frontend/settings/index.js", line: 42 };
+  env.diagnostics.record({
+    event: "webview.error.unhandled", level: "error", code: "WEBVIEW_UNHANDLED_ERROR", details,
+    message: "读取配置失败", diagnostic: "权限不足", fields: { payload: "很长的字段".repeat(20000) },
+  });
+  await env.diagnostics.flush();
+  const [, {entries: [entry]}] = env.calls.find(([command]) => command === RUNTIME_DIAGNOSTICS_COMMAND);
+  assert.ok(new TextEncoder().encode(JSON.stringify(entry)).length <= 32 * 1024);
+  assert.equal(entry.message, "读取配置失败");
+  assert.equal(entry.diagnostic, "权限不足");
+  assert.deepEqual(entry.details, details);
 });

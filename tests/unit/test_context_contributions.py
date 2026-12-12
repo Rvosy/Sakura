@@ -253,23 +253,18 @@ def test_turn_rules_and_provider_set_survive_tools_final_summary_and_reply_repai
     assert "原有规则" not in client.complete_with_tools.call_args.kwargs["runtime_context"]
 
 
-@pytest.mark.parametrize("failure_stage", ["final", "text_fallback"])
-def test_required_provider_failure_cannot_be_hidden_by_tool_summary_fallback(failure_stage) -> None:
+def test_required_provider_failure_aborts_final_request() -> None:
     calls = 0
-    fail_at = 2 if failure_stage == "final" else 3
 
     def contribute(_request):
         nonlocal calls
         calls += 1
-        if calls == fail_at:
+        if calls == 2:
             raise RuntimeError("required context disappeared")
         return [_rule(required=True)]
 
     client = _client()
-    client.complete_with_tools.side_effect = [
-        _tool_turn(),
-        RuntimeError("function_response.name required_field_missing"),
-    ]
+    client.complete_with_tools.return_value = _tool_turn()
     runtime = AgentRuntime(
         client, "角色", tools=ToolRegistry([_tool()]),
         context_providers=[_provider(contribute, failure_policy="abort")],
@@ -279,8 +274,8 @@ def test_required_provider_failure_cannot_be_hidden_by_tool_summary_fallback(fai
     with pytest.raises(ContextContributionError):
         runtime.handle_user_message([{"role": "user", "content": "执行工具"}])
 
-    assert calls == fail_at
-    assert client.complete_with_tools.call_count == fail_at - 1
+    assert calls == 2
+    assert client.complete_with_tools.call_count == 1
     client.chat.assert_not_called()
 
 

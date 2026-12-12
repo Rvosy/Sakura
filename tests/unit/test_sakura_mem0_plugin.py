@@ -32,6 +32,11 @@ def test_recall_logs_distinguish_matches_empty_and_skipped(monkeypatch):
     result = service.recall(_context_request({"current_input": "你记得什么"}))
     assert len(result.fragments) == 1
     assert "1" in logs[-1][0] and logs[-1][1]["selected"] == 1
+    large = {**boundary.search_memory({})["memories"][0], "content": "桜" * 20_000}
+    boundary.search_memory = lambda *_args, **_kwargs: {"status": "ready", "memories": [large]}
+    recalled = service.recall(_context_request({"current_input": "桜"}))
+    assert len(recalled.fragments[0].content) == memory_recall.MEMORY_CONTEXT_CHAR_BUDGET
+    assert len(large["content"]) == 20_000
     boundary.search_memory = lambda *_args, **_kwargs: {"status": "ready", "memories": []}
     service.recall(_context_request({"current_input": "你记得什么"}))
     assert logs[-1][1]["selected"] == 0
@@ -41,7 +46,7 @@ def test_recall_logs_distinguish_matches_empty_and_skipped(monkeypatch):
     assert logs[-1][2]["severity"] == "debug"
 
 
-def test_context_request_keeps_latest_eight_messages_and_timeline_identity() -> None:
+def test_context_request_keeps_recent_messages_and_timeline_identity() -> None:
     request = _context_request(
         {
             "current_input": "现在的问题",
@@ -56,7 +61,7 @@ def test_context_request_keeps_latest_eight_messages_and_timeline_identity() -> 
         }
     )
     assert [message.content for message in request.recent_messages] == [
-        f"message-{index}" for index in range(4, 12)
+        f"message-{index}" for index in range(12)
     ]
     assert request.current_turn_id == "turn-9"
     assert request.source_entry_ids == ("human-9",)
@@ -609,7 +614,7 @@ def test_long_legacy_memory_round_trips_through_generic_collection(tmp_path: Pat
     from app.core_host.plugin_host_services import _SettingsHostService
 
     runtime, boundary = _runtime(tmp_path)
-    long_content = "🌸" * 16_384
+    long_content = "🌸" * 150_000
     boundary.memory_store.memories.append(
         {
             "id": "memory-long",
@@ -654,6 +659,33 @@ def test_long_legacy_memory_round_trips_through_generic_collection(tmp_path: Pat
         {"cursor": None, "limit": 25, "search": "🌸", "filters": {}},
     )
     assert result["items"][0]["values"]["content"] == long_content
+
+
+def test_collection_cursor_pages_fit_sdk_frames_without_splitting_memories(tmp_path):
+    from app.plugins.sakura_plugin_sdk import MAX_FRAME_BYTES, _encode_json
+
+    runtime, boundary = _runtime(tmp_path)
+    content = "樱" * 15_000
+    ids = [f"memory-{index:02}" for index in range(25)]
+    boundary.memory_store.memories = [
+        {"id": item_id, "content": content, "metadata": {"scope": "sakura"}} for item_id in ids
+    ]
+    seen = []
+    cursor = None
+    while True:
+        page = runtime.query_collection({"cursor": cursor, "limit": 25})
+        frame = _encode_json({"type": "response", "id": "query", "pluginId": "sakura.memory.mem0",
+                              "generationId": "mem0-page", "ok": True, "result": page})
+        assert len(frame) <= MAX_FRAME_BYTES
+        assert page["total"] == 25 and 0 < len(page["items"]) < 25
+        for item in page["items"]:
+            assert item["values"]["content"] == content
+            seen.append(item["itemId"])
+        cursor = page["nextCursor"]
+        if cursor is None:
+            break
+        assert cursor == str(len(seen))
+    assert seen == sorted(ids, reverse=True)
 
 
 def test_completed_fact_uses_timeline_service_and_ignores_other_character(
