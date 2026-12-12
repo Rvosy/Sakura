@@ -39,6 +39,7 @@ from app.storage.runtime_roots import RuntimeRoots, coerce_runtime_roots
 CLOSE_TIMEOUT_SECONDS = 10.0
 TERMINATE_TIMEOUT_SECONDS = 2.0
 STARTUP_SNAPSHOT_TIMEOUT_SECONDS = 0.2
+_HOST_DISPOSERS = {"register": "unregister", "register_provider": "unregister_provider"}
 
 
 def _create_windows_kill_job(process: subprocess.Popen[bytes]) -> int:
@@ -1007,7 +1008,8 @@ class PluginRuntimeManager:
         self._records: dict[str, _RuntimeRecord] = {}
         self._services: dict[str, _ServiceBinding] = {}
         self._callbacks: dict[str, _CallbackBinding] = {}
-        self._host_registrations: dict[str, list[_HostRegistration]] = {}
+        # 按实例登记，字典同时保留清理顺序和按注册身份查询的能力。
+        self._host_registrations: dict[tuple[str, str], dict[_HostRegistration, None]] = {}
         self._activation_order: list[str] = []
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
@@ -1115,12 +1117,15 @@ class PluginRuntimeManager:
     def commit_plugin_scope(self, plugin_id: str, scope_id: str, commit):
         """Publish a small Host grant atomically with the receiver's invalidation."""
         with self._lock:
-            record = self._records.get(plugin_id)
-            process = record.process if record else None
-            if (self._closed or process is None or process.scope_id != scope_id
-                    or record.state != "active" and record.reason_code != "PLUGIN_STARTING"):
-                raise PluginRuntimeError("SERVICE_BINDING_EXPIRED", plugin_id=plugin_id)
+            self._require_scope_locked(plugin_id, scope_id)
             return commit()
+
+    def _require_scope_locked(self, plugin_id: str, scope_id: str | None) -> None:
+        record = self._records.get(plugin_id)
+        process = record.process if record else None
+        if (self._closed or process is None or process.scope_id != scope_id
+                or record.state != "active" and record.reason_code != "PLUGIN_STARTING"):
+            raise PluginRuntimeError("SERVICE_BINDING_EXPIRED", plugin_id=plugin_id)
 
     def abort_bound_service(
         self, service_key: str, identity: Mapping[str, str], *, reason: str,
@@ -1942,6 +1947,8 @@ class PluginRuntimeManager:
                 process = record.process if record is not None else None
                 if process is None:
                     raise PluginApiError("PLUGIN_PROCESS_UNAVAILABLE", plugin_id=caller_id)
+                if calling_process is not None and process is not calling_process:
+                    raise PluginApiError("SERVICE_BINDING_EXPIRED", plugin_id=caller_id)
                 handle = ""
                 while not handle or handle in self._callbacks:
                     handle = f"cb_{secrets.token_hex(16)}"
@@ -1953,7 +1960,8 @@ class PluginRuntimeManager:
                 raise PluginApiError("CALLBACK_INVALID", plugin_id=caller_id)
             with self._lock:
                 binding = self._callbacks.get(handle)
-                removed = binding is not None and binding.plugin_id == caller_id
+                removed = (binding is not None and binding.plugin_id == caller_id
+                           and (calling_process is None or binding.process is calling_process))
                 if removed:
                     del self._callbacks[handle]
             return {"removed": removed}
@@ -2017,6 +2025,9 @@ class PluginRuntimeManager:
             binding = self._services.get(service_key)
             draining = self._draining_processes.get(caller_id)
             caller_record = self._records.get(caller_id)
+            if caller_scope is None and caller_record and caller_record.process:
+                caller_scope = caller_record.process.scope_id
+            owner = (caller_id, caller_scope)
             provider_record = self._records.get(binding.provider_id) if binding is not None else None
             # Dependencies can still emit logs while an earlier worker drains.
             # Keep their log channel open until their own process is stopped.
@@ -2025,12 +2036,14 @@ class PluginRuntimeManager:
                 and (draining is not None or (caller_record is not None and caller_record.process is not None)))
             # A closing worker must be able to release its own registrations
             # before Core performs the final scope sweep.
-            draining_unregister = (binding is not None and binding.host_service is not None
-                and draining is not None
-                and len(detached_args) == 1
-                and any(item.service_key == service_key and item.registration_id == detached_args[0]
-                        and item.unregister_method == method
-                        for item in self._host_registrations.get(caller_id, ())))
+            host_effect = (caller_id != "sakura.core" and service_key.startswith("sakura.host.")
+                           and binding is not None and binding.host_service is not None)
+            removal = None
+            if (host_effect and method in _HOST_DISPOSERS.values()
+                    and len(detached_args) == 1 and isinstance(detached_args[0], str)):
+                removal = _HostRegistration(service_key, detached_args[0], method)
+            owns_registration = removal is not None and removal in self._host_registrations.get(owner, {})
+            draining_unregister = draining is not None and owns_registration
             # Host owners may keep specific cancellation methods available.
             # They still authenticate caller_scope and resource ownership.
             draining_host_cleanup = (binding is not None and binding.host_service is not None
@@ -2048,6 +2061,8 @@ class PluginRuntimeManager:
             )
             if self._closed and not (shutdown_log or draining_unregister or draining_dependency or draining_host_cleanup):
                 raise PluginRuntimeError("GENERATION_INVALIDATED")
+            if host_effect and method in _HOST_DISPOSERS:
+                self._require_scope_locked(*owner)
             if draining_dependency or draining_host_cleanup:
                 remaining = draining.deadline - time.monotonic()
                 if remaining <= 0:
@@ -2068,10 +2083,6 @@ class PluginRuntimeManager:
                 service_key=service_key,
             )
         if binding.process is not None:
-            with self._lock:
-                caller_record = self._records.get(caller_id)
-                caller_process = caller_record.process if caller_record else None
-                caller_scope = caller_scope or (caller_process.scope_id if caller_process else None)
             result = binding.process.call_service(
                 service_key,
                 method,
@@ -2088,18 +2099,23 @@ class PluginRuntimeManager:
         callback = getattr(binding.host_service, method, None)
         if not callable(callback):
             raise PluginRuntimeError("SERVICE_METHOD_NOT_EXPORTED", service_key=service_key)
-        with self._lock:
-            caller_record = self._records.get(caller_id)
-            spec = caller_record.spec if caller_record else None
-            log_metadata = (spec.name, spec.provides) if spec else ("", ())
-            caller_process = caller_record.process if caller_record else None
-            caller_scope = caller_scope or (caller_process.scope_id if caller_process else None)
+        if removal is not None and not owns_registration:
+            return {"removed": False}
+        spec = caller_record.spec if caller_record else None
+        log_metadata = (spec.name, spec.provides) if spec else ("", ())
         metadata_token = HOST_CALLER_LOG_METADATA.set(log_metadata)
         caller_token = HOST_CALLER.set(caller_id)
         scope_token = HOST_CALLER_SCOPE.set(caller_scope)
         try:
             result = callback(*detached_args)
-            self._track_host_effect(caller_id, service_key, method, detached_args, result)
+            if removal is not None:
+                with self._lock:
+                    self._host_registrations.get(owner, {}).pop(removal, None)
+            elif host_effect and method in _HOST_DISPOSERS and isinstance(result, Mapping):
+                registration_id = result.get("registrationId")
+                if isinstance(registration_id, str) and registration_id:
+                    registration = _HostRegistration(service_key, registration_id, _HOST_DISPOSERS[method])
+                    self._track_host_registration(owner, binding.host_service, registration)
             return result
         except PluginRuntimeError:
             raise
@@ -2117,52 +2133,49 @@ class PluginRuntimeManager:
             HOST_CALLER.reset(caller_token)
             HOST_CALLER_LOG_METADATA.reset(metadata_token)
 
-    def _track_host_effect(
-        self,
-        caller_id: str,
-        service_key: str,
-        method: str,
-        args: Sequence[Any],
-        result: object,
+    def _track_host_registration(
+        self, owner: tuple[str, str], service: object, registration: _HostRegistration,
     ) -> None:
-        if caller_id == "sakura.core" or not service_key.startswith("sakura.host."):
-            return
-        if method in {"register", "register_provider"} and isinstance(result, Mapping):
-            registration_id = result.get("registrationId")
-            if isinstance(registration_id, str) and registration_id:
-                with self._lock:
-                    self._host_registrations.setdefault(caller_id, []).append(
-                        _HostRegistration(service_key, registration_id,
-                            "unregister_provider" if method == "register_provider" else "unregister")
-                    )
-            return
-        if method in {"unregister", "unregister_provider"} and len(args) == 1 and isinstance(args[0], str):
-            with self._lock:
-                registrations = self._host_registrations.get(caller_id, [])
-                self._host_registrations[caller_id] = [
-                    item for item in registrations if not (
-                        item.service_key == service_key and item.registration_id == args[0]
-                        and item.unregister_method == method)
-                ]
+        def track() -> None:
+            self._host_registrations.setdefault(owner, {})[registration] = None
 
-    def _clear_plugin_scope(self, plugin_id: str, scope_id: str | None = None) -> None:
-        from app.core.runtime_log import log_message
+        try:
+            self.commit_plugin_scope(*owner, track)
+        except PluginRuntimeError:
+            # 注册期间可能已完成实例清理。仅撤销本次结果，不持有路由锁调用宿主。
+            self._cleanup_host_effect(owner[0], registration.service_key, service,
+                                      registration.unregister_method, registration.registration_id)
+            raise
 
-        def log_cleanup_failure(stage: str, service_key: str) -> None:
+    def _cleanup_host_effect(
+        self, plugin_id: str, service_key: str, service: object, method: str, identity: str,
+    ) -> None:
+        callback = getattr(service, method, None)
+        if not callable(callback):
+            return
+        try:
+            callback(identity)
+        except Exception as error:
+            from app.core.diagnostics import exception_diagnostics
+            from app.core.runtime_log import log_message
+
             record = self._records.get(plugin_id)
             log_message("warning", "插件资源清理失败", component="plugin",
                 plugin_id=plugin_id, plugin_name=record.spec.name if record else plugin_id,
-                fields={"event": "plugin.cleanup.failed", "stage": stage, "service_key": service_key})
+                fields={"event": "plugin.cleanup.failed", "service_key": service_key,
+                        **exception_diagnostics(error, reason_code="PLUGIN_CLEANUP_FAILED", stage=method)})
 
+    def _clear_plugin_scope(self, plugin_id: str, scope_id: str | None = None) -> None:
         with self._lock:
-            registrations = list(reversed(self._host_registrations.pop(plugin_id, [])))
             record = self._records.get(plugin_id)
             process = record.process if record else None
             scope_id = scope_id or (process.scope_id if process else None)
+            replaced = process is not None and process.scope_id != scope_id
+            registrations = reversed(self._host_registrations.pop((plugin_id, scope_id), {}))
             self._callbacks = {
                 handle: binding
                 for handle, binding in self._callbacks.items()
-                if binding.plugin_id != plugin_id
+                if binding.plugin_id != plugin_id or binding.process.scope_id != scope_id
             }
             host_bindings = {
                 key: binding
@@ -2171,23 +2184,13 @@ class PluginRuntimeManager:
             }
         for registration in registrations:
             binding = host_bindings.get(registration.service_key)
-            callback = (
-                getattr(binding.host_service, registration.unregister_method, None)
-                if binding is not None
-                else None
-            )
-            if callable(callback):
-                try:
-                    callback(registration.registration_id)
-                except Exception:
-                    log_cleanup_failure("unregister", registration.service_key)
-        for service_key, binding in host_bindings.items():
-            callback = getattr(binding.host_service, "revoke_scope", None)
-            if callable(callback):
-                try:
-                    callback(plugin_id)
-                except Exception:
-                    log_cleanup_failure("revoke_scope", service_key)
+            if binding is not None:
+                self._cleanup_host_effect(plugin_id, registration.service_key, binding.host_service,
+                                          registration.unregister_method, registration.registration_id)
+        # 只有按插件 ID 清理的旧接口无法区分实例，不能让迟到的清理误删新实例资源。
+        if not replaced:
+            for service_key, binding in host_bindings.items():
+                self._cleanup_host_effect(plugin_id, service_key, binding.host_service, "revoke_scope", plugin_id)
         if scope_id is not None:
             self.emit_host_event("sakura.host.scope.closed", {"pluginId": plugin_id, "scopeId": scope_id})
 

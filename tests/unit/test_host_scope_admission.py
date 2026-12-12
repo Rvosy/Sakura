@@ -15,12 +15,105 @@ from app.plugins.sakura_plugin_sdk import PluginApiError
 
 def _manager(tmp_path):
     manager = PluginRuntimeManager(tmp_path, "generation", [])
-    process = SimpleNamespace(scope_id="original-scope")
+    process = SimpleNamespace(scope_id="original-scope", emit=lambda *_: None)
     manager._records["consumer"] = SimpleNamespace(
         process=process, state="active", reason_code="READY",
         spec=SimpleNamespace(name="Consumer", provides=(), requires=()),
     )
     return manager, process
+
+
+@pytest.mark.parametrize("suffix", ["", "_provider"])
+def test_only_registering_instance_can_remove_a_host_contribution(tmp_path, suffix):
+    manager, process = _manager(tmp_path)
+    other = SimpleNamespace(scope_id="another-scope", emit=lambda *_: None)
+    manager._records["other"] = SimpleNamespace(
+        process=other, state="active", reason_code="READY",
+        spec=SimpleNamespace(name="Other", provides=(), requires=()),
+    )
+    registrations = []
+    removals = []
+
+    def register(name):
+        registrations.append(name)
+        return {"registrationId": name}
+
+    def unregister(name):
+        removals.append(name)
+        registrations.remove(name)
+        return {"removed": True}
+
+    handlers = {"register" + suffix: register, "unregister" + suffix: unregister}
+    manager.install_host_service("sakura.host.fixture", SimpleNamespace(**handlers), exports=tuple(handlers))
+
+    def call(plugin, instance, method, name):
+        return manager._handle_plugin_request(plugin, "service.call", {
+            "serviceKey": "sakura.host.fixture", "method": method + suffix, "args": [name],
+        }, calling_process=instance)
+
+    for name in ("first", "second", "third"):
+        call("consumer", process, "register", name)
+    assert call("other", other, "unregister", "second") == {"removed": False}
+    assert registrations == ["first", "second", "third"]
+    assert call("consumer", process, "unregister", "second") == {"removed": True}
+    assert call("consumer", process, "unregister", "second") == {"removed": False}
+    manager._clear_plugin_scope("consumer", process.scope_id)
+    assert removals == ["second", "third", "first"]
+    assert not registrations
+
+
+def test_registration_finishing_after_reload_is_reclaimed_without_touching_replacement(tmp_path):
+    manager, process = _manager(tmp_path)
+    replacement = SimpleNamespace(scope_id="replacement-scope", emit=lambda *_: None)
+    live = set()
+
+    def call(instance, method, value):
+        return manager._handle_plugin_request("consumer", "service.call", {
+            "serviceKey": "sakura.host.fixture", "method": method, "args": [value],
+        }, calling_process=instance)
+
+    def register(name):
+        if name == "old":
+            manager._clear_plugin_scope("consumer", process.scope_id)
+            manager._records["consumer"].process = replacement
+            call(replacement, "register", "new")
+        live.add(name)
+        return {"registrationId": name}
+
+    service = SimpleNamespace(register=register, unregister=live.remove, revoke_scope=lambda _: live.clear())
+    manager.install_host_service("sakura.host.fixture", service, exports=("register", "unregister"))
+    with pytest.raises(PluginApiError) as expired:
+        call(process, "register", "old")
+    assert expired.value.code == "SERVICE_BINDING_EXPIRED"
+    assert live == {"new"}
+    manager._clear_plugin_scope("consumer", process.scope_id)
+    assert live == {"new"}
+    manager._clear_plugin_scope("consumer", replacement.scope_id)
+    assert not live
+
+
+def test_cleanup_reports_original_cause_and_continues_other_registrations(tmp_path, monkeypatch):
+    manager, process = _manager(tmp_path)
+    logs, released = [], []
+    monkeypatch.setattr("app.core.runtime_log.log_message", lambda *_, **details: logs.append(details))
+
+    def unregister(name):
+        if name == "second":
+            raise OSError("fixture cleanup failure")
+        released.append(name)
+
+    manager.install_host_service("sakura.host.fixture", SimpleNamespace(
+        register=lambda name: {"registrationId": name}, unregister=unregister,
+    ), exports=("register", "unregister"))
+    for name in ("first", "second"):
+        manager._handle_plugin_request("consumer", "service.call", {
+            "serviceKey": "sakura.host.fixture", "method": "register", "args": [name],
+        }, calling_process=process)
+    manager._clear_plugin_scope("consumer", process.scope_id)
+    assert released == ["first"]
+    assert len(logs) == 1
+    assert "fixture cleanup failure" in logs[0]["fields"]["diagnostic"]
+    assert logs[0]["fields"]["service_key"] == "sakura.host.fixture"
 
 
 def _invoke_after_scope_clear(manager, process, service, method, request, replacement, monkeypatch):
