@@ -74,7 +74,7 @@ class PagedHistory:
         self._cancel_checker = cancel_checker
         self._pages = {category: _HistoryPage() for category in ("conversation", "observation", "proactive")}
         self._turns: dict[str, _ProjectedTurn] = {}
-        self._sequence: dict[str, int] = {}
+        self._positions: dict[str, tuple[float, int]] = {}
         self._projections: dict[str, _TurnProjection] = {}
         self._drops: list[ContextTurnDecision] = []
         self._drop_keys: set[tuple[str, str, str]] = set()
@@ -89,11 +89,13 @@ class PagedHistory:
 
         def estimated(category: str) -> Iterator[ContextTurn]:
             for turn in self._iter_turns(category):
+                timestamp, sequence = self._positions[turn.turn_id]
                 yield ContextTurn(
                     turn.turn_id,
                     sum(estimate_message_tokens(message, model=model) for message in turn.messages),
                     category=turn.category,
-                    sequence=self._sequence[turn.turn_id],
+                    sequence=sequence,
+                    timestamp=timestamp,
                 )
 
         return ContextHistorySource(
@@ -191,7 +193,8 @@ class PagedHistory:
             if projection is None:
                 projection = assemble_recent_turns(entries, now=self._now)
                 self._projections[turn_id] = projection
-                self._sequence[turn_id] = min(entry.seq for entry in entries)
+                created = _timeline_entry_datetime(entries[0])
+                self._positions[turn_id] = (created.timestamp() if created else 0.0, entries[0].seq)
                 for dropped_id, reason, dropped_category in projection.dropped:
                     key = (dropped_id, reason, dropped_category)
                     if key not in self._drop_keys:
@@ -221,7 +224,8 @@ def assemble_recent_turns(
         reference_time.timestamp() - RECENT_OBSERVATION_TTL_SECONDS
     )
     grouped: dict[str, list[HistoryEntry]] = {}
-    for entry in sorted(entries, key=lambda item: item.seq):
+    # Timeline 已按原始时间和同一时刻的写入序号排好。补导的问题可能比回答更晚写入。
+    for entry in entries:
         grouped.setdefault(entry.turn_id, []).append(entry)
     turns: list[_ProjectedTurn] = []
     dropped: list[tuple[str, str, str]] = []
@@ -279,7 +283,7 @@ def assemble_recent_turns(
                         str(entry.kind) not in {"observation", "assistant"}
                         for entry in turn_entries
                     )
-                    or (assistants and assistants[0].seq < semantic_observation.seq)
+                    or (assistants and turn_entries.index(assistants[0]) < turn_entries.index(semantic_observation))
                 ):
                     dropped.append((turn_id, "corrupt_or_empty", "observation"))
                     continue

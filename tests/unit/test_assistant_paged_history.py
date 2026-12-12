@@ -11,7 +11,7 @@ import pytest
 from app.core_host.plugin_artifacts import PluginArtifactStore
 from app.core_host.plugin_host_services import HostServiceError, PluginHostServices, _TimelineHostService
 from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE
-from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore
+from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore, timeline_record
 from sakura_context import ContextRequest
 from sakura_cancellation import OperationCancelled
 from sakura_assistant.history import PagedHistory
@@ -66,6 +66,31 @@ def select(history, budget):
     return ContextPolicy(total_budget=budget).select(
         ContextRequest(), (), history_source=history.source(), projected_drops=history.projected_drops,
     )
+
+
+def test_imported_turns_and_late_questions_keep_event_order_in_model_input(tmp_path):
+    earlier = NOW - timedelta(minutes=30)
+    store, _, proxy, frozen = history_for(tmp_path, [
+        entry("today", "today", text="今天"),
+        entry("answer", "pair", kind=TimelineKind.ASSISTANT, text="早上好", created_at=earlier),
+        entry("seen", "screen", kind=TimelineKind.OBSERVATION, origin="host", semantic=True,
+              text="正在看书", created_at=earlier + timedelta(minutes=1)),
+    ])
+    # 回填问题时，原始时间比已在库中的回答早，写入序号却更大。
+    store.import_records("sakura", [
+        timeline_record(entry("question", "pair", text="早安",
+                              created_at=(earlier - timedelta(seconds=1)).astimezone(timezone(timedelta(hours=8))))),
+        timeline_record(entry("yesterday", "yesterday", text="昨天", created_at=NOW - timedelta(days=1))),
+        timeline_record(entry("tie", "tie", text="同一时刻", created_at=NOW)),
+    ], preview=False)
+    assert [item.turn_id for item in select(frozen, 10_000).selected_turns] == ["screen", "today"]
+    history = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    snapshot = select(history, 10_000)
+    assert [item.turn_id for item in snapshot.selected_turns] == ["yesterday", "pair", "screen", "today", "tie"]
+    assert not snapshot.dropped_turns
+    assert [item["content"] for item in history.messages(snapshot) if item["role"] != "system"] == [
+        "昨天", "早安", "早上好", "今天", "同一时刻",
+    ]
 
 
 def test_only_bound_assistant_can_read_frozen_turns_after_character_switch(tmp_path):

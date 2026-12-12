@@ -92,10 +92,13 @@ class ContextFragmentDecision:
 
 @dataclass(frozen=True)
 class ContextTurn:
+    """按轮首的时间戳合并各类历史，同一时刻按写入序号排序。"""
+
     turn_id: str
     estimated_tokens: int
     category: Literal["conversation", "observation"] = "conversation"
     sequence: int = 0
+    timestamp: float = 0.0
 
 
 @dataclass(frozen=True)
