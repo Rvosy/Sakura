@@ -186,6 +186,7 @@ class PluginRuntimeApplication:
             character_store=self._character_store,
             timeline_store=self._timeline_store,
             current_character_id=self._current_character_id,
+            assistant_identity=lambda: self.service_identity("sakura.assistant"),
             invoke_callback=self._manager.invoke_callback,
             storage_root=roots.user_root,
             model_resolver=self._resolve_model,

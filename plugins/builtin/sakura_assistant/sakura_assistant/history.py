@@ -64,8 +64,7 @@ class PagedHistory:
 
     def __init__(self, timeline_service: object, character_id: str,
                  snapshot_cursor: str | None, now: datetime,
-                 artifacts: object | None = None, history_token: str = "",
-                 cancel_checker: Callable[[], None] | None = None) -> None:
+                 *, cancel_checker: Callable[[], None] | None = None) -> None:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("history time must include a timezone")
         self._timeline = timeline_service

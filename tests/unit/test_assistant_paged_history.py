@@ -9,7 +9,8 @@ import sqlite3
 import pytest
 
 from app.core_host.plugin_artifacts import PluginArtifactStore
-from app.core_host.plugin_host_services import PluginHostServices, _TimelineHostService
+from app.core_host.plugin_host_services import HostServiceError, PluginHostServices, _TimelineHostService
+from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE
 from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore
 from sakura_context import ContextRequest
 from sakura_cancellation import OperationCancelled
@@ -65,6 +66,25 @@ def select(history, budget):
     return ContextPolicy(total_budget=budget).select(
         ContextRequest(), (), history_source=history.source(), projected_drops=history.projected_drops,
     )
+
+
+def test_only_bound_assistant_can_read_frozen_turns_after_character_switch(tmp_path):
+    store, _, _, _ = history_for(tmp_path, [entry("private", "turn")])
+    binding = {"providerId": "assistant", "scopeId": "current"}
+    host = _TimelineHostService(store, lambda: "other", lambda: binding)
+    request = {"characterId": "sakura", "snapshotCursor": store.latest_cursor("sakura"),
+               "category": "conversation", "observationSince": NOW.isoformat(), "proactiveSince": NOW.isoformat()}
+    caller, scope = HOST_CALLER.set("assistant"), HOST_CALLER_SCOPE.set("current")
+    try:
+        assert host.call("read_turn_page", [request])["turns"][0][0]["entryId"] == "private"
+        for plugin_id, scope_id in (("another", "current"), ("assistant", "old")):
+            HOST_CALLER.set(plugin_id)
+            HOST_CALLER_SCOPE.set(scope_id)
+            with pytest.raises(HostServiceError, match="TIMELINE_HISTORY_UNAVAILABLE"):
+                host.call("read_turn_page", [request])
+    finally:
+        HOST_CALLER.reset(caller)
+        HOST_CALLER_SCOPE.reset(scope)
 
 
 def test_real_paged_history_replays_cache_and_reads_more_only_for_a_larger_budget(tmp_path):

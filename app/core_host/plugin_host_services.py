@@ -147,9 +147,11 @@ class _TimelineHostService:
         self,
         store: object,
         current_character_id: Callable[[], str | None],
+        assistant_identity: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
         self._store = store
         self._current_character_id = current_character_id
+        self._assistant_identity = assistant_identity
 
     def _read_turn_page(self, request: Mapping[str, Any]) -> object:
         from datetime import datetime
@@ -167,6 +169,11 @@ class _TimelineHostService:
 
     def call(self, method: str, args: Sequence[Any]) -> object:
         if method == "read_turn_page" and len(args) == 1:
+            # Only the bound Assistant can page a frozen conversation across a character switch.
+            if HOST_CALLER.get() is not None:
+                caller = {"providerId": HOST_CALLER.get(), "scopeId": HOST_CALLER_SCOPE.get()}
+                if self._assistant_identity is None or caller != self._assistant_identity():
+                    raise HostServiceError("TIMELINE_HISTORY_UNAVAILABLE")
             try:
                 request = _mapping(args[0], "TIMELINE_ARGUMENTS_INVALID")
                 return self._read_turn_page(request)
@@ -174,7 +181,7 @@ class _TimelineHostService:
                 raise
             except Exception as exc:
                 code = str(exc)
-                raise HostServiceError(code if code.startswith(("TIMELINE_", "ARTIFACT_")) else "TIMELINE_READ_FAILED") from exc
+                raise HostServiceError(code if code.startswith("TIMELINE_") else "TIMELINE_READ_FAILED") from exc
         character_id = self._current_character_id()
         if not isinstance(character_id, str) or not character_id:
             raise HostServiceError("TIMELINE_CHARACTER_UNAVAILABLE")
@@ -1903,6 +1910,7 @@ class PluginHostServices:
         storage_root: Path | None = None,
         model_resolver: Callable[[Mapping[str, Any]], dict[str, object]] | None = None,
         active_model_resolver: Callable[[], dict[str, object]] | None = None,
+        assistant_identity: Callable[[], Mapping[str, str]] | None = None,
         commit_plugin_scope: Callable[..., Any] | None = None,
     ) -> None:
         self._artifacts = _ArtifactsHostService(artifact_store, commit_plugin_scope)
@@ -1912,7 +1920,7 @@ class PluginHostServices:
                                      usage_store=usage_store)
         self._diagnostics = _DiagnosticsHostService()
         self._character = _CharacterHostService(character_store)
-        self._timeline = _TimelineHostService(timeline_store, current_character_id)
+        self._timeline = _TimelineHostService(timeline_store, current_character_id, assistant_identity)
         self._tools = _ToolsHostService(
             tool_registry,
             invoke_callback,
