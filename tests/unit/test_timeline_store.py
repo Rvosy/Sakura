@@ -14,6 +14,7 @@ import pytest
 
 from app.core_host.plugin_host_services import HostServiceError, _TimelineHostService
 from app.storage.timeline import (
+    MAX_ID_CHARS,
     NewTimelineEntry,
     TimelineDataError,
     TimelineKind,
@@ -24,7 +25,7 @@ from app.storage.timeline import (
 NOW = "2026-08-26T12:00:00+08:00"
 
 
-@pytest.mark.parametrize("cursor", ["x" * 513, "not base64!", "W10", "bnVsbA"])
+@pytest.mark.parametrize("cursor", ["x" * 4096, "not base64!", "W10", "bnVsbA"])
 def test_cursor_rejects_oversized_or_malformed_format(tmp_path: Path, cursor: str) -> None:
     store = TimelineStore(tmp_path / "timeline.sqlite3")
     store.initialize()
@@ -448,6 +449,20 @@ def test_cursor_reads_are_character_scoped_and_paginated(tmp_path: Path) -> None
     assert has_more_after is False
     assert final_cursor == store.latest_cursor("sakura") == recent_cursor
     assert [entry.entry_id for entry in recent] == ["entry-1", "entry-2", "entry-3"]
+
+
+@pytest.mark.parametrize("symbol", ["樱", "🌸", "\x01"])
+def test_valid_multibyte_and_escaped_ids_round_trip_in_cursors(tmp_path, symbol):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    identity = symbol * MAX_ID_CHARS
+    message = _entry(TimelineKind.HUMAN, {"text": "消息"}, character_id=identity)
+    first = store.append(message)
+    store.append(replace(message, entry_id=identity))
+    latest = store.latest_cursor(identity)
+    assert store.read_since(identity, latest, 1) == ([], latest, False)
+    _, before, _, _ = store.read_history_page(identity, 1)
+    assert store.read_history_page(identity, 1, before_cursor=before)[0] == [first]
 
 
 def test_context_candidate_read_excludes_expired_observation_turns(

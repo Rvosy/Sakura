@@ -21,7 +21,6 @@ MAX_TEXT_CHARS = 64 * 1024
 MAX_PAYLOAD_BYTES = 256 * 1024
 MAX_TIMELINE_READ = 500
 _CURSOR_VERSION = 2
-_MAX_CURSOR_CHARS = 512
 
 ALLOWED_ORIGINS = {
     "chat",
@@ -814,6 +813,12 @@ def _encode_cursor(character_id: str, lineage: int, seq: int, entry_id: str) -> 
         separators=(",", ":"),
     ).encode("utf-8")
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+# 两个 ID 都按字符限制。JSON 中单个控制字符可占六字节，再按实际游标格式做 Base64 编码。
+_MAX_CURSOR_CHARS = len(_encode_cursor(
+    "\x00" * MAX_ID_CHARS, 0x7FFFFFFF, 0x7FFFFFFFFFFFFFFF, "\x00" * MAX_ID_CHARS,
+))
 
 
 def _decode_cursor(cursor: str, character_id: str, lineage: int) -> tuple[int, str]:
