@@ -38,6 +38,7 @@ from app.plugins.host_services import (
     HOST_TIMELINE_SERVICE,
     HOST_TOOLS_SERVICE,
     HOST_USAGE_SERVICE,
+    HostServiceError,
 )
 from app.plugin_sdk.sakura_context import ContextFragment
 from app.storage.timeline import TimelineEntry
@@ -61,13 +62,6 @@ _SETTINGS_RESOURCE_TASK_STATES = frozenset(
 _SETTINGS_RESOURCE_APPLICABILITY = frozenset(
     {"required", "not_required", "unsupported"}
 )
-
-
-class HostServiceError(RuntimeError):
-    def __init__(self, code: str, message: str | None = None, *, field: str = "") -> None:
-        super().__init__(message or code)
-        self.code = code
-        self.field = field
 
 
 class _DiagnosticsHostService:

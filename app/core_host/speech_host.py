@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from collections.abc import Mapping
 
-from app.core_host.screen_host import caller_identity
+from app.plugins.host_services import caller_identity
 
 
 class SpeechHostError(RuntimeError):

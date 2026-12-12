@@ -8,9 +8,9 @@ from dataclasses import dataclass, field
 
 from app.core_host.real_chat import RealChatRejection
 from app.storage.timeline import MAX_TEXT_CHARS
-from app.core_host.screen_host import ScreenHost, ScreenHostError, caller_identity
+from app.core_host.screen_host import ScreenHost, ScreenHostError
 from app.core.runtime_log import log_message
-from app.plugins.host_services import HOST_CALLER_LOG_METADATA
+from app.plugins.host_services import HOST_CALLER_LOG_METADATA, caller_identity
 
 HOST_CHAT_SERVICE = "sakura.host.chat"
 

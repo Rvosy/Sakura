@@ -8,9 +8,9 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 
-from app.core_host.screen_host import caller_identity
 from app.core_host.visual_host import VisualHostError
 from app.plugin_sdk.sakura_visual_control import validate_visual_control
+from app.plugins.host_services import caller_identity
 
 HOST_VISUAL_SERVICE = "sakura.host.visual"
 _RECEIPT_LIMIT = 128
