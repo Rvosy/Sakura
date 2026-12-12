@@ -104,7 +104,7 @@ class UsageStore:
                 for record in trace_replies(path, requests):
                     try:
                         at = datetime.fromisoformat(record["time"]).timestamp()
-                    except (KeyError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         skipped += 1
                         continue
                     if at >= cutoff:
@@ -185,12 +185,17 @@ def trace_replies(path, requests):
             for line in stream:
                 try:
                     event = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue  # A crash can leave the last line incomplete.
-                if isinstance(event, dict) and event.get("type") == "reply":
-                    yield {"time": event["ts"], "request_time": event["ts"],
-                           "trace": event["operation_id"], "call": event["model_call"],
-                           "model": event["model"], "purpose": event["purpose"], "usage": event["usage"]}
+                if not isinstance(event, dict) or event.get("type") != "reply":
+                    continue
+                if not all(key in event for key in ("operation_id", "model_call", "ts")):
+                    continue
+                usage = event.get("usage")
+                yield {"time": event["ts"], "request_time": event["ts"],
+                       "trace": event["operation_id"], "call": event["model_call"],
+                       "model": str(event.get("model") or ""), "purpose": str(event.get("purpose") or ""),
+                       "usage": usage if isinstance(usage, dict) else {}}
             return
         text = stream.read()
     for block in re.split(r"(?m)^={60}\r?\n(?=\[Agent Trace\])", text):

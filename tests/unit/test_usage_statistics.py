@@ -38,6 +38,15 @@ def make_trace(root, when):
     return recorder.path
 
 
+def test_incomplete_trace_rows_do_not_block_usage_import_on_upgrade(tmp_path):
+    yesterday = datetime.now().astimezone() - timedelta(days=1)
+    trace = make_trace(tmp_path, yesterday)
+    trace.write_text('{"type":"reply"}\n' + trace.read_text(encoding="utf-8") + '{"type":', encoding="utf-8")
+    summary = UsageStore(tmp_path).snapshot("all")["summary"]
+    assert summary["historicalCalls"] == 1
+    assert summary["totalTokens"] == 120
+
+
 def test_history_import_survives_rotation_and_live_records_are_not_duplicated(tmp_path):
     yesterday = datetime.now().astimezone() - timedelta(days=1)
     trace = make_trace(tmp_path, yesterday)
