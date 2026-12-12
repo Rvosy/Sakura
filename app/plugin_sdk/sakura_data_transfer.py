@@ -6,13 +6,13 @@ import json
 import os
 import tempfile
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-def read_archive(path, *, kind, provider, character_id, identity_path=None):
+def read_archive(path, *, kind, provider, character_id, identity_path=None, preview=False):
     data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or data.get("format") != "sakura-data" or data.get("version") != 1:
         raise ValueError("请选择 Sakura 数据文件（版本 1）。")
@@ -21,29 +21,71 @@ def read_archive(path, *, kind, provider, character_id, identity_path=None):
     records = data["records"]
     if not isinstance(records, list):
         raise ValueError("数据文件的 records 必须是列表。")
+    if not isinstance(data.get("characterId"), str) or not data["characterId"].strip():
+        raise ValueError("数据文件缺少有效的角色 ID。")
     if data["characterId"] != character_id:
         if identity_path is None:
             raise ValueError("导入到其他角色需要提供身份映射存储。")
-        _map_character(records, data["characterId"], character_id, identity_path)
+        _map_character(records, data["characterId"], character_id, Path(identity_path), preview=preview)
     return data
 
 
-def _map_character(records, source, target, path):
-    """复制到其他角色时，同一条记录及其引用始终使用同一新 ID。"""
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute("CREATE TABLE IF NOT EXISTS import_ids (source TEXT, target TEXT, domain TEXT, "
-                           "original TEXT, mapped TEXT, PRIMARY KEY (source, target, domain, original))")
+def sqlite_file_uri(path: Path, *, mode: str) -> str:
+    """按现有文件方式打开 SQLite，保留 Windows 长路径与 UNC 路径。"""
+    resolved = str(path.resolve())
+    if resolved.startswith("\\\\?\\UNC\\"):
+        resolved = "\\\\" + resolved[8:]
+    elif resolved.startswith("\\\\?\\"):
+        resolved = resolved[4:]
+    return f"{Path(resolved).as_uri()}?mode={mode}"
 
-        def mapped(domain, identity):
-            connection.execute("INSERT OR IGNORE INTO import_ids VALUES (?, ?, ?, ?, ?)",
-                               (source, target, domain, identity, str(uuid4())))
-            return connection.execute("SELECT mapped FROM import_ids WHERE source=? AND target=? AND domain=? AND original=?",
-                                      (source, target, domain, identity)).fetchone()[0]
 
+@contextmanager
+def _identity_database(path, *, preview):
+    if preview:
+        if not path.exists():
+            yield None
+            return
+        database = sqlite3.connect(sqlite_file_uri(path, mode="ro"), uri=True)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        database = sqlite3.connect(path)
+    with closing(database), database:
+        database.execute("BEGIN" if preview else "BEGIN IMMEDIATE")
+        if not preview:
+            database.execute("CREATE TABLE IF NOT EXISTS import_ids (source TEXT, target TEXT, domain TEXT, "
+                             "original TEXT, mapped TEXT, PRIMARY KEY (source, target, domain, original))")
+        yield database
+
+
+def _map_character(records, source, target, path, *, preview):
+    """预览复用已有映射，新身份只在确认导入时写入。"""
+    for item in records:
+        if not isinstance(item, dict) or any(
+            not isinstance(item.get(key), str) or not item[key].strip() for key in ("entry_id", "turn_id")
+        ):
+            raise ValueError("记录缺少有效 ID。")
+    with _identity_database(path, preview=preview) as database:
+        for domain in ("entry", "turn"):
+            key = domain + "_id"
+            originals = dict.fromkeys(item[key] for item in records)
+            mapped = {}
+            if database is not None:
+                mapped.update(database.execute(
+                    "SELECT original, mapped FROM import_ids WHERE source=? AND target=? AND domain=? "
+                    "AND original IN (SELECT value FROM json_each(?))",
+                    (source, target, domain, json.dumps(list(originals), ensure_ascii=False)),
+                ))
+            additions = {identity: str(uuid4()) for identity in originals if identity not in mapped}
+            if additions and not preview:
+                database.executemany(
+                    "INSERT INTO import_ids (source, target, domain, original, mapped) VALUES (?, ?, ?, ?, ?)",
+                    ((source, target, domain, original, new) for original, new in additions.items()),
+                )
+            mapped.update(additions)
+            for item in records:
+                item[key] = mapped[item[key]]
         for item in records:
-            item["entry_id"] = mapped("entry", item["entry_id"])
-            item["turn_id"] = mapped("turn", item["turn_id"])
             # 插件业务记录仍属于来源角色，复制的聊天只保留摘要和详情。
             activity = item["payload"].get("activity")
             if activity:

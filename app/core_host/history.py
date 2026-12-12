@@ -254,9 +254,10 @@ class HistoryBoundary:
             result = write_archive(payload["path"], kind="history", provider="sakura.timeline",
                                    character_id=character_id, records=records, format=payload["format"])
         elif action in {"preview", "import"}:
+            preview = action == "preview"
             archive = read_archive(payload["path"], kind="history", provider="sakura.timeline",
-                                   character_id=character_id, identity_path=self._import_identities)
-            result = self._timeline.import_records(character_id, archive["records"], preview=action == "preview")
+                                   character_id=character_id, identity_path=self._import_identities, preview=preview)
+            result = self._timeline.import_records(character_id, archive["records"], preview=preview)
             result["sourceCharacterId"] = archive["characterId"]
         else:
             raise ValueError("不支持的数据操作。")

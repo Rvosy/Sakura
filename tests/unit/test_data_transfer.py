@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import datetime, timezone
 
 import pytest
@@ -151,6 +152,47 @@ def test_copied_chat_ids_survive_retries(tmp_path):
     assert copied == read_archive(archive, kind="history", provider="sakura.timeline", character_id="b", identity_path=ids)
     original = read_archive(archive, kind="history", provider="sakura.timeline", character_id="a")
     assert original["records"][0]["entry_id"] == "entry-a"
+
+
+def test_cross_character_preview_does_not_persist_new_ids_or_take_a_write_lock(tmp_path):
+    store, importer = history(tmp_path)
+    archive = tmp_path / "other.json"
+    ids = tmp_path / "data" / "import-identities.sqlite3"
+    request = {"expectedCharacterId": "sakura", "expectedGenerationId": "gen", "path": str(archive)}
+    question = timeline_record(entry("question", "2026-01-01T10:00:00Z", turn="pair"))
+    reply = timeline_record(entry("reply", "2026-01-01T10:00:01Z", turn="pair", kind=TimelineKind.ASSISTANT))
+
+    def save(records):
+        write_archive(archive, kind="history", provider="sakura.timeline", character_id="other", records=records)
+
+    save([question, question])
+    preview = importer._transfer({**request, "action": "preview"})
+    assert preview == {"sourceCharacterId": "other", "added": 1, "identical": 1, "conflicts": 0}
+    assert not ids.exists() and not store.read_all("sakura")
+    assert importer._transfer({**request, "action": "import"}) == preview
+    previous = ids.read_bytes()
+    save([question, reply])
+    with sqlite3.connect(ids) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert importer._transfer({**request, "action": "preview"}) == preview
+    assert ids.read_bytes() == previous
+    assert len(store.read_all("sakura")) == 1
+    assert importer._transfer({**request, "action": "import"}) == preview
+    first, second = store.read_all("sakura")
+    assert first.turn_id == second.turn_id != "pair"
+    assert importer._transfer({**request, "action": "preview"})["identical"] == 2
+
+
+@pytest.mark.parametrize("bad_key", ["entry_id", "turn_id"])
+def test_cross_character_copy_does_not_replace_missing_ids_with_new_ones(tmp_path, bad_key):
+    archive = tmp_path / "other.json"
+    record = timeline_record(entry("question", "2026-01-01T10:00:00Z", turn="pair"))
+    record[bad_key] = None
+    write_archive(archive, kind="history", provider="sakura.timeline", character_id="other", records=[record])
+    ids = tmp_path / "data/import-identities.sqlite3"
+    with pytest.raises(ValueError, match="ID"):
+        read_archive(archive, kind="history", provider="sakura.timeline", character_id="sakura", identity_path=ids)
+    assert not ids.exists()
 
 
 def test_import_missing_turn_start_preserves_old_snapshot_and_restores_turn_order(tmp_path):

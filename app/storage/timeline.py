@@ -14,6 +14,8 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
 
+from app.plugin_sdk.sakura_data_transfer import plan_merge, sqlite_file_uri
+
 
 MAX_ID_CHARS = 128
 MAX_ORIGIN_CHARS = 64
@@ -135,8 +137,6 @@ class TimelineStore:
         return self.append_many([entry])[0]
 
     def import_records(self, character_id: str, records: list[dict], *, preview: bool) -> dict:
-        from app.plugin_sdk.sakura_data_transfer import plan_merge
-
         entries = {}
         for record in records:
             entry = NewTimelineEntry(character_id=character_id, **{
@@ -590,7 +590,8 @@ class TimelineStore:
             except OSError as exc:
                 raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
         try:
-            with closing(sqlite3.connect(_database_uri(self.path), uri=True)) as connection, connection:
+            uri = sqlite_file_uri(self.path, mode="rw")
+            with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
                 connection.execute("BEGIN" if mode == "read" else "BEGIN IMMEDIATE")
                 if create:
                     _create_schema(connection)
@@ -600,15 +601,6 @@ class TimelineStore:
             raise TimelineDataError("TIMELINE_ENTRY_CONFLICT") from exc
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
-
-
-def _database_uri(path: Path) -> str:
-    resolved = str(path.resolve())
-    if resolved.startswith("\\\\?\\UNC\\"):
-        resolved = "\\\\" + resolved[8:]
-    elif resolved.startswith("\\\\?\\"):
-        resolved = resolved[4:]
-    return f"{Path(resolved).as_uri()}?mode=rw"
 
 
 def _latest_snapshot(connection: sqlite3.Connection, character_id: str, lineage: int) -> tuple[int, str]:
