@@ -134,6 +134,27 @@ def test_real_paged_history_replays_cache_and_reads_more_only_for_a_larger_budge
     assert all(message["role"] == "user" and message["content"] == text for message in messages[1::2])
 
 
+def test_tool_steps_reuse_estimates_only_for_the_same_model_and_snapshot(tmp_path, monkeypatch):
+    from sakura_assistant.llm import token_estimation
+
+    store, _, proxy, history = history_for(tmp_path, [entry("q", "q", text="继续查一下")])
+    calls = []
+    estimate = token_estimation.estimate_message_tokens
+
+    def measure(message, *, model):
+        if message["content"] == "继续查一下":
+            calls.append(model)
+        return estimate(message, model=model)
+
+    monkeypatch.setattr(token_estimation, "estimate_message_tokens", measure)
+    for model in ("first", "first", "second", "first"):
+        assert next(iter(history.source(model).conversations)).turn_id == "q"
+    assert calls == ["first", "second"]
+    another = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert next(iter(another.source("first").conversations)).turn_id == "q"
+    assert calls == ["first", "second", "first"]
+
+
 def test_large_complete_turn_returns_every_entry_inline(tmp_path):
     entries = [entry("human", "large")]
     entries.extend(entry(f"system-{index}", "large", kind=TimelineKind.SYSTEM, text="x" * 65_536) for index in range(20))

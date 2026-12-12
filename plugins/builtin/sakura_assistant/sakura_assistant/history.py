@@ -75,6 +75,7 @@ class PagedHistory:
         self._pages = {category: _HistoryPage() for category in ("conversation", "observation", "proactive")}
         self._turns: dict[str, _ProjectedTurn] = {}
         self._positions: dict[str, tuple[float, int]] = {}
+        self._estimates: dict[str, dict[str, ContextTurn]] = {}
         self._projections: dict[str, _TurnProjection] = {}
         self._drops: list[ContextTurnDecision] = []
         self._drop_keys: set[tuple[str, str, str]] = set()
@@ -87,16 +88,20 @@ class PagedHistory:
     def source(self, model: str = "") -> ContextHistorySource:
         from sakura_assistant.llm.token_estimation import estimate_message_tokens
 
+        estimates = self._estimates.setdefault(model, {})
+
         def estimated(category: str) -> Iterator[ContextTurn]:
             for turn in self._iter_turns(category):
-                timestamp, sequence = self._positions[turn.turn_id]
-                yield ContextTurn(
-                    turn.turn_id,
-                    sum(estimate_message_tokens(message, model=model) for message in turn.messages),
-                    category=turn.category,
-                    sequence=sequence,
-                    timestamp=timestamp,
-                )
+                if turn.turn_id not in estimates:
+                    timestamp, sequence = self._positions[turn.turn_id]
+                    estimates[turn.turn_id] = ContextTurn(
+                        turn.turn_id,
+                        sum(estimate_message_tokens(message, model=model) for message in turn.messages),
+                        category=turn.category,
+                        sequence=sequence,
+                        timestamp=timestamp,
+                    )
+                yield estimates[turn.turn_id]
 
         return ContextHistorySource(
             conversations=estimated("conversation"), observations=estimated("observation"),
