@@ -110,7 +110,7 @@ fn show_or_focus(app: &AppHandle, startup: bool) -> Result<(), String> {
     };
     WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App(path.into()))
         .title("Sakura 更新摘要")
-        .decorations(false)
+        .decorations(cfg!(target_os = "macos"))
         .visible(false)
         .inner_size(520.0, 380.0)
         .resizable(false)

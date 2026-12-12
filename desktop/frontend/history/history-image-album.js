@@ -54,7 +54,8 @@ export function createImageAlbum({ document, images, makeThumbnail, state, scrol
   function arrangement(selected = state.index) {
     const width = group.clientWidth;
     const expanded = state.expanded;
-    const cardWidth = Math.min(280, width - (expandable ? 68 : 32));
+    const controlsWidth = expandable ? rail.getBoundingClientRect().width : 0;
+    const cardWidth = Math.min(280, width - (expandable ? controlsWidth + 28 : 32));
     const sizes = images.map(image => dimensions(expandable ? { width: 3, height: 4 } : image, cardWidth, 280));
     const size = sizes[selected];
     const stackHeight = Math.max(...sizes.map(item => item.height));
@@ -68,7 +69,7 @@ export function createImageAlbum({ document, images, makeThumbnail, state, scrol
       const side = Math.sign(index - selected);
       // 首尾露出同侧两张，中间露出前后各一张；更远的图片叠在相邻图下面。
       const depth = Math.min(distance, edgePosition === 0 ? 1 : 2);
-      const item = expanded ? dimensions(images[index], Math.min(320, width - 68), 320) : sizes[index];
+      const item = expanded ? dimensions(images[index], Math.min(320, width - controlsWidth - 12), 320) : sizes[index];
       const scale = expanded ? 1 : 1 - depth * .12;
       const rotation = expanded ? 0 : side * depth * 2;
       const target = expanded
@@ -110,15 +111,15 @@ export function createImageAlbum({ document, images, makeThumbnail, state, scrol
     const oldHeight = group.getBoundingClientRect().height;
     cancelMotion();
     drag = null;
-    const { targets, cardWidth, width, stackHeight, height } = arrangement();
     const expanded = state.expanded;
     group.classList.toggle("is-expanded", expanded);
-    group.style.height = `${height}px`;
     toggle.textContent = expanded ? "收起" : `展开 ${images.length}`;
     toggle.setAttribute("aria-expanded", String(expanded));
     toggle.setAttribute("aria-label", expanded ? "收起图片" : `展开 ${images.length} 张图片`);
+    const { targets, cardWidth, width, stackHeight, height } = arrangement();
+    group.style.height = `${height}px`;
     rail.style.top = `${Math.max(0, (expanded ? targets.get(0).height : stackHeight) / 2 - 15)}px`;
-    rail.style.right = `${Math.min(width - 48, (expanded ? targets.get(0).width : cardWidth + 16) + 12)}px`;
+    rail.style.left = `${Math.max(0, width - rail.getBoundingClientRect().width - (expanded ? targets.get(0).width : cardWidth + 16) - 12)}px`;
     if (motion && oldHeight !== height) {
       animate(group, [{ height: `${oldHeight}px` }, { height: `${height}px` }]);
     }

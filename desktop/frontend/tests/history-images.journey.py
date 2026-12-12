@@ -518,6 +518,19 @@ def run():
             manual.scroll_into_view_if_needed()
             expect(manual.locator("img").first).to_be_visible()
             page.set_viewport_size({"width": 480, "height": 440})
+            for width in (435, 360, 480):
+                page.set_viewport_size({"width": width, "height": 440})
+                expand = manual.get_by_role("button", name="展开 5 张图片")
+                expand.scroll_into_view_if_needed()
+                page.wait_for_function("document.getAnimations().every(animation => animation.playState !== 'running')")
+                bounds = album.bounding_box()
+                control = expand.bounding_box()
+                assert control["x"] >= bounds["x"], "expand control must stay inside the album"
+                assert control["x"] + control["width"] <= bounds["x"] + bounds["width"]
+                expand.click()
+                collapse = manual.get_by_role("button", name="收起图片")
+                expect(collapse).to_be_visible()
+                collapse.click()
             page.evaluate("""() => {
               const theme = {'--page-background':'#17232b','--panel-background':'#20303b',
                 '--input-background':'#233642','--text':'#e1edf4','--secondary-text':'#b1c8d6',
