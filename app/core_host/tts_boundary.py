@@ -452,11 +452,13 @@ class TTSBoundary:
     def _handle_history_prepare(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self._handle_start(request, reuse_recording=True)
 
-    def speech_character(self, character_id: str | None, *, background: bool) -> str:
+    def speech_character(
+        self, character_id: str | None, *, background: bool, operation_id: str = "",
+    ) -> str:
         with self._lock:
             self._ensure_open_locked()
             identity = self._voice_character_identity()
-            if background and (not self._refresh_cache_settings().idle_fill or self._user_voice_busy_locked("")):
+            if background and (not self._refresh_cache_settings().idle_fill or self._user_voice_busy_locked(operation_id)):
                 raise TTSBoundaryError("TTS_BACKGROUND_DEFERRED", "后台语音暂不可用", retryable=True)
         if identity is None or (character_id and identity[0] != character_id):
             raise TTSBoundaryError("SPEECH_CHARACTER_NOT_CURRENT", "角色已切换")
@@ -782,66 +784,38 @@ class TTSBoundary:
         }, event="tts.synthesis.started")
         handle = _PluginSynthesisHandle(application, request_id, provider_id)
         with self._lock:
-            if self._closed:
-                closed = True
-                cancelled = False
-            elif segment.state == "cancelling":
-                closed = False
-                cancelled = True
+            closed = self._closed
+            cancelled = segment.state == "cancelling"
+            if not closed:
                 self._handles[request_id] = handle
-            else:
-                self._handles[request_id] = handle
-                closed = False
-                cancelled = False
-        if closed:
+        if closed or cancelled:
             handle.cancel()
-            raise TTSBoundaryError(
-                "TTS_SYNTHESIS_CANCELLED",
-                "TTS generation is closed",
-            )
-        if cancelled:
-            handle.cancel()
-        result = handle.result()
-        with self._lock:
-            if self._closed:
-                closed = True
-                cancelled = False
-            elif segment.state == "cancelling":
-                closed = False
-                cancelled = True
-            elif segment.state == "synthesizing":
-                segment.state = "committing"
-                closed = False
-                cancelled = False
-            else:
-                closed = False
-                cancelled = True
-        artifact = result["artifact"]
-        artifact_id = artifact.get("artifactId")
         if closed:
-            if isinstance(artifact_id, str):
-                self._release_plugin_artifact(application, artifact_id)
-            raise TTSBoundaryError(
-                "TTS_SYNTHESIS_CANCELLED",
-                "TTS generation is closed",
-            )
-        if cancelled:
-            if isinstance(artifact_id, str):
-                self._release_plugin_artifact(application, artifact_id)
-            raise TTSBoundaryError(
-                "TTS_SYNTHESIS_CANCELLED",
-                "TTS synthesis was cancelled",
-            )
-        descriptor, recording = self._consume_plugin_audio_artifact(
-            artifact,
-            segment,
-            provider=provider_id,
-            recording_only=recording_only,
-        )
-        return descriptor, recording, provider_id
+            raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "TTS generation is closed")
 
-    def _consume_plugin_audio_artifact(
+        artifact = handle.result()["artifact"]
+        artifact_id = artifact.get("artifactId")
+        try:
+            with self._lock:
+                if self._closed:
+                    raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "TTS generation is closed")
+                if segment.state != "synthesizing":
+                    raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "TTS synthesis was cancelled")
+                if segment.background:
+                    # 等待合成期间可能关闭补齐、切换角色或开始前台朗读。
+                    self.speech_character(segment.character_id, background=True, operation_id=segment.operation_id)
+                segment.state = "committing"
+            descriptor, recording = self._commit_plugin_audio(
+                application, artifact, segment, provider=provider_id, recording_only=recording_only,
+            )
+            return descriptor, recording, provider_id
+        finally:
+            if isinstance(artifact_id, str) and artifact_id.startswith("artifact_"):
+                self._release_plugin_artifact(application, artifact_id)
+
+    def _commit_plugin_audio(
         self,
+        application: object,
         descriptor: Mapping[str, Any],
         segment: _Segment,
         *,
@@ -862,9 +836,6 @@ class TTSBoundary:
             or byte_length <= 0
         ):
             raise TTSBoundaryError("AUDIO_RECORDING_INVALID", "invalid plugin audio artifact")
-        application = self._plugin_application()
-        if application is None:
-            raise TTSBoundaryError("TTS_SERVICE_UNAVAILABLE", "plugin application is unavailable")
         try:
             artifact = getattr(application, "resolve_committed_artifact")(artifact_id)
             if (
@@ -897,8 +868,6 @@ class TTSBoundary:
                 "AUDIO_RECORDING_INVALID",
                 "plugin audio artifact is unavailable",
             ) from error
-        finally:
-            self._release_plugin_artifact(application, artifact_id)
 
     def _recording_descriptor(self, recording: VoiceRecording) -> dict[str, Any]:
         try:
@@ -916,9 +885,10 @@ class TTSBoundary:
     def _release_plugin_artifact(application: object, artifact_id: str) -> None:
         try:
             getattr(application, "release_committed_artifact")(artifact_id)
-        except Exception:
-            # Worker/generation teardown remains the final generation-scoped cleanup.
-            pass
+        except Exception as error:
+            log_event("TTS", "临时语音释放失败", exception_diagnostics(
+                error, reason_code="TTS_ARTIFACT_RELEASE_FAILED", stage="release_audio",
+            ), event="tts.artifact.release.failed", severity="warning")
 
     def _handle_settings_get(self, request: Mapping[str, Any]) -> dict[str, Any]:
         if request.get("payload") not in ({}, None):

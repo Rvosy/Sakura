@@ -135,7 +135,7 @@ def test_speech_uses_current_cache_settings_and_reuses_the_selected_directory(sy
     assert system.facts == system.desktop == []
 
 
-@pytest.mark.parametrize("preemption", ["foreground", "plugin_close"])
+@pytest.mark.parametrize("preemption", ["foreground", "plugin_close", "disable_fill", "character"])
 def test_background_speech_is_cancelled_before_recording_commit(system, tmp_path, monkeypatch, preemption):
     config = tmp_path / "config/voice_cache.json"
     config.parent.mkdir(exist_ok=True)
@@ -144,21 +144,34 @@ def test_background_speech_is_cancelled_before_recording_commit(system, tmp_path
     monkeypatch.setattr(_idle_fill, "device_below_peak", lambda: True)
     application = system.boundary._plugin_application()
     original = application.call_service
+    release_artifact = application.release_committed_artifact
     polling, cancelled, release = threading.Event(), threading.Event(), threading.Event()
+    audio_released = threading.Event()
     idle_request = None
+    idle_artifact = None
 
     def service(key, method, *args, timeout=None):
-        nonlocal idle_request
+        nonlocal idle_request, idle_artifact
         if method == "begin" and idle_request is None:
             idle_request = args[0]["requestId"]
         if method == "wait" and args[0] == idle_request:
             polling.set()
             assert release.wait(5)
+            result = original(key, method, *args, timeout=timeout)
+            idle_artifact = result["artifact"]["artifactId"]
+            return result
         if method == "cancel" and args[0] == idle_request:
             cancelled.set()
         return original(key, method, *args, timeout=timeout)
 
+    def released(artifact_id):
+        result = release_artifact(artifact_id)
+        if artifact_id == idle_artifact:
+            audio_released.set()
+        return result
+
     monkeypatch.setattr(application, "call_service", service)
+    monkeypatch.setattr(application, "release_committed_artifact", released)
     results = []
     worker = _idle_fill.IdleFill(system.host, SimpleNamespace(warning=lambda *_args, **_kwargs: None))
     def fill():
@@ -168,21 +181,26 @@ def test_background_speech_is_cancelled_before_recording_commit(system, tmp_path
     idle.start()
     try:
         assert polling.wait(5)
-        background_job = next(iter(system.host._jobs.values()))
         with caller():
             if preemption == "foreground":
                 system.entry("foreground")
                 result = completed(system, "foreground")
                 assert system.boundary._recordings.get(result["recordingId"]) is not None
                 system.artifacts.call("release_received", [result["artifact"]["artifactId"]])
-            else:
+            elif preemption == "plugin_close":
                 worker.close()
-            assert cancelled.is_set()
+            elif preemption == "disable_fill":
+                config.write_text(json.dumps({"schemaVersion": 1, "idleFill": False}))
+            else:
+                system.session.character.id = "other"
+            if preemption in {"foreground", "plugin_close"}:
+                assert cancelled.is_set()
     finally:
         release.set()
         idle.join(5)
     assert not idle.is_alive()
-    assert background_job.done.wait(5)
+    # 取消会立即唤醒调用方，迟到的音频要等提供方返回后才能释放。
+    assert audio_released.wait(5)
     assert results == [False]
     assert system.boundary._recordings.for_segment("sakura", "reply-one", 0) is None
     assert system.store.count == 0
