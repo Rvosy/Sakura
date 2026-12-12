@@ -7,6 +7,7 @@ import { createIcon } from "../core/icons.js";
 import { animatedBrainMarkup } from "../core/animated-icons.js";
 import { createPluginController } from "./plugin-runtime.js";
 import * as pluginPresentation from "./plugin-presentation.js";
+import * as providerModels from "./provider-model-list.js";
 
 export function createPluginSettingsFeature({
   document,
@@ -111,7 +112,7 @@ export function createPluginSettingsFeature({
         context: { document, window, section, read, write, invoke, notify, onError: setError,
           enhanceSelect, refreshSelect, closeSelects, createIcon,
           onCatalogChanged: moduleContributionsChanged,
-          modelServices, modelServicePresets, getModelSlots, confirmAction,
+          modelServices, modelServicePresets, getModelSlots, confirmAction, providerModels,
           readSection: (sectionId, key) => pluginSectionValues(plugin.id, sectionId)[key],
           isCurrent: () => generation === runtimePluginController.snapshot()?.coreGenerationId,
           action: (actionId, values) => runtimePluginController.action({

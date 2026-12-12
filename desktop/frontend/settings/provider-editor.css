@@ -574,16 +574,6 @@
 }
 .provider-account .provider-detail-title { display: flex; }
 .provider-account .icon-openai { font-size: 24px; color: var(--sakura-primary); }
-.codex-account-card, .codex-feedback { display: grid; gap: 8px; min-width: 0; }
-.codex-account-card h3 { margin: 0; font-size: 14px; }
-.codex-card-heading, .codex-quota-heading { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: center; }
-.codex-quota-windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
-.codex-quota-window { display: grid; gap: 6px; font-size: 13px; }
-.codex-quota-heading strong { color: var(--sakura-primary); }
-.codex-quota-window progress { width: 100%; height: 6px; accent-color: var(--sakura-primary); }
-.codex-operation-message, .codex-test-reply { margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.codex-test-reply { padding: 12px; background: var(--tint-faint); border-radius: var(--radius-sm); }
-.codex-copy-details { justify-self: start; }
 
 /* 模型区 */
 

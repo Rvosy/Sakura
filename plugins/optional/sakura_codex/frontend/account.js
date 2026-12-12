@@ -1,7 +1,20 @@
-export async function mount(context) {
-  const modelListModule = await context.importModule("settings/provider-model-list.js");
+export function mount(context) {
   const { document, read, action, signal, isCurrent, onCatalogChanged } = context;
   const root = document.createElement("div"); root.hidden = true;
+  const style = new document.defaultView.CSSStyleSheet();
+  style.replaceSync(`
+    .codex-account-card, .codex-feedback { display: grid; gap: 8px; min-width: 0; }
+    .codex-account-card h3 { margin: 0; font-size: 14px; }
+    .codex-card-heading, .codex-quota-heading { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .codex-quota-windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
+    .codex-quota-window { display: grid; gap: 6px; font-size: 13px; }
+    .codex-quota-heading strong { color: var(--sakura-primary); }
+    .codex-quota-window progress { width: 100%; height: 6px; accent-color: var(--sakura-primary); }
+    .codex-operation-message, .codex-test-reply { margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .codex-test-reply { padding: 12px; background: var(--tint-faint); border-radius: var(--radius-sm); }
+    .codex-copy-details { justify-self: start; }
+  `);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, style];
   const panels = new Map();
   let snapshot = "";
   let disposed = false;
@@ -19,7 +32,7 @@ export async function mount(context) {
     }
     for (const profile of profiles) {
       if (panels.has(profile.profileId)) panels.get(profile.profileId).update(profile);
-      else panels.set(profile.profileId, createAccountPanel(context, profile, apply, modelListModule));
+      else panels.set(profile.profileId, createAccountPanel(context, profile, apply));
     }
     if (catalogChanged) onCatalogChanged();
   }
@@ -60,20 +73,54 @@ export async function mount(context) {
     dispose() {
       disposed = true;
       for (const panel of panels.values()) panel.dispose();
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sheet => sheet !== style);
       root.remove();
     },
   };
 }
 
-function createAccountPanel(context, initial, apply, { createProviderModelList, notifyModelTestResult }) {
+// Sakura 1.3.6 和 1.4.0 只提供通用下拉框，插件可先于主程序更新。
+function createModelSelector({ document, enhanceSelect, refreshSelect, closeSelects }, { test, cancel }) {
+  const element = document.createElement("div");
+  element.className = "detail-actions";
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "测试使用的模型");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary-button";
+  element.append(select, button);
+  enhanceSelect(select);
+  let active = "";
+  button.addEventListener("click", () => active ? cancel() : test(select.value));
+  const reset = () => closeSelects(element);
+  return {
+    element, reset, dispose: reset, refreshUsages() {},
+    update(models, { testing, blocked }) {
+      active = testing;
+      const previous = select.value;
+      select.replaceChildren(...models.map(id => {
+        const option = document.createElement("option");
+        option.value = option.textContent = id;
+        return option;
+      }));
+      select.value = models.includes(previous) ? previous : models[0] || "";
+      select.disabled = blocked || !models.length || Boolean(active);
+      refreshSelect(select);
+      button.disabled = blocked || !models.length;
+      button.textContent = active ? "取消测试" : "测试模型";
+    },
+  };
+}
+
+function createAccountPanel(context, initial, apply) {
   const { document, window, action, signal, isCurrent, onError, notify, createIcon,
-    getModelSlots = () => [], confirmAction } = context;
+    getModelSlots = () => [], confirmAction = message => window.confirm(message), providerModels } = context;
   const node = (tag, className = "", text = "") => {
     const element = document.createElement(tag);
     element.className = className; element.textContent = text; return element;
   };
   const panel = node("div", "provider-account");
-  const heading = node("h2", "provider-detail-identity provider-detail-title");
+  const heading = node("h2", providerModels ? "provider-detail-identity provider-detail-title" : "provider-account-title");
   const title = node("span"); heading.append(createIcon(document, "openai"), title);
   const nameRow = node("div", "form-row");
   const label = node("label", "", "名称");
@@ -91,7 +138,7 @@ function createAccountPanel(context, initial, apply, { createProviderModelList, 
   const codeRow = node("div", "provider-login-code");
   const loginCode = node("code"); loginCode.setAttribute("aria-label", "登录代码");
   const head = node("header", "provider-detail-head");
-  const actions = node("div", "provider-head-actions");
+  const actions = node("div", providerModels ? "provider-head-actions" : "detail-actions");
   head.append(heading, actions);
   const form = node("div", "provider-form");
   const accountRow = node("div", "form-row");
@@ -126,11 +173,14 @@ function createAccountPanel(context, initial, apply, { createProviderModelList, 
   }, "danger-button");
   const refreshModels = button("刷新模型", () => pending?.operation === "sync_models" ? cancel() : start("sync_models"));
   const refreshUsage = button("刷新额度", () => pending?.operation === "usage" ? cancel() : start("usage"), "secondary-button compact-button");
-  const modelList = createProviderModelList({ document, onError, cancel: () => cancel().catch(report),
+  const modelControls = { document, onError, cancel: () => cancel().catch(report),
     getUsages: id => getModelSlots().filter(({ selection }) => selection.serviceKey === "sakura.model.codex"
       && selection.profileId === state.profileId && selection.modelId === id).map(slot => slot.label),
     test: id => start("test_connection", { modelId: id }).catch(report),
-  });
+  };
+  const modelList = providerModels
+    ? providerModels.createProviderModelList(modelControls)
+    : createModelSelector(context, modelControls);
   const copyDetails = button("复制详情", async () => {
     const ticket = revision;
     await window.navigator.clipboard.writeText([status.textContent, reply.textContent].filter(Boolean).join("\n\n"));
@@ -312,7 +362,7 @@ function createAccountPanel(context, initial, apply, { createProviderModelList, 
         pending = null;
         if (current()) {
           render();
-          if (operation === "test_connection" && outcome) notifyModelTestResult(notify, outcome.error);
+          if (operation === "test_connection" && outcome) providerModels?.notifyModelTestResult(notify, outcome.error);
         }
         if (!terminal) await invoke("cancel", request).catch(report);
         if (loggedIn && current() && ticket === revision) await start("usage");

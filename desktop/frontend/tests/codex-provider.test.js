@@ -3,6 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { browserFixture, featureFixture, field, snapshot, settle } from "./fixtures/plugin-settings-fixture.js";
 import { createConnectionEditor } from "../settings/provider-editor.js";
+import * as providerModels from "../settings/provider-model-list.js";
 
 const [accountSource, connectionsSource] = await Promise.all([
   readFile(new URL("../../../plugins/optional/sakura_codex/frontend/account.js", import.meta.url), "utf8"),
@@ -14,7 +15,7 @@ const models = [{ modelId: "first", label: "First", inputModalities: ["text", "i
 const account = { loggedIn: true, email: "person@example.com", plan: "plus" };
 const button = (root, text) => root.querySelectorAll("button").find(item => (item.getAttribute("aria-label") === text || item.textContent.endsWith(text)));
 
-async function fixture(action, initial = {}) {
+async function fixture(action, initial = {}, host = { providerModels, confirmAction: async () => true }) {
   const browser = browserFixture();
   browser.window.crypto = { randomUUID: () => "current-request" };
   const values = { profiles: [{ profileId: "first-account", label: "OpenAI Official", createdAt: 1, account: { loggedIn: false }, models: [], ...initial }] };
@@ -22,7 +23,7 @@ async function fixture(action, initial = {}) {
   browser.window.navigator = { clipboard: { writeText: async text => copied.push(text) } };
   const lifetime = new AbortController();
   let editor;
-  const component = await mount({ ...browser, importModule: path => import(`../${path}`), confirmAction: async () => true, read: key => values[key], write: () => assert.fail("账号操作应直接保存"),
+  const component = await mount({ ...browser, ...host, read: key => values[key], write: () => assert.fail("账号操作应直接保存"),
     action: async (name, args) => {
       calls.push({ name, args });
       const result = await action(name, args);
@@ -288,6 +289,20 @@ for (const operation of ["usage", "test_connection"]) {
     assert.deepEqual(f.errors, []);
   });
 }
+
+test("旧主程序先更新账号插件时仍可选择并测试非首个模型", async () => {
+  const f = await fixture(async (name, args) => ({ values: { operationResult: {
+    ...args.operationRequest, state: "completed", reply: "OK",
+  } } }), { account, models }, {});
+  const select = f.panel.querySelector("select");
+  select.value = "second";
+  await f.button("测试模型").fire("click");
+  assert.equal(f.calls.at(-1).args.operationRequest.modelId, "second");
+  assert.equal(select.value, "second");
+  assert.equal(f.panel.querySelector(".codex-test-reply").textContent, "OK");
+  assert.deepEqual(f.errors, []);
+  f.component.dispose();
+});
 
 test("同步成功后仍可刷新目录，测试指定模型并显示回复和耗时", async () => {
   const refreshed = [...models, { modelId: "new-model", label: "New" }];
