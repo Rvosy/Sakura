@@ -38,11 +38,7 @@ Windows HDR 显示器通过 Windows Graphics Capture 获取浮点 scRGB 画面�
 
 ## 定时采样与主动互动
 
-插件设置包含开关、截图间隔、搭话间隔、批次数量上限和分辨率。
-截图间隔用于等待用户活动后的空闲时间；搭话间隔从本批次第一张截图开始计算。
-这两个间隔服务于不同目的，不能合并为每次定时器触发都立即聊天。
-默认启用，截图间隔 20 分钟、搭话间隔 10 分钟、最多 6 张、原始分辨率。
-用户可以在交互设置中关闭功能或调整这些值。
+“交互 → 主动屏幕感知”默认开启。默认在用户停止互动 20 分钟后采集第一张原始分辨率截图，再从首张起等 10 分钟尝试搭话。若期间没有新的互动且会话始终空闲，约第 30 分钟就能发起请求。6 张是保留上限，无需攒满。
 
 到达采样时机且聊天空闲时，插件请求鼠标所在显示器的画面。
 批次满时释放最早的截图，再保留最新画面，不累积没有上限的旧截图。
@@ -54,6 +50,13 @@ Windows HDR 显示器通过 Windows Graphics Capture 获取浮点 scRGB 画面�
 聊天繁忙、会话变更或互动条件已失效时跳过，不排队等待过时意图重新可用。
 系统睡眠恢复后按当前时间作下一次判断，不补跑睡眠期间每个定时刻度。
 用户开始新的互动、切换角色或调整设置后重新计时，并撤销不再适用的批次。
+
+## 主动搭话的体验
+
+- **生成期间**保留当前气泡和画面，不显示等待提示。Assistant 正常返回空回复时，Core 结束观察，不补写角色发言。
+- **默认 Assistant** 的[回复格式](../../plugins/builtin/sakura_assistant/sakura_assistant/llm/reply_schema.py)要求至少一段。模型返回空文本或空段落列表时会[请求修正](../../plugins/builtin/sakura_assistant/sakura_assistant/llm/chat_reply.py)，不会按主动沉默处理。
+- **开口时**让角色顺着刚才的对话和画面变化接话。例如看见错误已解决，可以回应进展，避免重复上次的排查建议。看不清时不猜测，不复述私人聊天，也不因深夜或画面静止就催人休息。
+- **需要补充资料时**，[插件提示词](../../plugins/builtin/sakura_screen_awareness/prompts.py)要求只用只读、低风险工具。已有截图时不再次截图，涉及外部修改先提建议。当前[工具服务](tools-mcp.md#工具描述与注册)把风险等级作为描述信息，没有统一按等级拦截调用。
 
 ## 截图资源与单次消费
 
@@ -111,4 +114,4 @@ Assistant 可生成文字观察；只有实际成功分析的观察才作为后�
 | 历史上下文引用屏幕观察 | 使用有来源和时间的文字记录，不重新上传旧图片 |
 
 资源归属决策见[媒体资源所有权](../adr/media-resource-ownership.md)，主动互动复用[统一聊天入口](../adr/single-chat-boundary.md)。
-实现入口：[资源宿主](../../app/core_host/screen_host.py)、[调度插件](../../plugins/builtin/sakura_screen_awareness/plugin.py)、[手动附件](../../desktop/frontend/chat/screen-attachment-controller.js)。
+实现入口：[资源宿主](../../app/core_host/screen_host.py)、[调度策略](../../plugins/builtin/sakura_screen_awareness/policy.py)、[手动附件](../../desktop/frontend/chat/screen-attachment-controller.js)。

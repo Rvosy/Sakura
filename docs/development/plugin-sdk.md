@@ -81,7 +81,8 @@ class Plugin:
 |---|---|
 | `api`、`id`、`entry` | 必需；当前 API 为整数 4，ID 稳定且唯一 |
 | `name`、`author`、`description`、`version` | 显示名称、作者、用途和版本 |
-| `enabled` | 首次安装状态；第三方默认停用 |
+| `runtime` | 默认 `subprocess`。内置插件可用 `in_process`，用户安装的插件始终使用子进程 |
+| `enabled` | 清单默认值。新安装的用户插件默认停用，显式启停选择优先 |
 | `provides` | setup 必须提供的 Service key |
 | `requires` | 启动和失效传播使用的硬依赖 |
 | `priority` | 排序值，不用于解决服务冲突 |
