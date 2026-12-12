@@ -1,8 +1,6 @@
 # 参与 Sakura 开发
 
-开发约定见 [AGENTS.md](../AGENTS.md)，产品行为与扩展接口见[文档总览](../docs/README.md)。先阅读相关调用链，修改解决实际问题所需的部分。
-
-从[架构与模块关系](../docs/development/architecture.md)找到涉及的模块，再读它的 [Spec](../docs/specs/README.md)、关联 [ADR](../docs/adr/README.md) 和公开接口。改变业务要求时更新模块规格；改变重要架构选择时更新对应决策及理由。内部重构不改写业务规则，普通修复也不需要另建决策文档。
+开发约定见 [AGENTS.md](../AGENTS.md)。从[模块目录](../docs/development/architecture.md#模块目录)找到相关源码与规格，调整产品行为或架构时按[文档总览](../docs/README.md#决策改变时)同步说明。
 
 ## 开发环境
 
@@ -34,7 +32,7 @@ bash scripts/start.sh
 |---|---|
 | `desktop/` | 桌面窗口、前端与系统资源 |
 | `app/` | 后台服务、插件运行、存储和 SDK |
-| `plugins/` | 内置及可选插件源码 |
+| `plugins/builtin/` | 随应用发行的内置插件，可选插件在各自仓库维护 |
 | `services/sakura/` | 在线服务、控制台和官网 |
 | `tests/`、`harness/` | 测试与验证入口 |
 | `tools/`、`scripts/`、`packaging/` | 开发、启动与发行工具 |
@@ -57,6 +55,6 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml <相关模块>
 
 ## 提交与 PR
 
-新贡献通常从 `dev` 建立分支，已有任务继续使用当前工作区。提交标题使用 `<type>: <中文说明>`，PR 面向 `dev`，使用中文说明问题、修改结果、验证和实际剩余问题。UI 变化按需附截图。
+新贡献从 `main` 建立工作分支，向 `main` 提交 PR。跟进已有 PR 时沿用原来源分支。提交和 PR 标题使用 `<type>: <中文说明>`，正文用中文说明改动、验证结果和仍存在的问题。界面变化按需附截图。
 
 提交内容按 [MIT License](../LICENSE) 发布，并须有权分发所含代码与资源。

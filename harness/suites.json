@@ -103,7 +103,7 @@
       ]
     },
     "journey-plugins": {
-      "description": "验证 Python 插件私有 worker、Core/Rust 设置边界与 generation 重绑定",
+      "description": "验证插件运行模式、Core 与 Rust 设置边界及后台重启后的重新绑定",
       "cases": [
         "runtime-v2-plugin-python-journey",
         "runtime-v2-plugin-rust-journey",
@@ -654,7 +654,7 @@
     },
     {
       "id": "runtime-v2-plugin-python-journey",
-      "description": "验证 API v4 逐插件进程、依赖隔离、Service/Host 生命周期与生产 Core 集成",
+      "description": "验证 API v4 同进程与子进程插件协作、依赖隔离、服务生命周期与 Core 集成",
       "argv": [
         "{python}",
         "-m",
@@ -710,7 +710,7 @@
     },
     {
       "id": "plugin-marketplace-update",
-      "description": "验证运行中插件自动更新、依赖恢复和失败回滚",
+      "description": "验证运行中的插件更新、依赖恢复和文件切换失败回滚",
       "argv": ["{python}", "-m", "pytest", "-q", "tests/unit/test_marketplace_update.py", "tests/unit/test_plugin_installer.py", "tests/unit/test_plugin_app_compatibility.py", "tests/unit/test_plugin_frontend_modules.py", "tests/integration/test_core_host_real_chat_integration.py::test_failed_local_assistant_update_reports_error_and_reinstall_restores_chat"],
       "timeout_seconds": 120
     },
@@ -810,7 +810,7 @@
     },
     {
       "id": "runtime-v2-asr-python-journey",
-      "description": "验证独立 ASR Hub/Provider 进程、重载隔离、取消、至多一次结果、授权与资源清理",
+      "description": "验证 ASR Hub 与识别插件的跨进程调用、重载隔离、取消、结果单次交付、授权与资源清理",
       "argv": [
         "{python}", "-m", "pytest", "-q",
         "tests/unit/test_asr_input.py",

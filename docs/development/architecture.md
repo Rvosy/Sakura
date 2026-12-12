@@ -27,7 +27,7 @@ flowchart TB
     Shell -. 更新与可选诊断 .-> Online[在线服务]
 ```
 
-轻量内置插件可在 Core 进程中运行，内置 MCP 和用户安装的插件各自使用独立进程。两种模式都通过服务路由调用，插件前端模块在宿主 WebView 中执行。详见[插件运行模式](../adr/process-plugin-isolation.md)。
+图中箭头表示调用关系。轻量内置插件可在 Core 进程中运行，内置 MCP 和用户安装的插件各自使用独立进程。两种模式都通过服务路由调用，插件前端模块在宿主 WebView 中执行。详见[插件运行模式](../adr/process-plugin-isolation.md)。
 
 在线服务不是本地运行的前提。它不可用时，本地设置、角色和已安装功能仍可使用；模型请求是否联网取决于所选提供方。
 
@@ -51,7 +51,7 @@ flowchart TB
 | 发行与存储 | 程序交付、用户数据保留与更新 | `tools/release/`、`app/plugins/update_transaction.py` | [发行与存储](../specs/release-storage.md) |
 | 在线服务 | 公开发布资料、私人控制台、诊断接收与官网 | `services/sakura/` | [在线服务](../specs/services.md) |
 
-同类能力的提供方共用一份模块规格，插件自身的配置与特殊资源约定保留在所属 README。SakuraTTS 还需管理整合包安装和推理进程，因此另有模块规格。
+主仓库的 [`plugins/builtin/`](../../plugins/builtin/) 只维护[随应用发行的插件](../specs/release-storage.md#可选插件)。可选插件在各自仓库维护和发布，主仓库记录它们接入宿主所需的公共约定。
 
 ## 一次对话如何经过各模块
 
@@ -64,7 +64,7 @@ sequenceDiagram
     participant M as 模型提供方
     participant P as 桌面呈现与语音
     U->>C: 提交输入
-    C->>C: 受理并固定角色、会话与操作
+    C->>C: 固定角色与历史快照，保存本轮输入
     C->>A: 开始本轮任务
     A->>H: 读取固定历史快照并采集上下文
     A->>M: 请求模型
@@ -75,7 +75,7 @@ sequenceDiagram
         M-->>A: 生成回复
     end
     A-->>C: 返回本轮结果
-    C->>C: 仲裁取消与完成，保存可提交的事实
+    C->>C: 仲裁取消与完成，保存有效回复
     C-->>U: 本轮实际终态
     C-->>P: 可呈现的回复
     P->>P: 逐段准备音频与表现，再同步展示
@@ -112,8 +112,4 @@ Core 的正文提交与桌面播放是不同完成点。前者确认对话结果
 
 这些取舍分别见[生命周期](../adr/explicit-lifecycle.md)、[配置归属](../adr/settings-ownership.md)、[资源所有权](../adr/media-resource-ownership.md)与[校验责任](../adr/validation-ownership.md)。
 
-## 修改模块时的阅读入口
-
-先读对应 Spec 的职责和上下游，再看关联 ADR 与公开接口。涉及新提供方时读 [Plugin SDK](plugin-sdk.md)和[能力接入](plugin-recipes.md)；涉及角色资源读[角色接口](characters.md)；涉及交付或服务部署读[发行](release.md)与[服务运维](services.md)。
-
-代码目录定位实现，Spec 定义业务结果，ADR 说明边界理由。验证选择能发现相应业务错误的现有测试，入口见 [Harness](../../harness/README.md)；协作规则见 [AGENTS.md](../../AGENTS.md)。
+[开发接口与维护](../README.md#开发接口与维护) · [测试入口](../../harness/README.md)
