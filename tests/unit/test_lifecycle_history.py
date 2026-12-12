@@ -124,6 +124,22 @@ def test_shutdown_before_initialization_prevents_a_late_opening(tmp_path):
     assert not StoragePaths(tmp_path).timeline_database().exists()
 
 
+def test_shutdown_does_not_recreate_history_moved_during_session(tmp_path, monkeypatch):
+    history = LifecycleHistory(tmp_path, 1)
+    history.start("sakura")
+    database = StoragePaths(tmp_path).timeline_database()
+    moved = database.rename(tmp_path / "moved.sqlite3")
+    previous = moved.read_bytes()
+    reports = []
+    monkeypatch.setattr("app.core_host.lifecycle_history.log_event", lambda *args, **kwargs: reports.append(args[2]))
+    history.finish("sakura")
+    assert not database.exists()
+    assert moved.read_bytes() == previous
+    assert len(reports) == 1
+    assert reports[0]["event_type"] == "app.closed"
+    assert reports[0]["diagnostic"] == "TIMELINE_NOT_ACTIVATED"
+
+
 def test_history_write_failure_is_reported_without_blocking_lifecycle(tmp_path, monkeypatch):
     history = LifecycleHistory(tmp_path, 1)
     reports = []
