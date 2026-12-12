@@ -159,7 +159,8 @@ def test_budget_lower_bound_uses_only_current_character_and_frozen_history(tmp_p
     assert len(select(history, 20_000).selected_turns) == 64
 
 
-def test_short_questions_with_long_replies_do_not_force_full_history_replay(tmp_path):
+@pytest.mark.parametrize("budget", [50, 96])
+def test_short_questions_with_long_replies_do_not_force_full_history_replay(tmp_path, budget):
     entries = []
     for index in range(80):
         turn = str(index)
@@ -168,10 +169,25 @@ def test_short_questions_with_long_replies_do_not_force_full_history_replay(tmp_
             entry("a" + turn, turn, kind=TimelineKind.ASSISTANT, text="长" * 100),
         ])
     _, _, proxy, history = history_for(tmp_path, entries)
-    assert not select(history, 50).selected_turns
+    assert not select(history, budget).selected_turns
     assert len(proxy.requests) == 1
     # 本轮的工具步骤可能获得更大的预算，之前的判断不能消耗游标。
     assert len(select(history, 20_000).selected_turns) == 80
+
+
+@pytest.mark.parametrize("kind,origin", [
+    (TimelineKind.SYSTEM, "host"), (TimelineKind.OBSERVATION, "host"),
+    (TimelineKind.OBSERVATION, "scheduled_screen"),
+])
+def test_small_fact_can_still_fit_after_oversized_chats(tmp_path, kind, origin):
+    store, _, proxy, full = history_for(tmp_path, [
+        entry("fact", "fact", kind=kind, origin=origin, text="a", semantic=kind == TimelineKind.OBSERVATION),
+        *[entry(str(i), str(i), text="长" * 300) for i in range(40)],
+    ])
+    fact = select(full, 20_000).selected_turns[0]
+    assert fact.turn_id == "fact"
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert select(fresh, fact.estimated_tokens).selected_turns == (fact,)
 
 
 def test_short_question_without_reply_stays_eligible_after_later_reply(tmp_path):
