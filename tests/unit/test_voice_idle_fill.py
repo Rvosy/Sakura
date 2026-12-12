@@ -31,7 +31,7 @@ def test_idle_fill_walks_past_recorded_and_suppressed_segments(monkeypatch):
         cache_status=lambda *_: {"characterId": "alpha", "latestCursor": "latest", "idleFill": True, "busy": False, "hasRoom": True},
         cache_page=page,
         begin=lambda *args: requests.append(args) or {"jobId": "job"},
-        poll=lambda _: {"status": "completed"},
+        wait=lambda _: {"status": "completed"},
     )
     worker = IdleFill(speech, SimpleNamespace(warning=lambda *_args, **_kwargs: None))
     assert worker.fill_once() is False

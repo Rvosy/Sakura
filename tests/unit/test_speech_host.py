@@ -330,7 +330,7 @@ def test_jobs_and_audio_are_bound_to_the_authenticated_process(system, plugin, s
         job_id = system.host.begin("sakura", "reply-one", 0)["jobId"]
         assert system.host._jobs[job_id].done.wait(3)
     with caller(plugin, scope):
-        for method in (system.host.poll, system.host.cancel):
+        for method in (system.host.poll, system.host.wait, system.host.cancel):
             with pytest.raises(SpeechHostError, match="SPEECH_JOB_NOT_FOUND"):
                 method(job_id)
     with caller():
@@ -360,9 +360,9 @@ def test_revocation_before_worker_runs_prevents_synthesis(system, monkeypatch, r
             system.boundary.reset_character()
         else:
             system.host.close()
-        workers[0].run()
         with pytest.raises(SpeechHostError, match="TTS_SYNTHESIS_CANCELLED" if revoke == "cancel" else "SPEECH_JOB_NOT_FOUND"):
-            system.host.poll(job_id)
+            system.host.wait(job_id)
+        workers[0].run()
     assert system.generated == []
     assert system.store.count == 0
 
