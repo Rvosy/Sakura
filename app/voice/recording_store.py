@@ -113,12 +113,11 @@ class VoiceRecordingStore:
         max_bytes = self.max_bytes
         used = non_favorite = 0
         recorded = set()
-        for record in self._scan_character_directory(self.recordings_for(character_id)):
+        for record in self._character_records(character_id):
             used += record.byte_length
             if not record.favorite:
                 non_favorite += 1
-            if record.character_id == character_id:
-                recorded.add((record.history_entry_id, record.segment_index or 0))
+            recorded.add((record.history_entry_id, record.segment_index or 0))
         has_room = (non_favorite < self.non_favorite_limit
                     and (max_bytes is None or used + headroom <= max_bytes))
         return VoiceCacheSnapshot(has_room, frozenset(recorded))
@@ -131,9 +130,13 @@ class VoiceRecordingStore:
         for character_dir in sorted(root.iterdir(), key=lambda item: item.name):
             if character_dir.is_symlink() or not character_dir.is_dir():
                 continue
-            records = list(self._scan_character_directory(character_dir))
-            healthy.extend(records)
-            self._prune_records(records)
+            # Windows 保留名和不区分大小写的文件系统都可能让多个角色共用目录。
+            by_character: dict[str, list[VoiceRecording]] = {}
+            for record in self._scan_directory(character_dir):
+                healthy.append(record)
+                by_character.setdefault(record.character_id, []).append(record)
+            for records in by_character.values():
+                self._prune_records(records)
         return tuple(record for record in healthy if record.directory.is_dir())
 
     def commit(
@@ -239,7 +242,7 @@ class VoiceRecordingStore:
         return record
 
     def prune_character(self, character_id: str, *, committed: VoiceRecording | None = None) -> tuple[str, ...]:
-        records = self._scan_character_directory(self.recordings_for(character_id), committed=committed)
+        records = self._character_records(character_id, committed=committed)
         return self._prune_records(records, protect=committed.recording_id if committed else None)
 
     def latest_for_history(self, history_entry_id: str) -> VoiceRecording | None:
@@ -269,10 +272,9 @@ class VoiceRecordingStore:
         self, character_id: str, history_entry_id: str, segment_index: int,
     ) -> VoiceRecording | None:
         """Find an exact segment; legacy recordings without an index stay readable."""
-        records = self._scan_character_directory(self.recordings_for(character_id))
         candidates = (
-            record for record in records
-            if record.character_id == character_id and record.history_entry_id == history_entry_id
+            record for record in self._character_records(character_id)
+            if record.history_entry_id == history_entry_id
             and (record.segment_index or 0) == segment_index
         )
         return max(candidates, default=None, key=lambda record: (
@@ -329,20 +331,32 @@ class VoiceRecordingStore:
         elif generation_dir.is_dir():
             shutil.rmtree(generation_dir)
 
-    def _scan_character_directory(self, character_dir: Path, *, committed: VoiceRecording | None = None) -> Iterable[VoiceRecording]:
+    def _character_records(
+        self, character_id: str, *, committed: VoiceRecording | None = None,
+    ) -> Iterable[VoiceRecording]:
+        return self._scan_directory(
+            self.recordings_for(character_id), expected_character_id=character_id, committed=committed,
+        )
+
+    def _scan_directory(
+        self, character_dir: Path, *, expected_character_id: str | None = None,
+        committed: VoiceRecording | None = None,
+    ) -> Iterable[VoiceRecording]:
         if not character_dir.is_dir() or character_dir.is_symlink():
-            return ()
-        records: list[VoiceRecording] = []
+            return
         for candidate in sorted(character_dir.iterdir(), key=lambda item: item.name):
             if candidate.name.startswith(".staging-"):
                 continue
             if candidate.is_symlink() or not candidate.is_dir():
                 self._report(candidate.name, character_dir.name, "AUDIO_RECORDING_INVALID")
                 continue
-            record = committed if committed and candidate == committed.directory else self._load_record(candidate)
+            if committed and candidate == committed.directory:
+                if committed.character_id == expected_character_id:
+                    yield committed
+                continue
+            record = self._load_record(candidate, expected_character_id=expected_character_id)
             if record is not None:
-                records.append(record)
-        return records
+                yield record
 
     def _load_record(
         self, directory: Path, *, expected_character_id: str | None = None
@@ -361,7 +375,7 @@ class VoiceRecordingStore:
             if record.recording_id != recording_id:
                 raise ValueError("recording identity mismatch")
             if expected_character_id is not None and record.character_id != expected_character_id:
-                raise ValueError("character identity mismatch")
+                return None
             _validate_wav(audio_path)
             return record
         except (OSError, ValueError, TypeError, json.JSONDecodeError, wave.Error, VoiceRecordingError):

@@ -93,6 +93,43 @@ def test_pruning_is_per_character_and_favorites_are_exempt(tmp_path: Path) -> No
     assert store.get(other.recording_id) is not None
 
 
+def test_characters_sharing_a_directory_have_independent_cache_and_retention(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path, non_favorite_limit=1)
+    first, second = "CON", "_CON"
+    assert store.recordings_for(first) == store.recordings_for(second)
+    audio = _wav(tmp_path / "shared.wav")
+    one = store.commit(audio, character_id=first, history_entry_id="one", provider="test", created_at=_stamp(1))
+    assert not store.has_room(first)
+    assert store.has_room(second)
+    two = store.commit(audio, character_id=second, history_entry_id="two", provider="test", created_at=_stamp(2))
+    assert store.for_segment(first, "one", 0) == one
+    assert store.for_segment(second, "one", 0) is None
+    assert store.cache_snapshot(second).recorded_segments == {("two", 0)}
+    three = store.commit(audio, character_id=first, history_entry_id="three", provider="test", created_at=_stamp(3))
+    assert not one.directory.exists()
+    assert two.audio_path.exists() and three.audio_path.exists()
+    assert not store.diagnostics
+
+
+def test_rescan_applies_byte_budget_per_logical_character_in_existing_directory(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path)
+    audio = _wav(tmp_path / "shared.wav")
+    records = [
+        store.commit(audio, character_id=owner, history_entry_id=str(index), provider="test", created_at=_stamp(index))
+        for index, owner in enumerate(("CON", "_CON", "CON", "_CON"))
+    ]
+    reopened = VoiceRecordingStore(tmp_path)
+    size = records[0].byte_length
+    reopened.apply_cache_settings(None, 2 * size)
+    assert reopened.has_room("CON") and reopened.has_room("_CON")
+    reopened.apply_cache_settings(None, size)
+    assert reopened.prune_character("CON") == (records[0].recording_id,)
+    assert records[1].audio_path.exists()
+    assert set(reopened.scan_and_prune()) == set(records[2:])
+    assert not records[1].directory.exists()
+    assert not reopened.diagnostics
+
+
 def test_corrupt_and_future_records_are_isolated_and_not_counted(tmp_path: Path) -> None:
     store = VoiceRecordingStore(tmp_path, non_favorite_limit=1)
     healthy = store.commit(
