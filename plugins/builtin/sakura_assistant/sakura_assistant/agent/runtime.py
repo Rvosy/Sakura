@@ -478,8 +478,10 @@ class AgentRuntime:
         step_index = 0
         while True:
             check_cancelled(cancel_checker)
+            request_client = self._client_for_messages(working_messages)
             final_step = (
-                step_index >= limits.max_agent_steps_per_turn
+                request_client.settings.supports_tools is False
+                or step_index >= limits.max_agent_steps_per_turn
                 or total_tool_calls >= limits.max_tool_calls_per_turn
             )
             tools = [] if final_step else self.tools.describe_openai_tools()
@@ -498,7 +500,6 @@ class AgentRuntime:
             if static_prompt is None or prompt_has_images != include_visual_observation:
                 static_prompt = self._build_tool_prompt_result(include_visual_observation=include_visual_observation)
                 prompt_has_images = include_visual_observation
-            request_client = self._client_for_messages(working_messages)
             snapshot = self.context_orchestrator.build_snapshot(
                 request,
                 providers=self.context_providers,

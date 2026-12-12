@@ -170,6 +170,22 @@ def test_model_selects_from_all_registered_tools_on_every_step(user_input):
     assert [action.payload["content"]["tool"] for action in result.actions] == [call.name for call in calls]
 
 
+def test_tool_screenshot_switches_to_vision_model_without_tool_support():
+    text, vision = _dummy_api_client(), _dummy_api_client()
+    vision.settings = DialogueSettings(model="vision", supports_tools=False)
+    registry = ToolRegistry([
+        _dummy_tool("capture", handler=lambda _: {"screenshot_data_url": "data:image/png;base64,AA=="}),
+    ])
+    text.complete_with_tools.return_value = _tool_turn("capture")
+    runtime = AgentRuntime(text, "角色", tools=registry, vision_api_client=vision)
+    runtime.handle_user_message([{"role": "user", "content": "查看画面"}])
+
+    assert text.complete_with_tools.call_args.kwargs["tools"]
+    final = vision.complete_with_tools.call_args
+    assert final.kwargs["tools"] == [] and final.kwargs["tool_choice"] == "none"
+    assert final.args[1][-1]["content"][-1]["type"] == "image_url"
+
+
 def test_call_quota_completes_native_transaction_before_forwarding_images():
     text_client, vision_client = _dummy_api_client(), _dummy_api_client()
     images = ["data:image/png;base64,AA==", "data:image/png;base64,AQ=="]

@@ -61,6 +61,7 @@ class DialogueSettings:
     max_tokens: int | None = None
     context_window_tokens: int = 32768
     context_window_source: str = "fallback"
+    supports_tools: bool | None = None
 
 
 @dataclass(frozen=True)

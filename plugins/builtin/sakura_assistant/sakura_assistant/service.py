@@ -340,6 +340,7 @@ class AssistantPlugin:
             character = request["session"]["character"]
             def adapter(model):
                 settings = DialogueSettings(model=model.reference["modelId"],
+                    supports_tools=model.description.get("supportsTools"),
                     temperature=self.generation.get("temperature"), top_p=self.generation.get("top_p"), max_tokens=self.generation.get("max_tokens"),
                     context_window_tokens=self.context_window_tokens or 32768, context_window_source="user" if self.context_window_tokens else "fallback")
                 return AssistantModelClient(settings, model, agent_trace_recorder=trace)
