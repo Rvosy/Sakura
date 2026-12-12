@@ -5,10 +5,6 @@ import os
 import shutil
 import threading
 import time
-import urllib.error
-import wave
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,151 +18,69 @@ from app.storage.runtime_roots import RuntimeRoots
 _CREDENTIAL = "0123456789abcdef0123456789abcdef"
 
 
-class _TtsServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, kind: str) -> None:
-        super().__init__(("127.0.0.1", 0), _TtsHandler)
-        self.kind = kind
-        self.delay = 0.0
+_PROVIDER = """
+import wave
 
 
-class _TtsHandler(BaseHTTPRequestHandler):
-    server: _TtsServer
+class Plugin:
+    def setup(self, context):
+        self.jobs = {}
+        self.artifacts = context.get("sakura.host.artifacts")
+        key = "sakura.tts.provider." + NAME
+        context.provide(key, self, exports=("status", "begin", "poll", "wait", "cancel"))
+        hub = context.get("sakura.tts")
+        hub.registerProvider({"providerId": "fixture." + NAME, "serviceKey": key, "label": NAME})
+        context.effect(lambda: hub.unregisterProvider("fixture." + NAME, key))
 
-    def do_GET(self) -> None:  # noqa: N802
-        if self.server.kind == "genie" and self.path.endswith("openapi.json"):
-            body = json.dumps({
-                "paths": {
-                    "/load_character": {},
-                    "/set_reference_audio": {},
-                    "/tts": {},
-                }
-            }).encode("utf-8")
-        else:
-            body = b"ready"
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    def status(self):
+        return {"available": True}
 
-    def do_POST(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length", "0"))
-        payload = json.loads(self.rfile.read(length) or b"{}")
-        if payload.get("text") == "cancel me":
-            time.sleep(self.server.delay)
-        body = _wav_bytes() if self.path.rstrip("/").endswith("tts") else b"ok"
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+    def begin(self, request):
+        job = "job_" + request["requestId"]
+        self.jobs[job] = self.artifacts.allocate({"mediaType": "audio/wav", "suffix": ".wav"})
+        return job
 
-    def log_message(self, _format: str, *_args: object) -> None:
-        return None
+    def wait(self, job):
+        allocation = self.jobs.pop(job, None)
+        if allocation is None:
+            return {"state": "cancelled"}
+        with wave.open(allocation["path"], "wb") as audio:
+            audio.setparams((1, 2, 16000, 320, "NONE", ""))
+            audio.writeframes(bytes(640))
+        return {"state": "succeeded", "artifact": self.artifacts.commit(allocation["artifactId"])}
+
+    poll = wait
+
+    def cancel(self, job):
+        return self.artifacts.release(self.jobs.pop(job)["artifactId"])
+"""
 
 
-def _wav_bytes() -> bytes:
-    output = BytesIO()
-    with wave.open(output, "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(16000)
-        handle.writeframes(b"\x01\x00" * 320)
-    return output.getvalue()
-
-
-def _runtime_root(
-    tmp_path: Path,
-    genie_endpoint: str,
-    gpt_endpoint: str,
-) -> RuntimeRoots:
+def _runtime_root(tmp_path: Path) -> RuntimeRoots:
     repository = Path(__file__).parents[2]
     distribution = tmp_path / "distribution"
-    bundled = distribution / "plugins" / "builtin"
+    bundled = distribution / "plugins/builtin"
     bundled.mkdir(parents=True)
     shutil.copy2(repository / "VERSION", distribution / "VERSION")
     shutil.copytree(repository / "plugins/builtin/sakura_tts_hub", bundled / "sakura_tts_hub")
     user = tmp_path / "user"
-    # These fixtures exercise custom HTTP endpoints only. Archive extraction
-    # and upgrade migration have their own coverage. Install the reduced test
-    # copies directly, without presenting them as intact historical bundles.
-    for name, plugin_id in (("sakura_genie", "sakura.tts.genie"), ("sakura_gpt_sovits", "sakura.tts.gpt-sovits")):
+    selections = {}
+    for name in ("first", "second"):
+        plugin_id = f"fixture.{name}"
         installed = user / "plugins/user" / plugin_id
-        shutil.copytree(repository / "plugins/optional" / name, installed)
-        (installed / "requirements.txt").unlink()
+        installed.mkdir(parents=True)
+        (installed / "plugin.yaml").write_text(
+            f"api: 4\nid: {plugin_id}\nname: {name}\nversion: 1.0.0\nentry: plugin:Plugin\n"
+            f"provides: [sakura.tts.provider.{name}]\nrequires: [sakura.tts, sakura.host.artifacts]\n",
+            encoding="utf-8",
+        )
+        (installed / "plugin.py").write_text(f"NAME = {name!r}\n" + _PROVIDER, encoding="utf-8")
         PluginDesiredStateStore(user).set(plugin_id, True)
-    (user / "data" / "plugins" / "sakura.tts.genie").mkdir(parents=True)
-    (user / "data" / "plugins" / "sakura.tts.gpt-sovits").mkdir(parents=True)
-    (user / "data" / "plugins" / "sakura.tts.genie" / "config.json").write_text(
-        json.dumps({
-            "endpointMode": "custom",
-            "apiUrl": genie_endpoint,
-            "timeoutSeconds": 5,
-        }),
-        encoding="utf-8",
-    )
-    (user / "data" / "plugins" / "sakura.tts.gpt-sovits" / "config.json").write_text(
-        json.dumps({
-            "endpointMode": "custom",
-            "customBaseUrl": gpt_endpoint,
-            "ttsPath": "/tts",
-            "timeoutSeconds": 5,
-        }),
-        encoding="utf-8",
-    )
+        selections[f"{name}-character"] = {"enabled": True, "provider": plugin_id}
     selection_dir = user / "data/plugins/sakura.tts"
     selection_dir.mkdir(parents=True)
-    (selection_dir / "config.json").write_text(json.dumps({"selections": {
-        "genie-character": {"enabled": True, "provider": "sakura.tts.genie"},
-        "gpt-character": {"enabled": True, "provider": "sakura.tts.gpt-sovits"},
-    }}), encoding="utf-8")
-    _write_genie_character(user, "genie-character")
-    _write_gpt_character(user, "gpt-character")
+    (selection_dir / "config.json").write_text(json.dumps({"selections": selections}), encoding="utf-8")
     return RuntimeRoots(distribution, user)
-
-
-def _write_base_character(user: Path, character_id: str, extensions: dict[str, object]) -> Path:
-    root = user / "characters" / character_id
-    root.mkdir(parents=True)
-    (root / "card.md").write_text(character_id, encoding="utf-8")
-    (root / "portrait.png").write_bytes(b"portrait")
-    (root / "character.json").write_text(
-        json.dumps({
-            "id": character_id,
-            "display_name": character_id,
-            "card": "card.md",
-            "portrait": {"default": "portrait.png"},
-            "extensions": extensions,
-        }),
-        encoding="utf-8",
-    )
-    return root
-
-
-def _write_genie_character(user: Path, character_id: str) -> None:
-    _write_base_character(user, character_id, {
-        "sakura.tts.genie": {"remoteCharacterName": "remote-genie"},
-    })
-
-
-def _write_gpt_character(user: Path, character_id: str) -> None:
-    root = _write_base_character(user, character_id, {
-        "sakura.tts.gpt-sovits": {
-            "toneRefs": "voice/refs/ref.txt",
-            "refLang": "ja",
-            "textLang": "ja",
-        },
-    })
-    refs = root / "voice" / "refs"
-    refs.mkdir(parents=True)
-    (refs / "neutral.wav").write_bytes(_wav_bytes())
-    (refs / "ref.txt").write_text(
-        "voice/refs/neutral.wav|JA|reference|中性\n",
-        encoding="utf-8",
-    )
 
 
 def _request(name: str, payload: dict[str, object]) -> dict[str, object]:
@@ -185,17 +99,7 @@ def _request(name: str, payload: dict[str, object]) -> dict[str, object]:
 def test_in_process_hub_waits_for_both_external_tts_providers(
     tmp_path: Path,
 ) -> None:
-    genie = _TtsServer("genie")
-    gpt = _TtsServer("gpt")
-    genie_thread = threading.Thread(target=genie.serve_forever, daemon=True)
-    gpt_thread = threading.Thread(target=gpt.serve_forever, daemon=True)
-    genie_thread.start()
-    gpt_thread.start()
-    roots = _runtime_root(
-        tmp_path,
-        f"http://127.0.0.1:{genie.server_port}/",
-        f"http://127.0.0.1:{gpt.server_port}",
-    )
+    roots = _runtime_root(tmp_path)
     application = PluginRuntimeApplication(
         roots,
         "generation-tts-v4",
@@ -208,8 +112,8 @@ def test_in_process_hub_waits_for_both_external_tts_providers(
         records = {item["pluginId"]: item for item in snapshot["plugins"]}
         assert set(records) == {
             "sakura.tts",
-            "sakura.tts.genie",
-            "sakura.tts.gpt-sovits",
+            "fixture.first",
+            "fixture.second",
         }
         assert all(item["state"] == "active" for item in records.values())
         pids = {item["pid"] for item in records.values()}
@@ -219,20 +123,20 @@ def test_in_process_hub_waits_for_both_external_tts_providers(
         providers = application.call_service("sakura.tts", "listProviders")
         assert providers == [
             {
-                "providerId": "sakura.tts.genie",
-                "label": "Genie TTS",
+                "providerId": "fixture.first",
+                "label": "first",
                 "available": True,
             },
             {
-                "providerId": "sakura.tts.gpt-sovits",
-                "label": "GPT-SoVITS",
+                "providerId": "fixture.second",
+                "label": "second",
                 "available": True,
             },
         ]
 
         for request_id, character_id in (
-            ("through-genie", "genie-character"),
-            ("through-gpt", "gpt-character"),
+            ("through-first", "first-character"),
+            ("through-second", "second-character"),
         ):
             started = application.call_service("sakura.tts", "begin", {
                 "requestId": request_id,
@@ -244,9 +148,9 @@ def test_in_process_hub_waits_for_both_external_tts_providers(
                 "state": "running",
                 "requestId": request_id,
                 "providerId": (
-                    "sakura.tts.genie"
-                    if character_id == "genie-character"
-                    else "sakura.tts.gpt-sovits"
+                    "fixture.first"
+                    if character_id == "first-character"
+                    else "fixture.second"
                 ),
             }
             terminal = application.call_service("sakura.tts", "wait", request_id)
@@ -254,46 +158,27 @@ def test_in_process_hub_waits_for_both_external_tts_providers(
             application.release_committed_artifact(terminal["artifact"]["artifactId"])
 
         provider_job_id = application.call_service(
-            "sakura.tts.provider.genie",
+            "sakura.tts.provider.first",
             "begin",
             {
                 "requestId": "provider-job-id",
-                "characterId": "genie-character",
+                "characterId": "first-character",
                 "text": "hello",
                 "options": {},
             },
         )
         assert isinstance(provider_job_id, str) and provider_job_id.startswith("job_")
-        application.call_service("sakura.tts.provider.genie", "cancel", provider_job_id)
-        terminal = application.call_service("sakura.tts.provider.genie", "wait", provider_job_id)
+        application.call_service("sakura.tts.provider.first", "cancel", provider_job_id)
+        terminal = application.call_service("sakura.tts.provider.first", "wait", provider_job_id)
         assert terminal == {"state": "cancelled"}
     finally:
         application.close()
-        genie.shutdown()
-        gpt.shutdown()
-        genie.server_close()
-        gpt.server_close()
-        genie_thread.join(1)
-        gpt_thread.join(1)
 
 
 def test_tts_provider_crash_leaves_hub_and_unrelated_provider_running(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    genie = _TtsServer("genie")
-    gpt = _TtsServer("gpt")
-    gpt.delay = 2.0
-    threads = [
-        threading.Thread(target=genie.serve_forever, daemon=True),
-        threading.Thread(target=gpt.serve_forever, daemon=True),
-    ]
-    for thread in threads:
-        thread.start()
-    roots = _runtime_root(
-        tmp_path,
-        f"http://127.0.0.1:{genie.server_port}/",
-        f"http://127.0.0.1:{gpt.server_port}",
-    )
+    roots = _runtime_root(tmp_path)
     application = PluginRuntimeApplication(
         roots,
         "generation-tts-v4-crash",
@@ -307,13 +192,13 @@ def test_tts_provider_crash_leaves_hub_and_unrelated_provider_running(
             item["pluginId"]: item
             for item in application.public_snapshot()["plugins"]
         }
-        gpt_pid = before["sakura.tts.gpt-sovits"]["pid"]
+        second_pid = before["fixture.second"]["pid"]
         job_id = application.call_service(
-            "sakura.tts.provider.gpt-sovits",
+            "sakura.tts.provider.second",
             "begin",
             {
                 "requestId": "crash-with-artifact",
-                "characterId": "gpt-character",
+                "characterId": "second-character",
                 "text": "cancel me",
                 "options": {},
             },
@@ -323,7 +208,7 @@ def test_tts_provider_crash_leaves_hub_and_unrelated_provider_running(
         while application._host_services.artifact_count != 1:  # noqa: SLF001
             assert time.monotonic() < deadline
             time.sleep(0.01)
-        process = application._manager._records["sakura.tts.gpt-sovits"].process
+        process = application._manager._records["fixture.second"].process
         terminate = process.terminate_after_transport_failure
 
         def held_cleanup():
@@ -332,10 +217,10 @@ def test_tts_provider_crash_leaves_hub_and_unrelated_provider_running(
             return terminate()
 
         monkeypatch.setattr(process, "terminate_after_transport_failure", held_cleanup)
-        os.kill(gpt_pid, 9)
+        os.kill(second_pid, 9)
         assert cleanup_started.wait(3)
         exiting = next(item for item in application.public_snapshot()["plugins"]
-                       if item["pluginId"] == "sakura.tts.gpt-sovits")
+                       if item["pluginId"] == "fixture.second")
         assert exiting["reasonCode"] == "PLUGIN_PROCESS_EXITING"
         # Files remain owned until the process tree has finished cleanup.
         assert application._host_services.artifact_count == 1
@@ -346,44 +231,31 @@ def test_tts_provider_crash_leaves_hub_and_unrelated_provider_running(
                 item["pluginId"]: item
                 for item in application.public_snapshot()["plugins"]
             }
-            if after["sakura.tts.gpt-sovits"]["reasonCode"] == "PLUGIN_PROCESS_EXITED":
+            if after["fixture.second"]["reasonCode"] == "PLUGIN_PROCESS_EXITED":
                 break
             time.sleep(0.02)
         else:
             raise AssertionError(application.public_snapshot())
         assert after["sakura.tts"]["state"] == "active"
         assert after["sakura.tts"]["pid"] == before["sakura.tts"]["pid"]
-        assert after["sakura.tts.genie"]["state"] == "active"
-        assert after["sakura.tts.genie"]["pid"] == before["sakura.tts.genie"]["pid"]
+        assert after["fixture.first"]["state"] == "active"
+        assert after["fixture.first"]["pid"] == before["fixture.first"]["pid"]
         assert application._host_services.artifact_count == 0  # noqa: SLF001
-        assert application.call_service("sakura.tts", "status", "gpt-character")[
+        assert application.call_service("sakura.tts", "status", "second-character")[
             "available"
         ] is False
-        assert application.call_service("sakura.tts", "status", "genie-character")[
+        assert application.call_service("sakura.tts", "status", "first-character")[
             "available"
         ] is True
     finally:
         finish_cleanup.set()
         application.close()
-        genie.shutdown()
-        gpt.shutdown()
-        genie.server_close()
-        gpt.server_close()
-        for thread in threads:
-            thread.join(1)
 
 
 def test_third_party_hub_replaces_official_hub_without_core_changes(
     tmp_path: Path,
 ) -> None:
-    genie = _TtsServer("genie")
-    thread = threading.Thread(target=genie.serve_forever, daemon=True)
-    thread.start()
-    roots = _runtime_root(
-        tmp_path,
-        f"http://127.0.0.1:{genie.server_port}/",
-        "http://127.0.0.1:1",
-    )
+    roots = _runtime_root(tmp_path)
     replacement = roots.user_root / "plugins" / "user" / "third_party_hub"
     replacement.mkdir(parents=True)
     (replacement / "plugin.yaml").write_text(
@@ -418,7 +290,7 @@ class Hub:
         return {"removed": removed}
 
     def status(self, _character_id):
-        descriptor = self.providers.get("sakura.tts.genie")
+        descriptor = self.providers.get("fixture.first")
         available = False
         if descriptor is not None:
             try:
@@ -428,23 +300,23 @@ class Hub:
         return {
             "configured": True,
             "enabled": True,
-            "providerId": "sakura.tts.genie",
+            "providerId": "fixture.first",
             "available": available,
             "providers": [{
-                "providerId": "sakura.tts.genie",
-                "label": "Genie TTS",
+                "providerId": "fixture.first",
+                "label": "first",
                 "available": available,
             }],
         }
 
     def begin(self, request):
-        descriptor = self.providers["sakura.tts.genie"]
+        descriptor = self.providers["fixture.first"]
         job_id = self.context.get(descriptor["serviceKey"]).begin(request)
         self.jobs[request["requestId"]] = (descriptor["serviceKey"], job_id)
         return {
             "state": "running",
             "requestId": request["requestId"],
-            "providerId": "sakura.tts.genie",
+            "providerId": "fixture.first",
         }
 
     def poll(self, request_id):
@@ -459,7 +331,7 @@ class Hub:
         value = {
             **result,
             "requestId": request_id,
-            "providerId": "sakura.tts.genie",
+            "providerId": "fixture.first",
         }
         if result["state"] != "running":
             self.jobs.pop(request_id, None)
@@ -492,8 +364,8 @@ class Plugin:
     )
     PluginDesiredStateStore(roots.user_root).write({
         "sakura.tts": False,
-        "sakura.tts.genie": True,
-        "sakura.tts.gpt-sovits": False,
+        "fixture.first": True,
+        "fixture.second": False,
         "com.example.tts-hub": True,
     })
     inventory = PluginInventory(roots).scan()
@@ -508,7 +380,7 @@ class Plugin:
         inventory.runtime_specs,
     )
     session = SimpleNamespace(
-        character=SimpleNamespace(id="genie-character"),
+        character=SimpleNamespace(id="first-character"),
     )
     boundary = TTSBoundary(
         "generation-third-party-hub",
@@ -524,14 +396,14 @@ class Plugin:
         }
         assert records["sakura.tts"]["state"] == "disabled"
         assert records["com.example.tts-hub"]["state"] == "active"
-        assert records["sakura.tts.genie"]["state"] == "active"
+        assert records["fixture.first"]["state"] == "active"
         assert boundary.authorize_segment(
             operation_id="replacement-hub",
             segment_index=0,
             text="hello",
             tone="中性",
             portrait="default",
-            character_id="genie-character",
+            character_id="first-character",
             history_entry_id="entry-replacement-hub",
         ) is True
         result = boundary.handle(
@@ -544,189 +416,3 @@ class Plugin:
     finally:
         boundary.close()
         application.close()
-        genie.shutdown()
-        genie.server_close()
-        thread.join(1)
-
-
-def test_genie_bundle_action_installs_and_updates_plugin_config(tmp_path: Path) -> None:
-    from plugins.optional.sakura_genie import _bundle
-
-    updates: list[dict[str, object]] = []
-    runtime_ready = threading.Event()
-    finish_install = threading.Event()
-
-    def install(_entry, user_root, **_callbacks):  # type: ignore[no-untyped-def]
-        work_dir = Path(user_root) / "tts" / "cpu"
-        python = work_dir / "runtime" / "bin" / "python"
-        python.parent.mkdir(parents=True)
-        python.write_text("", encoding="utf-8")
-        runtime_ready.set()
-        assert finish_install.wait(2)
-        return _bundle.TTSBundleInstallResult(work_dir)
-
-    resource = _bundle.TTSBundleResource(
-        user_root=tmp_path,
-        config_get=lambda: {"endpointMode": "managed"},
-        config_update=lambda values: updates.append(dict(values)),
-        entry=lambda: _bundle.GENIE_TTS,
-        custom_endpoint=lambda _values: False,
-        installer=install,
-    )
-    try:
-        resource.start({})
-        assert runtime_ready.wait(2)
-        assert resource.load()["bundleResource"]["taskState"] in {"queued", "running"}
-        assert updates == []
-        finish_install.set()
-        deadline = time.monotonic() + 2
-        while resource.load()["bundleResource"]["taskState"] != "succeeded":
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
-        assert updates == [{"workDir": str(tmp_path / "tts" / "cpu")}]
-    finally:
-        finish_install.set()
-        resource.close()
-
-
-def test_gpt_sovits_bundle_action_updates_runtime_paths(tmp_path: Path) -> None:
-    from plugins.optional.sakura_gpt_sovits import _bundle
-
-    updates: list[dict[str, object]] = []
-    entry = _bundle.GPT_SOVITS_MACOS
-
-    def install(_entry, user_root, **_callbacks):  # type: ignore[no-untyped-def]
-        installed = Path(user_root) / "tts" / entry.key
-        work_dir = installed / "GPT-SoVITS"
-        python = installed / "miniforge3" / "envs" / "gpt-sovits310" / "bin" / "python"
-        config = work_dir / "GPT_SoVITS" / "configs" / "tts_infer_sakura_macos.yaml"
-        work_dir.mkdir(parents=True)
-        (work_dir / "api_v2.py").write_text("", encoding="utf-8")
-        python.parent.mkdir(parents=True)
-        python.write_text("", encoding="utf-8")
-        config.parent.mkdir(parents=True)
-        config.write_text("", encoding="utf-8")
-        return _bundle.TTSBundleInstallResult(work_dir, python, config)
-
-    resource = _bundle.TTSBundleResource(
-        user_root=tmp_path,
-        config_get=lambda: {"endpointMode": "managed"},
-        config_update=lambda values: updates.append(dict(values)),
-        entry=lambda: entry,
-        custom_endpoint=lambda _values: False,
-        installer=install,
-    )
-    try:
-        resource.start({})
-        deadline = time.monotonic() + 2
-        while resource.load()["bundleResource"]["taskState"] != "succeeded":
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
-        assert updates == [{
-            "workDir": str(tmp_path / "tts" / entry.key / "GPT-SoVITS"),
-            "pythonPath": str(tmp_path / "tts" / entry.key / "miniforge3" / "envs" / "gpt-sovits310" / "bin" / "python"),
-            "ttsConfigPath": str(tmp_path / "tts" / entry.key / "GPT-SoVITS" / "GPT_SoVITS" / "configs" / "tts_infer_sakura_macos.yaml"),
-        }]
-    finally:
-        resource.close()
-
-
-def _wait_bundle_terminal(resource: object) -> dict[str, object]:
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline:
-        value = resource.load()["bundleResource"]
-        if value["taskState"] not in {"queued", "running"}:
-            return value
-        time.sleep(0.01)
-    raise AssertionError("bundle resource did not reach a terminal state")
-
-
-def test_genie_bundle_failure_exposes_sanitized_network_code(tmp_path: Path) -> None:
-    from plugins.optional.sakura_genie import _bundle
-
-    def install(_entry, _user_root, **callbacks):  # type: ignore[no-untyped-def]
-        callbacks["on_status"]("download")
-        raise urllib.error.URLError("https://secret.invalid/?token=private")
-
-    resource = _bundle.TTSBundleResource(
-        user_root=tmp_path,
-        config_get=lambda: {},
-        config_update=lambda _values: None,
-        entry=lambda: _bundle.GENIE_TTS,
-        custom_endpoint=lambda _values: False,
-        installer=install,
-    )
-    try:
-        resource.start({})
-        failed = _wait_bundle_terminal(resource)
-        assert failed["taskState"] == "failed"
-        assert failed["availableActionIds"] == ["retryBundle"]
-        assert "DOWNLOAD_NETWORK_FAILED" in failed["detail"]
-        assert "secret.invalid" not in failed["detail"]
-        assert "private" not in failed["detail"]
-    finally:
-        resource.close()
-
-
-def test_gpt_sovits_bundle_failure_exposes_sanitized_extract_code(tmp_path: Path) -> None:
-    from plugins.optional.sakura_gpt_sovits import _bundle
-
-    def install(_entry, _user_root, **callbacks):  # type: ignore[no-untyped-def]
-        callbacks["on_status"]("extract")
-        raise RuntimeError(r"private path C:\\Users\\name\\bundle.7z")
-
-    resource = _bundle.TTSBundleResource(
-        user_root=tmp_path,
-        config_get=lambda: {},
-        config_update=lambda _values: None,
-        entry=lambda: _bundle.GPT_SOVITS_STANDARD,
-        custom_endpoint=lambda _values: False,
-        installer=install,
-    )
-    try:
-        resource.start({})
-        failed = _wait_bundle_terminal(resource)
-        assert failed["taskState"] == "failed"
-        assert "EXTRACT_FAILED" in failed["detail"]
-        assert "Users" not in failed["detail"]
-    finally:
-        resource.close()
-
-
-def test_tts_bundle_error_taxonomy_covers_integrity_and_extractor_failures() -> None:
-    from plugins.optional.sakura_genie import _bundle as genie_bundle
-    from plugins.optional.sakura_gpt_sovits import _bundle as gpt_bundle
-
-    for bundle in (genie_bundle, gpt_bundle):
-        assert bundle._failure_code(RuntimeError("TTS_BUNDLE_SIZE_MISMATCH"), "download") == "DOWNLOAD_SIZE_MISMATCH"
-        assert bundle._failure_code(RuntimeError("TTS_BUNDLE_EXTRACTOR_MISSING"), "extract") == "EXTRACTOR_MISSING"
-
-
-def test_tts_bundle_reuses_complete_part_without_out_of_range_request(
-    tmp_path: Path,
-) -> None:
-    from plugins.optional.sakura_genie import _bundle as genie_bundle
-    from plugins.optional.sakura_gpt_sovits import _bundle as gpt_bundle
-
-    payload = b"complete bundle"
-    for bundle in (genie_bundle, gpt_bundle):
-        root = tmp_path / bundle.__package__.rsplit(".", 1)[-1]
-        root.mkdir()
-        archive = root / "fixture.7z"
-        archive.with_name("fixture.7z.part").write_bytes(payload)
-        entry = bundle.TTSBundleEntry(
-            key="fixture",
-            label="Fixture",
-            filename=archive.name,
-            download_url="https://must-not-be-opened.invalid/fixture.7z",
-            size=len(payload),
-        )
-        bundle._download(
-            entry,
-            archive,
-            check_cancel=lambda: None,
-            on_progress=lambda _value: None,
-            on_download=lambda _value: None,
-        )
-        assert archive.read_bytes() == payload
-        assert not archive.with_name("fixture.7z.part").exists()

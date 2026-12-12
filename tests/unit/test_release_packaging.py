@@ -266,32 +266,6 @@ def test_development_dependency_build_replaces_all_roots_after_validation(
     assert not list((repo / "plugins").glob(".dependencies-*"))
 
 
-def test_development_dependency_build_uses_optional_plugin_after_move(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, python = _development_dependency_repo(tmp_path)
-    directory_name = "sakura_genie"
-    builtin = repo / "plugins/builtin" / directory_name
-    optional = repo / "plugins/optional" / directory_name
-    optional.parent.mkdir(parents=True)
-    builtin.rename(optional)
-    (builtin / "__pycache__").mkdir(parents=True)
-    commands = []
-
-    def install(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
-        commands.append(command)
-        return _fake_dependency_install(command, **kwargs)
-
-    monkeypatch.setattr(development_plugin_dependencies.subprocess, "run", install)
-    development_plugin_dependencies.prepare(repo, python)
-
-    assert any(str(optional / "requirements.txt") in command for command in commands)
-    assert any(str(optional) in command and "--validate-entry" in command for command in commands)
-    dependency = repo / "plugins/dependencies" / f"com.example.{directory_name}"
-    assert (dependency / "fixture.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-
-
 def test_development_dependency_publish_failure_restores_previous_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -503,7 +477,7 @@ def _minimal_stage(root: Path, target: str) -> Path:
         "sakura_sakuratts": "sakura.tts.sakuratts",
         "sakura_asr_hub": "sakura.asr",
     }
-    dependency_plugins = {"sakura_model_openai_compatible", "sakura_mem0", "sakura_genie", "sakura_gpt_sovits", "sakura_asr_sensevoice", "sakura_web", "sakura_mcp", "sakura_sakuratts"}
+    dependency_plugins = set(development_plugin_dependencies.PLUGIN_DIRECTORIES)
     for plugin, plugin_id in plugin_ids.items():
         directory = stage / "plugins/builtin" / plugin
         directory.mkdir(parents=True)
@@ -576,7 +550,7 @@ def test_release_builds_private_dependencies_for_builtins(
 
     assert all(command[0] == str(stage / "python/tools/uv") for command in commands)
     assert {Path(command[command.index("--target") + 1]).name for command in commands} == {
-        "sakura.mcp", "sakura.web", "sakura.model.openai_compatible",
+        "sakura.assistant.default", "sakura.mcp", "sakura.web", "sakura.model.openai_compatible",
         "sakura.tts.sakuratts",
     }
     validate_layout(stage, "macos-arm64", portable=False)
@@ -590,8 +564,6 @@ def test_bundled_dependency_roots_use_manifest_ids_through_runtime_start(
     user.mkdir()
     expected_ids: set[str] = set()
     for directory_name in development_plugin_dependencies.PLUGIN_DIRECTORIES:
-        if directory_name not in stage_distribution.BUILTIN_PLUGINS:
-            continue
         source = ROOT / "plugins/builtin" / directory_name
         plugin_root = distribution / "plugins/builtin" / directory_name
         plugin_root.mkdir(parents=True)
@@ -640,12 +612,19 @@ def test_bundled_dependency_roots_use_manifest_ids_through_runtime_start(
 
 
 def test_optional_plugin_release_zip_keeps_one_installable_root(tmp_path: Path) -> None:
-    output = tmp_path / "playwright.sakplugin.zip"
-    build_optional_plugin(ROOT / "plugins/optional/playwright_browser", output)
+    source = tmp_path / "fixture_plugin"
+    source.mkdir()
+    (source / "plugin.yaml").write_text("api: 4\nid: fixture.plugin\nname: Fixture\nentry: plugin:Plugin\n")
+    (source / "plugin.py").write_text("class Plugin: pass\n")
+    (source / "requirements.txt").touch()
+    (source / "__pycache__").mkdir()
+    (source / "__pycache__/plugin.pyc").touch()
+    output = tmp_path / "fixture.sakplugin.zip"
+    build_optional_plugin(source, output)
     with zipfile.ZipFile(output) as archive:
         names = set(archive.namelist())
-    assert "playwright_browser/plugin.yaml" in names
-    assert "playwright_browser/requirements.txt" in names
+    assert "fixture_plugin/plugin.yaml" in names
+    assert "fixture_plugin/requirements.txt" in names
     assert not any("__pycache__" in name for name in names)
 
 
@@ -882,12 +861,7 @@ def test_linux_release_collection_verifies_with_the_build_python(tmp_path: Path)
 
     release_tools = tmp_path / "tools/release"
     release_tools.mkdir(parents=True)
-    for name in ("verify_updater_signature.py", "package_optional_plugin.py"):
-        shutil.copy2(ROOT / "tools/release" / name, release_tools / name)
-    shutil.copytree(
-        ROOT / "plugins/optional/playwright_browser",
-        tmp_path / "plugins/optional/playwright_browser",
-    )
+    shutil.copy2(ROOT / "tools/release/verify_updater_signature.py", release_tools)
     if sys.platform == "win32":
         git = shutil.which("git")
         assert git is not None

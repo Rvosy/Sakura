@@ -14,7 +14,6 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import BinaryIO
 
 import pytest
 
@@ -685,18 +684,7 @@ def test_started_worker_failure_logs_and_releases_chat_execution(
         boundary.close()
 
 
-def test_completed_history_notifies_mem0_after_saving_the_reply(tmp_path: Path) -> None:
-    from plugins.optional.sakura_mem0.plugin import HOST_CHAT_COMPLETED_EVENT, SakuraMem0Runtime
-
-    import ast
-    import zipfile
-    from collections.abc import Mapping
-    with zipfile.ZipFile(Path(__file__).resolve().parents[1] / "fixtures/plugin_upgrade/sakura_mem0-v1.3.1.zip") as archive:
-        tree = ast.parse(archive.read("plugin.py"))
-    legacy_method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "note_completed_chat")
-    namespace = {"Mapping": Mapping}
-    exec(compile(ast.Module(body=[legacy_method], type_ignores=[]), "legacy_mem0", "exec"), namespace)
-
+def test_completed_history_notifies_plugins_after_saving_the_reply(tmp_path: Path) -> None:
     plugin_events: list[tuple[str, dict[str, object]]] = []
     chat_events = []
     curated = []
@@ -704,10 +692,10 @@ def test_completed_history_notifies_mem0_after_saving_the_reply(tmp_path: Path) 
     class Worker:
         def emit_event(self, name, payload):  # type: ignore[no-untyped-def]
             plugin_events.append((name, payload))
-            if name == HOST_CHAT_COMPLETED_EVENT:
+            if name == "sakura.host.chat.completed":
                 # 1.3.1 Mem0 rejects additional keys before triggering catch-up.
                 assert set(payload) == {"characterId", "turnId", "cursor"}
-                namespace["note_completed_chat"](memory, payload)
+                curated.append(timeline.read_all(payload["characterId"]))
 
     class Assistant(_AssistantDouble):
         def run_turn(self, _messages, **_kwargs):  # type: ignore[no-untyped-def]
@@ -735,10 +723,6 @@ def test_completed_history_notifies_mem0_after_saving_the_reply(tmp_path: Path) 
     )
     timeline = TimelineStore(tmp_path / "timeline.sqlite3")
     timeline.initialize()
-    memory = SakuraMem0Runtime(
-        tmp_path, "sakura", timeline=timeline,
-        boundary=SimpleNamespace(note_timeline_changed=lambda store: curated.append(store.read_all("sakura"))),
-    )
     worker = Worker()
     boundary = RealChatBoundary(
         GENERATION_ID,
@@ -2097,18 +2081,16 @@ def test_studio_publish_updates_live_character_without_restarting_core_or_plugin
     for plugin in ("sakura_portrait", "sakura_tts_hub"):
         shutil.copytree(REPO_ROOT / "plugins/builtin" / plugin, distribution / "plugins/builtin" / plugin)
     from app.plugins.inventory import PluginDesiredStateStore
-    from app.storage.paths import StoragePaths
-    for directory, plugin_id in (("sakura_spine", "sakura.visual.spine"),
-                                 ("sakura_gpt_sovits", "sakura.tts.gpt-sovits")):
-        shutil.copytree(REPO_ROOT / "plugins/optional" / directory, app_root / "plugins/user" / directory,
-                        ignore=shutil.ignore_patterns("__pycache__"))
+    for plugin_id in ("fixture.first", "fixture.second"):
+        plugin = app_root / "plugins/user" / plugin_id
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.yaml").write_text(
+            f"api: 4\nid: {plugin_id}\nname: {plugin_id}\nversion: 1.0.0\n"
+            "entry: plugin:Plugin\nprovides: []\nrequires: []\n",
+            encoding="utf-8",
+        )
+        (plugin / "plugin.py").write_text("class Plugin:\n    def setup(self, context): pass\n")
         PluginDesiredStateStore(app_root).set(plugin_id, True)
-    dependencies = StoragePaths(app_root).plugin_dependency_root_for("sakura.tts.gpt-sovits")
-    dependencies.mkdir(parents=True)
-    (dependencies / ".sakura-dependencies.json").write_text(json.dumps({
-        "schemaVersion": 1, "kind": "requirements.txt",
-        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
-    }), encoding="utf-8")
     package = app_root / "characters/sakura"
     shutil.copyfile(REPO_ROOT / "desktop/frontend/prototypes/asr/assets/navi.png", package / "portraits/neutral.png")
     manifest = json.loads((package / "character.json").read_text(encoding="utf-8"))
@@ -2140,7 +2122,7 @@ def test_studio_publish_updates_live_character_without_restarting_core_or_plugin
                 if "--plugin-id" in child.cmdline() and "fixture.role" not in child.cmdline()}
     try:
         _wait_ready(process, ["transport.concurrent-router", "assistant.plugins-v1"])
-        expected_plugins = {"sakura.assistant.default", "sakura.model.openai_compatible", "sakura.portrait", "sakura.visual.spine", "sakura.tts.gpt-sovits", "sakura.tts"}
+        expected_plugins = {"sakura.assistant.default", "sakura.model.openai_compatible", "sakura.portrait", "fixture.first", "fixture.second", "sakura.tts"}
         if switch_role:
             expected_plugins.add("fixture.role")
         deadline = time.monotonic() + 5
@@ -2155,7 +2137,7 @@ def test_studio_publish_updates_live_character_without_restarting_core_or_plugin
             assert time.monotonic() < deadline, [(item["pluginId"], item["state"], item["reasonCode"]) for item in plugins]
             index += 1
         plugin_pids = plugin_process_ids()
-        assert set(plugin_pids) == {"sakura.visual.spine", "sakura.tts.gpt-sovits"}
+        assert set(plugin_pids) == {"fixture.first", "fixture.second"}
         opened = _exchange(process, _request("open-role", "studio.character.open", {"characterId": "sakura"}))["payload"]
         doc = opened["doc"]
         doc["displayName"] = "更新后的角色"

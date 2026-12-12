@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
 import yaml
 
@@ -12,7 +10,6 @@ from app.core_host.history import HistoryBoundary
 from app.core_host.plugin_character import PluginCharacterStore
 from app.storage.paths import StoragePaths
 from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore
-from plugins.optional.sakura_mem0.boundary import MemoryBoundary
 
 
 GENERATION_A = "generation-character-a"
@@ -78,100 +75,6 @@ def _history_request(
     }
 
 
-class _ScopedMemoryStore:
-    def __init__(
-        self,
-        character_id: str,
-        records: dict[str, dict[str, dict[str, Any]]],
-        *,
-        ready: bool = True,
-    ) -> None:
-        self.character_id = character_id
-        self.records = records
-        self.ready = ready
-        self.listener = None
-        self.closed = False
-
-    def add_status_listener(self, listener, *, replay: bool = True) -> None:  # type: ignore[no-untyped-def]
-        self.listener = listener
-        if replay and self.ready:
-            listener("ready", "")
-
-    def remove_status_listener(self, _listener) -> None:  # type: ignore[no-untyped-def]
-        self.listener = None
-
-    def is_ready(self) -> bool:
-        return self.ready
-
-    def needs_embedding_model_download(self) -> bool:
-        return not self.ready
-
-    def preload(self, *, wait: bool = False) -> None:
-        del wait
-
-    def search_memory(self, arguments, *, wait: bool = False):  # type: ignore[no-untyped-def]
-        del wait
-        query = str(arguments.get("query") or "")
-        memories = [
-            item
-            for item in self.records.get(self.character_id, {}).values()
-            if query in str(item["content"])
-        ]
-        return {"status": "ready", "memories": memories}
-
-    def list_memories(self, *, limit=None):  # type: ignore[no-untyped-def]
-        values = list(self.records.get(self.character_id, {}).values())
-        return values if limit is None else values[:limit]
-
-    def create_memory(self, arguments, *, wait: bool = True):  # type: ignore[no-untyped-def]
-        del wait
-        owned = self.records.setdefault(self.character_id, {})
-        memory_id = f"{self.character_id}-{len(owned) + 1}"
-        record = {
-            "id": memory_id,
-            "content": arguments["content"],
-            "metadata": {**arguments, "scope": self.character_id},
-        }
-        owned[memory_id] = record
-        return {"memory": record}
-
-    def update_memory(self, arguments, *, wait: bool = True):  # type: ignore[no-untyped-def]
-        del wait
-        memory_id = str(arguments["id"])
-        record = {
-            "id": memory_id,
-            "content": arguments["content"],
-            "metadata": {**arguments, "scope": self.character_id},
-        }
-        self.records.setdefault(self.character_id, {})[memory_id] = record
-        return {"memory": record}
-
-    def forget_memory(self, arguments, *, wait: bool = True):  # type: ignore[no-untyped-def]
-        del wait
-        missing = self.records.setdefault(self.character_id, {}).pop(str(arguments["id"]), None)
-        return {"already_missing": missing is None}
-
-    def scoped(self, character_id: str):  # type: ignore[no-untyped-def]
-        return _ScopedMemoryStore(character_id, self.records, ready=self.ready)
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def _memory(
-    root: Path,
-    character_id: str,
-    records: dict[str, dict[str, dict[str, Any]]],
-    *,
-    ready: bool = True,
-) -> MemoryBoundary:
-    return MemoryBoundary(
-        root,
-        character_id,
-        memory_store=_ScopedMemoryStore(character_id, records, ready=ready),  # type: ignore[arg-type]
-    )
-
-
 def _append_history(store: TimelineStore, character_id: str, index: int) -> None:
     store.append_many(
         [
@@ -188,7 +91,7 @@ def _append_history(store: TimelineStore, character_id: str, index: int) -> None
     )
 
 
-def test_a_b_a_switch_keeps_character_memory_history_and_generation_services_isolated(
+def test_a_b_a_switch_keeps_character_history_and_generation_services_isolated(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "isolated-user-root"
@@ -205,35 +108,6 @@ def test_a_b_a_switch_keeps_character_memory_history_and_generation_services_iso
     assert changed["payload"]["snapshot"]["currentCharacterId"] == "beta"
     assert old_character_service.current("fixture.plugin")["id"] == "beta"
     assert PluginCharacterStore(root).current("fixture.plugin")["id"] == "beta"
-
-    records: dict[str, dict[str, dict[str, Any]]] = {}
-    alpha_memory = _memory(root, "alpha", records)
-    beta_memory = _memory(root, "beta", records)
-    try:
-        alpha_memory.upsert({"content": "alpha-only", "layer": "semantic"})
-        beta_memory.upsert({"content": "beta-only", "layer": "core_profile"})
-        assert [item["content"] for item in alpha_memory.search({"query": "only", "limit": 10})["memories"]] == ["alpha-only"]
-        assert [item["content"] for item in beta_memory.search({"query": "only", "limit": 10})["memories"]] == ["beta-only"]
-
-        alpha_memory._curation_state.mark_timeline_processed("alpha-cursor")  # noqa: SLF001
-        beta_memory._curation_state.mark_timeline_processed("beta-cursor")  # noqa: SLF001
-    finally:
-        alpha_memory.close()
-        beta_memory.close()
-
-    alpha_again = _memory(root, "alpha", records)
-    degraded_beta = _memory(root, "beta", records, ready=False)
-    try:
-        assert alpha_again._curation_state.curation_cursor() == "alpha-cursor"  # noqa: SLF001
-        assert [item["content"] for item in alpha_again.search({"query": "only", "limit": 10})["memories"]] == ["alpha-only"]
-        assert degraded_beta.search({"query": "alpha", "limit": 10}) == {
-            "status": "degraded",
-            "message": "本地记忆模型尚未安装；聊天将继续但不会召回记忆。",
-            "memories": [],
-        }
-    finally:
-        alpha_again.close()
-        degraded_beta.close()
 
     timeline = TimelineStore(StoragePaths(root).timeline_database())
     timeline.initialize()
@@ -279,4 +153,3 @@ def test_a_b_a_switch_keeps_character_memory_history_and_generation_services_iso
 
     _select_on_disk(root, "alpha")
     assert PluginCharacterStore(root).current("fixture.plugin")["id"] == "alpha"
-    assert set(records) == {"alpha", "beta"}

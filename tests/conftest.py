@@ -83,3 +83,17 @@ def assistant_dependencies(tmp_path_factory: pytest.TempPathFactory):
         yield root
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture
+def genie_manifest() -> str:
+    return """api: 4
+id: sakura.tts.genie
+name: Genie
+version: 0.2.0
+entry: plugin:GeniePlugin
+enabled: true
+provides: [sakura.tts.provider.genie]
+requires: []
+ttsResources: [gpt-sovits.models@1, genie.onnx@1]
+"""

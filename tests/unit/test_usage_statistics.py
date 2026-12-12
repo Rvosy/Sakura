@@ -185,8 +185,7 @@ def test_upgrade_corrects_mem0_usage_without_changing_totals_or_other_plugins(tm
     assert UsageStore(tmp_path).snapshot("all")["categories"] == result["categories"]
 
 
-@pytest.mark.parametrize("client_source", ["sdk", "mem0"])
-def test_model_client_records_default_and_per_call_function_categories(tmp_path, monkeypatch, client_source):
+def test_model_client_records_default_and_per_call_function_categories(tmp_path):
     from sakura_model_client import ModelClient
     store = UsageStore(tmp_path)
     hooks = HookHostService(None, None, None, usage_store=store)
@@ -204,21 +203,7 @@ def test_model_client_records_default_and_per_call_function_categories(tmp_path,
             return {}
     context = SimpleNamespace(bind=lambda key: Provider(), get=lambda key: hooks if key == "sakura.host.hooks" else None)
     reference = {"serviceKey": "fixture", "profileId": "p", "modelId": "m"}
-    if client_source == "mem0":
-        from plugins.optional.sakura_mem0 import plugin as mem0_plugin
-        services = {
-            "sakura.host.hooks": hooks,
-            "sakura.host.storage": SimpleNamespace(resolve=lambda *_: str(tmp_path)),
-            "sakura.host.character": SimpleNamespace(current=lambda: {"id": "sakura", "systemPrompt": "Sakura"}),
-            "sakura.host.model_slots.v2": SimpleNamespace(catalog=lambda: [], resolve=lambda ref: ref),
-        }
-        context.get = services.get
-        context.data_path = lambda _: str(tmp_path)
-        context.config = SimpleNamespace(get=lambda: {}, update=lambda value: None)
-        monkeypatch.setattr(mem0_plugin, "SakuraMem0Runtime", lambda *args, **kwargs: kwargs["model_client_factory"])
-        client = mem0_plugin._default_runtime(context)(reference)
-    else:
-        client = ModelClient(context, reference, usage_category="memory_curation")
+    client = ModelClient(context, reference, usage_category="memory_curation")
     try:
         client.complete({"messages": []})
         client.complete({"messages": []}, usage_category="vision")
