@@ -8,10 +8,6 @@ pub(crate) fn diagnostic_error(code: &str, error: impl std::fmt::Display) -> Str
     }
 }
 
-pub(crate) fn diagnostic_code(error: &str) -> &str {
-    error.split([':', '\n']).next().unwrap_or(error)
-}
-
 pub(crate) fn panic_diagnostic(error: Box<dyn std::any::Any + Send>) -> String {
     error
         .downcast_ref::<String>()

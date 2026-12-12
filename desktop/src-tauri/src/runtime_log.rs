@@ -17,7 +17,7 @@ mod writer;
 use writer::run_writer;
 mod diagnostic;
 pub(crate) use diagnostic::{
-    diagnostic_code, diagnostic_error, environment_secrets, error_details, panic_diagnostic,
+    diagnostic_error, environment_secrets, error_details, panic_diagnostic,
     redact_diagnostic_credentials, sanitize_diagnostic,
 };
 

@@ -980,10 +980,7 @@ mod tests {
         let target = parent_as_file.join("ui.json");
         let original_error = fs::create_dir_all(&parent_as_file).unwrap_err();
         let error = atomic_write(&target, b"replacement").unwrap_err();
-        assert_eq!(
-            crate::runtime_log::diagnostic_code(&error),
-            "APPEARANCE_DIRECTORY_CREATE_FAILED"
-        );
+        assert!(error.starts_with("APPEARANCE_DIRECTORY_CREATE_FAILED: "));
         assert!(error.contains(&original_error.to_string()));
         assert_eq!(fs::read(&parent_as_file).unwrap(), b"not a directory");
         assert_eq!(

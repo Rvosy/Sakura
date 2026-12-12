@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn boundary_errors_keep_native_and_remote_causes_with_stable_codes() {
     let error = diagnostic_error("SPAWN_FAILED", "CreateProcess: win32=5 api_key=private-key");
-    assert_eq!(diagnostic_code(&error), "SPAWN_FAILED");
+    assert!(error.starts_with("SPAWN_FAILED: "));
     assert!(error.contains("CreateProcess: win32=5"));
     assert!(!error.contains("private-key"));
     let details = error_details(&json!({"message":"请求失败", "details":{"diagnostics":{
