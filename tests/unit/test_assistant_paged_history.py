@@ -159,7 +159,7 @@ def test_budget_lower_bound_uses_only_current_character_and_frozen_history(tmp_p
     assert len(select(history, 20_000).selected_turns) == 64
 
 
-@pytest.mark.parametrize("budget", [50, 96])
+@pytest.mark.parametrize("budget", [50, 96, 106, 126])
 def test_short_questions_with_long_replies_do_not_force_full_history_replay(tmp_path, budget):
     entries = []
     for index in range(80):
@@ -170,9 +170,31 @@ def test_short_questions_with_long_replies_do_not_force_full_history_replay(tmp_
         ])
     _, _, proxy, history = history_for(tmp_path, entries)
     assert not select(history, budget).selected_turns
-    assert len(proxy.requests) == 1
+    assert len(proxy.requests) <= 2
     # 本轮的工具步骤可能获得更大的预算，之前的判断不能消耗游标。
     assert len(select(history, 20_000).selected_turns) == 80
+
+
+@pytest.mark.parametrize("text", ["好", "🌸", "abcd", "a🌸", "abc\0def", "你好吗hello"])
+def test_paired_chat_floor_keeps_exact_fit_and_can_resume_with_more_budget(tmp_path, text):
+    entries = []
+    for index in range(80):
+        turn = str(index)
+        entries.extend([
+            entry("q" + turn, turn, text=text),
+            entry("a" + turn, turn, kind=TimelineKind.ASSISTANT, text=text),
+        ])
+    store, _, proxy, full = history_for(tmp_path, entries)
+    cost = next(iter(full.source().conversations)).estimated_tokens
+    proxy.requests.clear()
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert [t.turn_id for t in select(fresh, cost).selected_turns] == ["79"]
+    assert len(proxy.requests) == 1 and "chatByteBudget" not in proxy.requests[0]
+    assert not select(fresh, cost - 1).selected_turns
+    if text in ("好", "🌸", "abcd"):
+        assert len(proxy.requests) <= 2
+    assert [t.turn_id for t in select(fresh, cost).selected_turns] == ["79"]
+    assert len(select(fresh, cost * 80).selected_turns) == 80
 
 
 @pytest.mark.parametrize("kind,origin", [
@@ -188,6 +210,23 @@ def test_small_fact_can_still_fit_after_oversized_chats(tmp_path, kind, origin):
     assert fact.turn_id == "fact"
     fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
     assert select(fresh, fact.estimated_tokens).selected_turns == (fact,)
+
+
+@pytest.mark.parametrize("payload", [
+    "{bad", '{"text":"旧回复"}', '{"segments":[{"text":"a"},{"text":"b"}]}',
+])
+def test_unusual_reply_keeps_an_older_short_turn_eligible(tmp_path, payload):
+    store, _, proxy, full = history_for(tmp_path, [
+        entry("question", "old", text="a"),
+        entry("answer", "old", kind=TimelineKind.ASSISTANT, text="旧回复"),
+        *[entry(str(i), str(i), text="长" * 200) for i in range(48)],
+    ])
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE timeline_entries SET payload_json=? WHERE entry_id='answer'", (payload,))
+    old = select(full, 20_000).selected_turns[0]
+    assert old.turn_id == "old"
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert select(fresh, old.estimated_tokens).selected_turns == (old,)
 
 
 def test_short_question_without_reply_stays_eligible_after_later_reply(tmp_path):

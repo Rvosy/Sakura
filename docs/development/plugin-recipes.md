@@ -103,7 +103,7 @@ Responses 适配可复用 [`sakura_openai_responses`](../../app/plugin_sdk/sakur
 
 `sakura.host.timeline.read_turn_page(request)` 只向当前绑定的 Assistant 实例提供完整轮次。request 包含 `category/observationSince/proactiveSince`。省略 `characterId` 时使用当前角色，`limit` 默认为 16。后续页沿用首次返回的 `snapshotCursor`，并传入 `beforeCursor`。`observationSince` 与 `proactiveSince` 使用 ISO 日期时间字符串，category 为 `conversation/observation/proactive`。返回 `turns/nextCursor/snapshotCursor`，完整轮次直接包含在 turns 中。一次聊天固定历史快照，分页不混入后来的消息。
 
-`conversation` 页可返回 `minChatBytes`，表示快照内包含用户发言的轮次中，正文与时间合计的 UTF-8 字节数下限。零或缺省表示无法确定。可传入非负整数 `chatByteBudget`，让宿主对可能放得下的短问题连同回复一起检查。该参数只用于估算下限，不改变页面内容和游标。Assistant 自行估算系统事实、观察与模型 Token。
+`conversation` 页可返回 `minChatBytes`，表示快照内包含用户发言的轮次中，正文与时间合计的 UTF-8 字节数下限。零或缺省表示无法确定。继续翻页时可传入非负整数 `chatByteBudget`，让宿主对可能放得下的短问题连同回复一起检查。若范围内的候选都有可用时间和单段回复，`minPairSizes` 提供问题与回复各自的时间字节数下限、正文的 ASCII 和非 ASCII 字符数下限。该结果只适用于不超过本次字节预算的查询。两项估算均不改变页面内容和游标。Assistant 自行估算消息格式、系统事实、观察与模型 Token。
 
 可选上下文失败是否跳过由其已声明策略决定；取消不能变成空回复成功，也不暗中换回另一套 Assistant。参考[默认 Assistant](../../plugins/builtin/sakura_assistant/plugin.py)。
 

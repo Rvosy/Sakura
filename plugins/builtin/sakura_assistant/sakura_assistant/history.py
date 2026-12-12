@@ -97,6 +97,7 @@ class PagedHistory:
         self._positions: dict[str, tuple[float, int]] = {}
         self._estimates: dict[str, dict[str, ContextTurn]] = {}
         self._min_chat_bytes = 0
+        self._pair_bound: tuple[int, dict[str, int]] | None = None
         self._projections: dict[str, _TurnProjection] = {}
         self._drops: list[ContextTurnDecision] = []
         self._drop_keys: set[tuple[str, str, str]] = set()
@@ -114,6 +115,8 @@ class PagedHistory:
         chat_byte_budget = None
 
         def estimated(category: str) -> Iterator[ContextTurn]:
+            if category == "observation" and chat_byte_budget is not None:
+                return
             for turn in self._iter_turns(category, byte_budget=lambda: chat_byte_budget):
                 if turn.turn_id not in estimates:
                     timestamp, sequence = self._positions[turn.turn_id]
@@ -136,6 +139,8 @@ class PagedHistory:
             for origin in (None, "host", "scheduled_screen")
         )
         label_cost = estimate_prompt_tokens(_TIME_LABELS["human"] + "：")
+        reply_cost = estimate_message_tokens({"role": "assistant", "content": ""}, model=model)
+        reply_cost += estimate_prompt_tokens(_TIME_LABELS["assistant"] + "：")
 
         def can_fit_turn(remaining: int) -> bool:
             nonlocal chat_byte_budget
@@ -144,7 +149,16 @@ class PagedHistory:
             # 事实已放不下。每个估算 Token 最多容纳 4 个 UTF-8 字节。
             # 只有能确认每条用户输入都包含时间时，才扣除用户时间标签。
             chat_byte_budget = max(0, remaining - overhead - label_cost) * 4
-            return self._min_chat_bytes <= chat_byte_budget
+            if self._min_chat_bytes > chat_byte_budget:
+                return False
+            # 下限仅覆盖上次检查过的字节范围。工具步骤扩大预算时继续使用原游标。
+            if self._pair_bound is None or chat_byte_budget > self._pair_bound[0]:
+                return True
+            sizes = self._pair_bound[1]
+            # 有效问答的两段正文都非空，两个时间戳被各自的标签分隔，分别向上取整。
+            text_cost = max(2, sizes["nonAsciiChars"] + (sizes["asciiChars"] + 3) // 4)
+            time_cost = (sizes["questionTimeBytes"] + 3) // 4 + (sizes["replyTimeBytes"] + 3) // 4
+            return reply_cost + text_cost + time_cost <= chat_byte_budget // 4
 
         return ContextHistorySource(
             conversations=estimated("conversation"), observations=estimated("observation"),
@@ -193,7 +207,8 @@ class PagedHistory:
                 index += 1
             if page.finished:
                 return
-            budget = byte_budget() if category == "conversation" and byte_budget else None
+            # 首屏先试用实际消息。需要继续向前找时，再检查快照内的短问答。
+            budget = byte_budget() if category == "conversation" and byte_budget and page.cursor else None
             # 同一快照和剩余预算只核对一次，避免每页重新检查相同的短问题。
             self._read_page(category, budget if budget != checked_budget else None)
             checked_budget = budget
@@ -228,6 +243,8 @@ class PagedHistory:
         self._snapshot_cursor = snapshot
         if category == "conversation" and "minChatBytes" in result:
             self._min_chat_bytes = max(self._min_chat_bytes, result["minChatBytes"])
+        if chat_byte_budget is not None and "minPairSizes" in result:
+            self._pair_bound = (chat_byte_budget, result["minPairSizes"])
         for turn in result["turns"]:
             if not isinstance(turn, list):
                 continue

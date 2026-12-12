@@ -83,6 +83,7 @@ class TimelineTurnPage:
     next_cursor: str | None
     snapshot_cursor: str
     min_chat_bytes: int | None = None
+    min_pair_sizes: dict[str, int] | None = None
 
 
 class TimelineStore:
@@ -344,10 +345,10 @@ class TimelineStore:
                 last_head = (seq, entry_id)
                 turns.append(tuple(turn))
                 used_bytes += turn_bytes
-            minimum = None
+            minimum = pair_sizes = None
             if category == "conversation" and next_cursor and (before is None or chat_byte_budget is not None):
-                minimum = _chat_byte_floor(connection, character_id, high_water, chat_byte_budget)
-            return TimelineTurnPage(tuple(turns), next_cursor, snapshot_cursor, minimum)
+                minimum, pair_sizes = _chat_size_floor(connection, character_id, high_water, chat_byte_budget)
+            return TimelineTurnPage(tuple(turns), next_cursor, snapshot_cursor, minimum, pair_sizes)
 
     def read_context_candidates(
         self,
@@ -624,32 +625,52 @@ _HUMAN_SIZE = f"""CASE
     ELSE 0 END"""
 
 
-def _chat_byte_floor(
+def _chat_size_floor(
     connection: sqlite3.Connection, character_id: str, snapshot: int, budget: int | None,
-) -> int:
-    """只返回快照内问答正文和时间的字节下限，不截断轮次或改变分页位置。"""
+) -> tuple[int, dict[str, int] | None]:
+    """只统计当前快照中问答的原始尺寸，消息格式和 Token 估算由 Assistant 决定。"""
     params = {"character": character_id, "snapshot": snapshot, "budget": budget}
-    humans = f"""SELECT turn_id AS id, {_HUMAN_SIZE} AS size FROM timeline_entries
+    humans = f"""SELECT turn_id AS id, {_HUMAN_SIZE} AS size,
+                        payload_json AS question, length(created_at) AS time_size
+                 FROM timeline_entries
                  WHERE character_id = :character AND kind = 'human' AND likely(seq <= :snapshot)"""
-    shortest = connection.execute(f"{humans} ORDER BY size LIMIT 1", params).fetchone()
-    if not shortest or not shortest[1]:
-        return 0
-    if budget is None or shortest[1] > budget:
-        return shortest[1]
+    shortest = connection.execute(f"SELECT size FROM ({humans}) ORDER BY size LIMIT 1", params).fetchone()
+    if not shortest or not shortest[0]:
+        return 0, None
+    if budget is None or shortest[0] > budget:
+        return shortest[0], None
 
-    # 预算紧张时，仅检查短问题对应的回复。多段、旧版或损坏的回复按未知处理。
-    possible = connection.execute(f"""
-        SELECT 1 FROM ({humans}) AS human
-        WHERE human.size <= :budget AND NOT EXISTS (
-            SELECT 1 FROM timeline_entries
-            WHERE character_id = :character AND turn_id = human.id AND seq <= :snapshot
-              AND kind = 'assistant' AND json_valid(payload_json)
-              AND json_array_length(payload_json, '$.segments') = 1
-              AND json_type(payload_json, '$.segments[0].text') = 'text'
-              AND human.size + ({_TIME_SIZE})
-                  + length(CAST(json_extract(payload_json, '$.segments[0].text') AS BLOB)) > :budget
-        ) LIMIT 1""", params).fetchone()
-    return shortest[1] if possible else budget + 1
+    # 只检查可能放得下的短问答。未回复、多段回复、旧格式或损坏时间均保留逐轮判断。
+    rows = connection.execute(f"""
+        SELECT human.time_size, ({_TIME_SIZE}) AS reply_time,
+               CAST(json_extract(human.question, '$.text') AS BLOB),
+               CAST(json_extract(payload_json, '$.segments[0].text') AS BLOB)
+        FROM ({humans}) AS human
+        LEFT JOIN timeline_entries AS reply
+            ON reply.character_id = :character AND reply.turn_id = human.id AND reply.seq <= :snapshot
+            AND reply.kind = 'assistant' AND json_valid(payload_json)
+            AND json_array_length(payload_json, '$.segments') = 1
+            AND json_type(payload_json, '$.segments[0].text') = 'text'
+        WHERE human.size <= :budget AND (reply.seq IS NULL OR
+            human.size + reply_time + length(CAST(json_extract(payload_json, '$.segments[0].text') AS BLOB)) <= :budget)
+        """, params)
+    min_question_time = min_reply_time = min_ascii = min_non_ascii = budget + 1
+    for question_time, reply_time, question, answer in rows:
+        if not reply_time:
+            return shortest[0], None
+        # 无效编码不计入下限，避免高估可用正文的长度。
+        text = (question + answer).decode("utf-8", "ignore")
+        ascii_chars = len(text.encode("ascii", "ignore"))
+        min_question_time = min(min_question_time, question_time)
+        min_reply_time = min(min_reply_time, reply_time)
+        min_ascii = min(min_ascii, ascii_chars)
+        min_non_ascii = min(min_non_ascii, len(text) - ascii_chars)
+    if min_question_time > budget:
+        return budget + 1, None
+    return shortest[0], {
+        "questionTimeBytes": min_question_time, "replyTimeBytes": min_reply_time,
+        "asciiChars": min_ascii, "nonAsciiChars": min_non_ascii,
+    }
 
 
 _OBSERVATION_FILTER = """kind = 'observation' AND (origin = 'scheduled_screen' OR (

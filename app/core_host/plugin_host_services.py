@@ -161,6 +161,7 @@ class _TimelineHostService:
         return {"turns": [[{**_timeline_entry_mapping(entry), "sequence": entry.seq} for entry in turn]
                           for turn in page.turns],
                 **({"minChatBytes": page.min_chat_bytes} if page.min_chat_bytes is not None else {}),
+                **({"minPairSizes": page.min_pair_sizes} if page.min_pair_sizes is not None else {}),
                 "nextCursor": page.next_cursor, "snapshotCursor": page.snapshot_cursor}
 
     def call(self, method: str, args: Sequence[Any]) -> object:
