@@ -49,6 +49,12 @@ class VoiceRecording:
 
 
 @dataclass(frozen=True)
+class VoiceCacheSnapshot:
+    has_room: bool
+    recorded_segments: frozenset[tuple[str, int]]
+
+
+@dataclass(frozen=True)
 class RecordingDiagnostic:
     recording_id: str
     character_id: str
@@ -100,14 +106,22 @@ class VoiceRecordingStore:
         return self.recordings_root() / sanitize_directory_component(character_id)
 
     def has_room(self, character_id: str, *, headroom: int = 0) -> bool:
-        records = list(self._scan_character_directory(self.recordings_for(character_id)))
-        non_favorite = sum(not record.favorite for record in records)
-        if non_favorite >= self.non_favorite_limit:
-            return False
-        if self.max_bytes is None:
-            return True
-        used = sum(record.byte_length for record in records)
-        return used + headroom <= self.max_bytes
+        return self.cache_snapshot(character_id, headroom=headroom).has_room
+
+    def cache_snapshot(self, character_id: str, *, headroom: int = 0) -> VoiceCacheSnapshot:
+        """一次校验当前目录，容量与已录段落使用同一批有效文件。"""
+        max_bytes = self.max_bytes
+        used = non_favorite = 0
+        recorded = set()
+        for record in self._scan_character_directory(self.recordings_for(character_id)):
+            used += record.byte_length
+            if not record.favorite:
+                non_favorite += 1
+            if record.character_id == character_id:
+                recorded.add((record.history_entry_id, record.segment_index or 0))
+        has_room = (non_favorite < self.non_favorite_limit
+                    and (max_bytes is None or used + headroom <= max_bytes))
+        return VoiceCacheSnapshot(has_room, frozenset(recorded))
 
     def scan_and_prune(self) -> tuple[VoiceRecording, ...]:
         healthy: list[VoiceRecording] = []
@@ -264,12 +278,6 @@ class VoiceRecordingStore:
         return max(candidates, default=None, key=lambda record: (
             record.segment_index is not None, _timestamp(record.created_at), record.recording_id,
         ))
-
-    def recorded_segments(self, character_id: str) -> set[tuple[str, int]]:
-        """Return one cache snapshot for a page of saved reply segments."""
-        return {(record.history_entry_id, record.segment_index or 0)
-                for record in self._scan_character_directory(self.recordings_for(character_id))
-                if record.character_id == character_id}
 
     def set_favorite(self, recording_id: str, favorite: bool) -> VoiceRecording:
         record = self.get(recording_id)

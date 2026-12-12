@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -279,6 +282,89 @@ def test_background_permission_is_checked_at_begin_and_cache_queries_are_charact
     assert system.generated == []
 
 
+@pytest.mark.parametrize("state,reads", [("disabled", 0), ("busy", 0), ("full", 1), ("available", 1)])
+def test_idle_cache_page_skips_unneeded_disk_reads(system, tmp_path, monkeypatch, state, reads):
+    with caller():
+        audio = completed(system)
+        system.artifacts.call("release_received", [audio["artifact"]["artifactId"]])
+    config = tmp_path / "config/voice_cache.json"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(json.dumps({
+        "schemaVersion": 1, "idleFill": state != "disabled", "maxBytes": 1 if state == "full" else 100_000,
+    }))
+    if state == "busy":
+        system.boundary.authorize_segment(operation_id="foreground", segment_index=0, text="朗读",
+            tone="", portrait="", character_id="sakura", history_entry_id="foreground")
+
+    open_audio = Mock(wraps=wave.open)
+    connect = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(wave, "open", open_audio)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with caller():
+        page = system.host.idle_cache_page(None, None, 40)
+    assert open_audio.call_count == reads
+    if state == "available":
+        assert page["entries"][0]["segments"][0]["recorded"] is True
+    else:
+        assert page is None
+        connect.assert_not_called()
+
+
+def test_idle_cache_page_restarts_on_new_messages_and_character_changes(system, tmp_path):
+    config = tmp_path / "config/voice_cache.json"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text('{"schemaVersion": 1, "idleFill": true}')
+    system.entry("reply-two")
+    with caller():
+        page = system.host.idle_cache_page(None, None, 1)
+        assert page["entries"][0]["entryId"] == "reply-two"
+        position = (page["latestCursor"], page["nextCursor"], 1)
+        assert system.host.idle_cache_page(*position)["entries"][0]["entryId"] == "reply-one"
+        system.entry("reply-three")
+        assert system.host.idle_cache_page(*position)["entries"][0]["entryId"] == "reply-three"
+        system.entry("other-reply", character="other")
+        system.session.character.id = "other"
+        current = system.host.idle_cache_page(*position)
+        assert current["characterId"] == "other"
+        assert current["entries"][0]["entryId"] == "other-reply"
+
+
+@pytest.mark.parametrize("next_character", ["other", "sakura"])
+def test_slow_idle_scan_does_not_block_session_change_or_return_old_page(system, tmp_path, monkeypatch, next_character):
+    config = tmp_path / "config/voice_cache.json"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text('{"schemaVersion": 1, "idleFill": true}')
+    with caller():
+        audio = completed(system)
+        system.artifacts.call("release_received", [audio["artifact"]["artifactId"]])
+    scanning, release = threading.Event(), threading.Event()
+    open_audio = wave.open
+
+    def slow_read(*args):
+        scanning.set()
+        assert release.wait(5)
+        return open_audio(*args)
+
+    def scan():
+        with caller():
+            return system.host.idle_cache_page(None, None, 40)
+
+    def switch():
+        with system.host.suspend_for_character_change():
+            system.session.character.id = next_character
+            system.boundary.reset_character()
+
+    monkeypatch.setattr(wave, "open", slow_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(scan)
+        try:
+            assert scanning.wait(3)
+            pool.submit(switch).result(timeout=3)
+        finally:
+            release.set()
+        assert pending.result(timeout=3) is None
+
+
 def test_idle_policy_runs_through_plugin_process_and_preserves_remote_failure_diagnostics(system, tmp_path, monkeypatch):
     import io
     import shutil
@@ -311,7 +397,7 @@ class Plugin:
 ''')
     config = tmp_path / "config/voice_cache.json"
     config.parent.mkdir(exist_ok=True)
-    config.write_text(json.dumps({"schemaVersion": 1, "idleFill": True}))
+    config.write_text(json.dumps({"schemaVersion": 1, "idleFill": False}))
     roots = RuntimeRoots(distribution, tmp_path)
     application = PluginRuntimeApplication(roots, "idle-protocol", ToolRegistry(), PluginInventory(roots).scan().runtime_specs)
     application.bind_tts_boundary(system.boundary)
@@ -320,6 +406,9 @@ class Plugin:
     try:
         application.start()
         assert application.wait_until_loaded(timeout=5)
+        assert application.call_service("fixture.idle", "run") is False
+        assert not system.generated
+        config.write_text(json.dumps({"schemaVersion": 1, "idleFill": True}))
         assert application.call_service("fixture.idle", "run") is True
         assert application.call_service("fixture.idle", "run") is False
         assert system.boundary._recordings.for_segment("sakura", "reply-one", 0) is not None

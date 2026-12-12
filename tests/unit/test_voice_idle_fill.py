@@ -17,26 +17,26 @@ def test_idle_fill_walks_past_recorded_and_suppressed_segments(monkeypatch):
     from plugins.builtin.sakura_tts_hub import _idle_fill
     monkeypatch.setattr(_idle_fill, "device_below_peak", lambda: True)
     cursors, requests = [], []
-    def page(character, before, limit):
-        cursors.append(before)
+    def page(latest, before, limit, headroom):
+        cursors.append((latest, before))
+        info = {"characterId": "alpha", "latestCursor": "latest"}
         if before is None:
-            return {"entries": [{"entryId": "new", "kind": "assistant", "segments": [
+            return {**info, "entries": [{"entryId": "new", "kind": "assistant", "segments": [
                 {"hasText": True, "recorded": True, "suppressed": False},
                 {"hasText": True, "recorded": False, "suppressed": True}]}],
                 "nextCursor": "older", "hasMore": True}
-        return {"entries": [{"entryId": "old", "kind": "assistant", "segments": [
+        return {**info, "entries": [{"entryId": "old", "kind": "assistant", "segments": [
             {"hasText": True, "recorded": False, "suppressed": False}]}],
             "nextCursor": None, "hasMore": False}
     speech = SimpleNamespace(
-        cache_status=lambda *_: {"characterId": "alpha", "latestCursor": "latest", "idleFill": True, "busy": False, "hasRoom": True},
-        cache_page=page,
+        idle_cache_page=page,
         begin=lambda *args: requests.append(args) or {"jobId": "job"},
         wait=lambda _: {"status": "completed"},
     )
     worker = IdleFill(speech, SimpleNamespace(warning=lambda *_args, **_kwargs: None))
     assert worker.fill_once() is False
     assert worker.fill_once() is True
-    assert cursors == [None, "older"]
+    assert cursors == [(None, None), ("latest", "older")]
     assert requests == [("alpha", "old", 0, {"background": True, "exportAudio": False})]
 
 

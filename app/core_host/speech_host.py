@@ -43,6 +43,7 @@ class SpeechHostService:
         self._commit_scope = commit_scope
         self._lock = threading.RLock()
         self._jobs: dict[str, _SpeechJob] = {}
+        self._session_epoch = 0
         self._closed = False
         self._switching_character = False
 
@@ -57,6 +58,19 @@ class SpeechHostService:
         caller_identity()
         with self._lock:
             return self._boundary().cache_page(character_id, before_cursor, limit)
+
+    def idle_cache_page(
+        self, latest_cursor: str | None, before_cursor: str | None, limit: int, headroom: int = 0,
+    ) -> dict[str, Any] | None:
+        caller_identity()
+        if type(headroom) is not int or headroom < 0:
+            raise SpeechHostError("SPEECH_REQUEST_INVALID")
+        with self._lock:
+            boundary = self._boundary()
+            epoch = self._session_epoch
+        page = boundary.idle_cache_page(latest_cursor, before_cursor, limit, headroom)
+        with self._lock:
+            return page if epoch == self._session_epoch and self._boundary() is boundary else None
 
     def _boundary(self):
         boundary = self._boundary_provider()
@@ -164,6 +178,7 @@ class SpeechHostService:
 
     def invalidate_session(self) -> None:
         with self._lock:
+            self._session_epoch += 1
             jobs = list(self._jobs.values())
             self._jobs.clear()
             for job in jobs:

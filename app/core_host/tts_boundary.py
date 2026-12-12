@@ -376,15 +376,45 @@ class TTSBoundary:
                 raise TTSBoundaryError("SPEECH_CHARACTER_NOT_CURRENT", "角色已切换")
             if not self._timeline.path.is_file():
                 return {"entries": [], "nextCursor": None, "hasMore": False}
-            entries, next_cursor, _after_cursor, _total = self._timeline.read_history_page(
-                character_id, limit, before_cursor=before_cursor, one_way=True)
-            recorded = self._recordings.recorded_segments(character_id)
-            return {"entries": [{"entryId": entry.entry_id, "kind": entry.kind.value,
-                "segments": [{"hasText": bool(segment.get("text", "").strip()),
-                    "suppressed": segment.get("suppressTts") is True,
-                    "recorded": (entry.entry_id, index) in recorded}
-                    for index, segment in enumerate(entry.payload.get("segments", []))]}
-                for entry in entries], "nextCursor": next_cursor, "hasMore": next_cursor is not None}
+            cache = self._recordings.cache_snapshot(character_id)
+            return self._cache_page(character_id, before_cursor, limit, cache.recorded_segments)
+
+    def idle_cache_page(
+        self, latest_cursor: str | None, before_cursor: str | None, limit: int, headroom: int,
+    ) -> dict[str, Any] | None:
+        settings = self._refresh_cache_settings()
+        with self._lock:
+            self._ensure_open_locked()
+            if not settings.idle_fill or self._user_voice_busy_locked(""):
+                return None
+            identity = self._voice_character_identity()
+        if identity is None or not self._timeline.path.is_file():
+            return None
+        # 录音校验和历史读取不占用前台合成锁。最新游标包含角色和数据库身份。
+        character_id = identity[0]
+        cache = self._recordings.cache_snapshot(character_id, headroom=headroom)
+        if not cache.has_room:
+            return None
+        latest = self._timeline.latest_cursor(character_id)
+        if latest != latest_cursor:
+            before_cursor = None
+        page = self._cache_page(character_id, before_cursor, limit, cache.recorded_segments)
+        with self._lock:
+            if self._closed or self._user_voice_busy_locked("") or self._voice_character_identity() != identity:
+                return None
+        return {"characterId": character_id, "latestCursor": latest, **page}
+
+    def _cache_page(
+        self, character_id: str, before_cursor: str | None, limit: int, recorded: frozenset[tuple[str, int]],
+    ) -> dict[str, Any]:
+        entries, next_cursor, _, _ = self._timeline.read_history_page(
+            character_id, limit, before_cursor=before_cursor, one_way=True)
+        return {"entries": [{"entryId": entry.entry_id, "kind": entry.kind.value,
+            "segments": [{"hasText": bool(segment.get("text", "").strip()),
+                "suppressed": segment.get("suppressTts") is True,
+                "recorded": (entry.entry_id, index) in recorded}
+                for index, segment in enumerate(entry.payload.get("segments", []))]}
+            for entry in entries], "nextCursor": next_cursor, "hasMore": next_cursor is not None}
 
     def _refresh_cache_settings(self) -> VoiceCacheSettings:
         settings = load_voice_cache_settings(self._user_root)

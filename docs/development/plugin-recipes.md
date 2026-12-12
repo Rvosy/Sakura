@@ -171,6 +171,8 @@ ASR poll 返回 running、succeeded（text/language）、failed（errorCode/diag
 
 后台补全可以传 `{background: true, exportAudio: false}`。`cache_status(headroom=0)` 返回当前角色、idleFill/busy/hasRoom/latestCursor；`cache_page(character_id, before_cursor, limit)` 返回 entries/nextCursor/hasMore，各段标明 hasText/suppressed/recorded。消费者按需要补全，不重新合成已有录音。
 
+后台轮询用 `idle_cache_page(latest_cursor, before_cursor, limit, headroom=0)`。首次查询传两个 `None`，后续传上次的 latestCursor 和要读取的分页游标。关闭补齐、前台繁忙、缓存不足或没有可读历史时返回 `None`。可补齐时返回当前 characterId、latestCursor 和同格式的分页结果。切换角色、替换数据库或新增记录后，宿主从最新一页重新读取。
+
 ## 主动互动、截图和表现
 
 定时观察与截图消费见[屏幕感知规格](../specs/screen-awareness.md)，表现控制与段落播放见[窗口与表现规格](../specs/window-presentation.md)。
