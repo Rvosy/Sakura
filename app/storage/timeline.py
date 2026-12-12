@@ -92,21 +92,27 @@ class TimelineStore:
     def initialize(self) -> None:
         """Create a fresh Runtime v2 Timeline or validate the existing one."""
 
-        if self.path.exists():
-            self.assert_activated()
-            with self._connect_existing() as connection:
+        existing = self.path.exists()
+        if not existing:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with (self._connect_existing() if existing else self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if existing:
+                    _assert_activated_connection(connection)
+                else:
+                    _create_schema(connection)
+                    if int(connection.execute("PRAGMA application_id").fetchone()[0]) == 0:
+                        connection.execute(
+                            f"PRAGMA application_id = {secrets.randbelow(0x7FFFFFFE) + 1}"
+                        )
+                    connection.execute("PRAGMA user_version = 1")
+                # 轮次归属检查只有 turn_id，按角色读整轮时两个字段都已知。
+                connection.execute("DROP INDEX IF EXISTS timeline_character_turn_seq")
+                connection.execute("CREATE INDEX IF NOT EXISTS timeline_turn_character_seq "
+                                   "ON timeline_entries(turn_id, character_id, seq)")
                 connection.execute("CREATE INDEX IF NOT EXISTS timeline_character_time "
                                    "ON timeline_entries(character_id, julianday(created_at), seq)")
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with self._connect() as connection:
-                _create_schema(connection)
-                if int(connection.execute("PRAGMA application_id").fetchone()[0]) == 0:
-                    connection.execute(
-                        f"PRAGMA application_id = {secrets.randbelow(0x7FFFFFFE) + 1}"
-                    )
-                connection.execute("PRAGMA user_version = 1")
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
 
@@ -179,6 +185,8 @@ class TimelineStore:
             raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
         try:
             with self._connect_existing() as connection:
+                # 先取得写事务，防止另一角色在归属检查与插入之间占用同一轮次。
+                connection.execute("BEGIN IMMEDIATE")
                 _assert_activated_connection(connection)
                 _assert_turn_ownership(connection, entries)
                 rows: list[TimelineEntry] = []
@@ -737,15 +745,6 @@ class TimelineStore:
         next_cursor = _encode_cursor(character_id, lineage, *last_read)
         return entries, next_cursor, has_more
 
-    def assert_activated(self) -> None:
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
-
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path)
@@ -771,7 +770,7 @@ class TimelineStore:
 
 
 def _create_schema(connection: sqlite3.Connection) -> None:
-    connection.executescript(
+    connection.execute(
         """
         CREATE TABLE IF NOT EXISTS timeline_entries (
             seq          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -783,14 +782,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             created_at   TEXT NOT NULL,
             payload_json TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS timeline_character_seq
-            ON timeline_entries(character_id, seq);
-        CREATE INDEX IF NOT EXISTS timeline_character_turn_seq
-            ON timeline_entries(character_id, turn_id, seq);
-        CREATE INDEX IF NOT EXISTS timeline_character_time
-            ON timeline_entries(character_id, julianday(created_at), seq);
         """
     )
+    connection.execute("CREATE INDEX IF NOT EXISTS timeline_character_seq ON timeline_entries(character_id, seq)")
 
 
 def _database_lineage(connection: sqlite3.Connection) -> int:
@@ -1041,11 +1035,10 @@ def _assert_turn_ownership(
         if previous != entry.character_id:
             raise TimelineDataError("TIMELINE_TURN_CHARACTER_MISMATCH")
     for turn_id, character_id in owners.items():
-        existing = connection.execute(
-            "SELECT DISTINCT character_id FROM timeline_entries WHERE turn_id = ?",
-            (turn_id,),
-        ).fetchall()
-        if any(row[0] != character_id for row in existing):
+        if connection.execute(
+            "SELECT 1 FROM timeline_entries WHERE turn_id = ? AND character_id != ? LIMIT 1",
+            (turn_id, character_id),
+        ).fetchone():
             raise TimelineDataError("TIMELINE_TURN_CHARACTER_MISMATCH")
 
 

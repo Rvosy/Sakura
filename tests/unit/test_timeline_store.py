@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -253,6 +257,65 @@ def test_turn_id_cannot_cross_characters_in_batch_or_existing_rows(tmp_path: Pat
     with pytest.raises(TimelineDataError, match="TIMELINE_TURN_CHARACTER_MISMATCH"):
         store.append(other)
     assert store.read_all("other") == []
+
+
+def test_concurrent_writers_cannot_assign_one_turn_to_two_characters(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    start = Barrier(2)
+
+    def write(character_id):
+        entry = _entry(TimelineKind.HUMAN, {"text": character_id}, character_id=character_id)
+        start.wait()
+        try:
+            store.append(replace(entry, entry_id=character_id))
+        except TimelineDataError as error:
+            assert str(error) == "TIMELINE_TURN_CHARACTER_MISMATCH"
+            return False
+        return True
+
+    characters = ("sakura", "other")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, characters))
+    assert sum(results) == 1
+    assert [bool(store.read_all(character)) for character in characters] == results
+
+
+def test_upgrading_v1_copy_preserves_records_and_existing_cursors(tmp_path: Path) -> None:
+    original = TimelineStore(tmp_path / "original.sqlite3")
+    with sqlite3.connect(original.path) as connection:
+        connection.executescript("""
+            PRAGMA application_id = 321;
+            PRAGMA user_version = 1;
+            CREATE TABLE timeline_entries (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL UNIQUE,
+                turn_id TEXT NOT NULL, character_id TEXT NOT NULL, kind TEXT NOT NULL,
+                origin TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE INDEX timeline_character_seq ON timeline_entries(character_id, seq);
+            CREATE INDEX timeline_character_turn_seq ON timeline_entries(character_id, turn_id, seq);
+            CREATE INDEX timeline_character_time ON timeline_entries(character_id, julianday(created_at), seq);
+        """)
+        connection.executemany(
+            "INSERT INTO timeline_entries VALUES (NULL, ?, ?, 'sakura', 'human', 'chat', ?, ?)",
+            [(name, name, NOW, payload) for name, payload in (
+                ("first", '{"text":"旧问题","extra":1}'), ("broken", "{bad"), ("last", '{"text":"你好"}'),
+            )],
+        )
+        records = connection.execute("SELECT * FROM timeline_entries ORDER BY seq").fetchall()
+    snapshot = original.latest_cursor("sakura")
+    _, before, _, _ = original.read_history_page("sakura", 1)
+    upgraded = TimelineStore(tmp_path / "upgraded.sqlite3")
+    shutil.copyfile(original.path, upgraded.path)
+    upgraded.initialize()
+    upgraded.initialize()
+    with sqlite3.connect(upgraded.path) as connection:
+        assert connection.execute("SELECT * FROM timeline_entries ORDER BY seq").fetchall() == records
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert upgraded.latest_cursor("sakura") == snapshot
+    assert [row.entry_id for row in upgraded.read_history_page("sakura", 1, before_cursor=before)[0]] == ["first"]
+    new = upgraded.append(_entry(TimelineKind.HUMAN, {"text": "新问题"}))
+    assert upgraded.read_since("sakura", snapshot, 10)[0] == [new]
 
 
 def test_activated_store_does_not_recreate_database_deleted_during_runtime(tmp_path: Path) -> None:
