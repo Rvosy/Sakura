@@ -25,8 +25,7 @@ class IdleFill:
         self._lock = threading.Lock()
         self._job = None
         self._pause_until = 0.0
-        self._character = ""
-        self._latest = ""
+        self._latest = None
         self._before = None
 
     def start(self):
@@ -58,13 +57,13 @@ class IdleFill:
         try:
             if not device_below_peak():
                 return False
-            status = self.speech.cache_status(IDLE_FILL_HEADROOM_BYTES)
-            if not status["idleFill"] or status["busy"] or not status["hasRoom"]:
+            page = self.speech.idle_cache_page(
+                self._latest, self._before, IDLE_FILL_PAGE_LIMIT, IDLE_FILL_HEADROOM_BYTES,
+            )
+            if page is None or self._stop.is_set():
                 return False
-            character, latest = status["characterId"], status["latestCursor"]
-            if character != self._character or latest != self._latest:
-                self._character, self._latest, self._before = character, latest, None
-            page = self.speech.cache_page(character, self._before, IDLE_FILL_PAGE_LIMIT)
+            if page["latestCursor"] != self._latest:
+                self._latest, self._before = page["latestCursor"], None
             missing = next(((entry["entryId"], index)
                 for entry in reversed(page["entries"]) if entry["kind"] == "assistant"
                 for index, segment in enumerate(entry["segments"])
@@ -72,7 +71,7 @@ class IdleFill:
             if missing is None:
                 self._before = page["nextCursor"] if page["hasMore"] else None
                 return False
-            job = self.speech.begin(character, *missing, {"background": True, "exportAudio": False})["jobId"]
+            job = self.speech.begin(page["characterId"], *missing, {"background": True, "exportAudio": False})["jobId"]
             with self._lock:
                 self._job = job
             if self._stop.is_set():

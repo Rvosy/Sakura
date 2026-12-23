@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 
-from app.voice.recording_store import VoiceRecordingStore
+import pytest
+
+from app.voice.recording_store import VoiceRecordingError, VoiceRecordingStore
 
 
 def _wav(path: Path, marker: int = 1) -> Path:
@@ -93,6 +98,104 @@ def test_pruning_is_per_character_and_favorites_are_exempt(tmp_path: Path) -> No
     assert store.get(other.recording_id) is not None
 
 
+def test_parallel_commits_to_a_full_cache_retain_both_new_segments(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path, non_favorite_limit=2)
+    source = _wav(tmp_path / "parallel.wav")
+    start = Barrier(2)
+
+    def save(index):
+        return store.commit(source, character_id="sakura", history_entry_id="reply", provider="test",
+                            segment_index=index, created_at=_stamp(index))
+
+    def simultaneous(index):
+        start.wait()
+        return save(index)
+
+    save(0)
+    save(1)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for first in (2, 4, 6):
+            latest = set(workers.map(simultaneous, (first, first + 1)))
+            assert set(store.scan_and_prune()) == latest
+            assert all(record.audio_path.is_file() for record in latest)
+    assert not store.diagnostics
+
+
+def test_duplicate_recording_never_replaces_existing_audio_or_leaves_staging(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path)
+    params = dict(character_id="sakura", provider="test", recording_id="record-0001")
+    original = store.commit(_wav(tmp_path / "one.wav", 1), history_entry_id="one", **params)
+    with pytest.raises(VoiceRecordingError, match="already exists"):
+        store.commit(_wav(tmp_path / "two.wav", 2), history_entry_id="two", **params)
+    assert store.get(original.recording_id) == original
+    assert original.audio_path.read_bytes() == (tmp_path / "one.wav").read_bytes()
+    assert not list(original.directory.parent.glob(".staging-*"))
+
+
+def test_changing_cache_during_copy_never_prunes_the_new_directory(tmp_path, monkeypatch):
+    store = VoiceRecordingStore(tmp_path)
+    source = _wav(tmp_path / "source.wav")
+    first, second = tmp_path / "first", tmp_path / "second"
+
+    def save(index):
+        return store.commit(source, character_id="sakura", history_entry_id=str(index), provider="test",
+                            created_at=_stamp(index))
+
+    store.apply_cache_settings(second, None)
+    untouched = [save(0), save(1)]
+    store.apply_cache_settings(first, 2 * source.stat().st_size)
+    old, recent = save(2), save(3)
+    copy = shutil.copyfileobj
+
+    def switch_during_copy(reader, writer):
+        copy(reader, writer)
+        store.apply_cache_settings(second, source.stat().st_size)
+
+    monkeypatch.setattr("shutil.copyfileobj", switch_during_copy)
+    new = save(4)
+    assert new.directory.parent == first / "sakura"
+    assert new.audio_path.exists() and recent.audio_path.exists() and not old.directory.exists()
+    assert all(record.audio_path.exists() for record in untouched)
+    assert store.for_segment("sakura", "0", 0) == untouched[0]
+
+
+def test_characters_sharing_a_directory_have_independent_cache_and_retention(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path, non_favorite_limit=1)
+    first, second = "CON", "_CON"
+    assert store.recordings_for(first) == store.recordings_for(second)
+    audio = _wav(tmp_path / "shared.wav")
+    one = store.commit(audio, character_id=first, history_entry_id="one", provider="test", created_at=_stamp(1))
+    assert not store.has_room(first)
+    assert store.has_room(second)
+    two = store.commit(audio, character_id=second, history_entry_id="two", provider="test", created_at=_stamp(2))
+    assert store.for_segment(first, "one", 0) == one
+    assert store.for_segment(second, "one", 0) is None
+    assert store.cache_snapshot(second).recorded_segments == {("two", 0)}
+    three = store.commit(audio, character_id=first, history_entry_id="three", provider="test", created_at=_stamp(3))
+    assert not one.directory.exists()
+    assert two.audio_path.exists() and three.audio_path.exists()
+    assert not store.diagnostics
+
+
+def test_rescan_applies_byte_budget_per_logical_character_in_existing_directory(tmp_path: Path) -> None:
+    store = VoiceRecordingStore(tmp_path)
+    audio = _wav(tmp_path / "shared.wav")
+    records = [
+        store.commit(audio, character_id=owner, history_entry_id=str(index), provider="test", created_at=_stamp(index))
+        for index, owner in enumerate(("CON", "_CON", "CON", "_CON"))
+    ]
+    reopened = VoiceRecordingStore(tmp_path)
+    size = records[0].byte_length
+    reopened.apply_cache_settings(None, 2 * size)
+    assert reopened.has_room("CON") and reopened.has_room("_CON")
+    reopened.apply_cache_settings(None, size)
+    assert reopened.prune_character("CON") == (records[0].recording_id,)
+    assert records[1].audio_path.exists()
+    assert set(reopened.scan_and_prune()) == set(records[2:])
+    assert not records[1].directory.exists()
+    assert not reopened.diagnostics
+
+
 def test_corrupt_and_future_records_are_isolated_and_not_counted(tmp_path: Path) -> None:
     store = VoiceRecordingStore(tmp_path, non_favorite_limit=1)
     healthy = store.commit(
@@ -116,6 +219,31 @@ def test_corrupt_and_future_records_are_isolated_and_not_counted(tmp_path: Path)
     assert corrupt_dir.exists()
     assert staging.exists()
     assert any(item.recording_id == "record-bad0" for item in store.diagnostics)
+
+
+def test_repeated_scans_report_damage_once_and_sink_failure_does_not_break_commit(tmp_path, caplog):
+    reports = []
+
+    def unavailable(item):
+        reports.append(item)
+        raise OSError("diagnostic sink offline token=private-token")
+
+    store = VoiceRecordingStore(tmp_path, diagnostic_sink=unavailable)
+    audio = _wav(tmp_path / "source.wav")
+    bad = store.commit(audio, character_id="sakura", history_entry_id="bad", provider="test")
+    bad.audio_path.write_bytes(b"invalid audio")
+    healthy = store.commit(audio, character_id="sakura", history_entry_id="good", provider="test")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert all(workers.map(store.has_room, ["sakura"] * 20))
+    assert store.for_segment("sakura", "good", 0) == healthy
+    assert len(store.diagnostics) == len(reports) == 1
+    assert reports[0].recording_id == bad.recording_id and reports[0].reason
+    assert "diagnostic sink offline" in caplog.text and "private-token" not in caplog.text
+
+    (bad.directory / "record.json").write_text('{"schemaVersion": 99}', encoding="utf-8")
+    assert store.scan_and_prune() == (healthy,)
+    assert len(reports) == 2 and store.diagnostics == (reports[1],)
+    assert reports[0].reason != reports[1].reason
 
 
 def test_invalid_wav_is_rejected_without_recording(tmp_path: Path) -> None:

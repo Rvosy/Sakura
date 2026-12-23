@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from app.core.diagnostics import safe_diagnostic_text
 from app.core_host.screen_capture import consume_screen_resource, ScreenResourceRejected
-from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE
+from app.plugins.host_services import caller_identity
 
 HOST_SCREEN_SERVICE = "sakura.host.screen"
 _RESOLUTIONS = {"fullscreen", "720p", "1080p", "2160p"}
@@ -22,13 +22,6 @@ class ScreenHostError(RuntimeError):
     def __init__(self, code: str, diagnostic: str = "") -> None:
         super().__init__(f"{code}: {diagnostic}" if diagnostic else code)
         self.code = code
-
-
-def caller_identity() -> tuple[str, str]:
-    owner, scope = HOST_CALLER.get(), HOST_CALLER_SCOPE.get()
-    if not owner or not scope:
-        raise ScreenHostError("PLUGIN_CALLER_INVALID")
-    return owner, scope
 
 
 @dataclass

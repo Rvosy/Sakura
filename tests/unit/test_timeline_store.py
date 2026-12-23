@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
 from app.core_host.plugin_host_services import HostServiceError, _TimelineHostService
 from app.storage.timeline import (
+    MAX_ID_CHARS,
     NewTimelineEntry,
     TimelineDataError,
     TimelineKind,
@@ -20,7 +25,7 @@ from app.storage.timeline import (
 NOW = "2026-08-26T12:00:00+08:00"
 
 
-@pytest.mark.parametrize("cursor", ["x" * 513, "not base64!", "W10", "bnVsbA"])
+@pytest.mark.parametrize("cursor", ["x" * 4096, "not base64!", "W10", "bnVsbA"])
 def test_cursor_rejects_oversized_or_malformed_format(tmp_path: Path, cursor: str) -> None:
     store = TimelineStore(tmp_path / "timeline.sqlite3")
     store.initialize()
@@ -255,6 +260,65 @@ def test_turn_id_cannot_cross_characters_in_batch_or_existing_rows(tmp_path: Pat
     assert store.read_all("other") == []
 
 
+def test_concurrent_writers_cannot_assign_one_turn_to_two_characters(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    start = Barrier(2)
+
+    def write(character_id):
+        entry = _entry(TimelineKind.HUMAN, {"text": character_id}, character_id=character_id)
+        start.wait()
+        try:
+            store.append(replace(entry, entry_id=character_id))
+        except TimelineDataError as error:
+            assert str(error) == "TIMELINE_TURN_CHARACTER_MISMATCH"
+            return False
+        return True
+
+    characters = ("sakura", "other")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, characters))
+    assert sum(results) == 1
+    assert [bool(store.read_all(character)) for character in characters] == results
+
+
+def test_upgrading_v1_copy_preserves_records_and_existing_cursors(tmp_path: Path) -> None:
+    original = TimelineStore(tmp_path / "original.sqlite3")
+    with sqlite3.connect(original.path) as connection:
+        connection.executescript("""
+            PRAGMA application_id = 321;
+            PRAGMA user_version = 1;
+            CREATE TABLE timeline_entries (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL UNIQUE,
+                turn_id TEXT NOT NULL, character_id TEXT NOT NULL, kind TEXT NOT NULL,
+                origin TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE INDEX timeline_character_seq ON timeline_entries(character_id, seq);
+            CREATE INDEX timeline_character_turn_seq ON timeline_entries(character_id, turn_id, seq);
+            CREATE INDEX timeline_character_time ON timeline_entries(character_id, julianday(created_at), seq);
+        """)
+        connection.executemany(
+            "INSERT INTO timeline_entries VALUES (NULL, ?, ?, 'sakura', 'human', 'chat', ?, ?)",
+            [(name, name, NOW, payload) for name, payload in (
+                ("first", '{"text":"旧问题","extra":1}'), ("broken", "{bad"), ("last", '{"text":"你好"}'),
+            )],
+        )
+        records = connection.execute("SELECT * FROM timeline_entries ORDER BY seq").fetchall()
+    snapshot = original.latest_cursor("sakura")
+    _, before, _, _ = original.read_history_page("sakura", 1)
+    upgraded = TimelineStore(tmp_path / "upgraded.sqlite3")
+    shutil.copyfile(original.path, upgraded.path)
+    upgraded.initialize()
+    upgraded.initialize()
+    with sqlite3.connect(upgraded.path) as connection:
+        assert connection.execute("SELECT * FROM timeline_entries ORDER BY seq").fetchall() == records
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert upgraded.latest_cursor("sakura") == snapshot
+    assert [row.entry_id for row in upgraded.read_history_page("sakura", 1, before_cursor=before)[0]] == ["first"]
+    new = upgraded.append(_entry(TimelineKind.HUMAN, {"text": "新问题"}))
+    assert upgraded.read_since("sakura", snapshot, 10)[0] == [new]
+
+
 def test_activated_store_does_not_recreate_database_deleted_during_runtime(tmp_path: Path) -> None:
     store = TimelineStore(tmp_path / "timeline.sqlite3")
     store.initialize()
@@ -265,6 +329,11 @@ def test_activated_store_does_not_recreate_database_deleted_during_runtime(tmp_p
         store.read_all("sakura")
     with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
         store.append(_entry(TimelineKind.HUMAN, {"text": "again"}))
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.import_records("sakura", [], preview=False)
+    assert store.usage_summary(None, NOW, hourly=True) == {
+        "turns": 0, "messages": 0, "characters": 0, "daily": [], "hourly": [],
+    }
     assert not store.path.exists()
 
 
@@ -277,6 +346,8 @@ def test_activated_store_rejects_database_replaced_with_empty_sqlite(tmp_path: P
         pass
 
     with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.initialize()
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
         store.read_all("sakura")
     with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
         store.append(_entry(TimelineKind.HUMAN, {"text": "again"}))
@@ -284,6 +355,57 @@ def test_activated_store_rejects_database_replaced_with_empty_sqlite(tmp_path: P
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='timeline_entries'"
         ).fetchone() is None
+
+
+def test_foreign_database_version_is_not_read_or_migrated(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    store.append(_entry(TimelineKind.HUMAN, {"text": "旧数据"}))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("PRAGMA user_version = 2")
+    previous = store.path.read_bytes()
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.usage_summary(None, NOW)
+    with pytest.raises(TimelineDataError, match="TIMELINE_NOT_ACTIVATED"):
+        store.initialize()
+    assert store.path.read_bytes() == previous
+
+
+def test_damaged_database_is_preserved_with_original_error(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    previous = b"damaged file contents"
+    store.path.write_bytes(previous)
+    for operation in (store.initialize, lambda: store.usage_summary(None, NOW),
+                      lambda: store.import_records("sakura", [], preview=True)):
+        with pytest.raises(TimelineDataError, match="TIMELINE_DATABASE_INVALID") as error:
+            operation()
+        assert isinstance(error.value.__cause__, sqlite3.DatabaseError)
+        assert store.path.read_bytes() == previous
+
+
+def test_conflict_rolls_back_all_prior_entries_in_batch(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    entry = _entry(TimelineKind.HUMAN, {"text": "已保存"})
+    existing = store.append(entry)
+    cursor = store.latest_cursor("sakura")
+    with pytest.raises(TimelineDataError, match="TIMELINE_ENTRY_CONFLICT") as error:
+        store.append_many([replace(entry, entry_id="pending"), entry])
+    assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
+    assert store.read_all("sakura") == [existing]
+    assert store.latest_cursor("sakura") == cursor
+
+
+def test_import_preview_uses_committed_data_while_writer_is_active(tmp_path):
+    from app.storage.timeline import timeline_record
+
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    record = timeline_record(store.append(_entry(TimelineKind.HUMAN, {"text": "已提交"})))
+    with sqlite3.connect(store.path) as writer:
+        writer.execute("DELETE FROM timeline_entries")
+        assert store.import_records("sakura", [record], preview=True)["identical"] == 1
+    assert not store.read_all("sakura")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows extended path contract")
@@ -327,6 +449,20 @@ def test_cursor_reads_are_character_scoped_and_paginated(tmp_path: Path) -> None
     assert has_more_after is False
     assert final_cursor == store.latest_cursor("sakura") == recent_cursor
     assert [entry.entry_id for entry in recent] == ["entry-1", "entry-2", "entry-3"]
+
+
+@pytest.mark.parametrize("symbol", ["樱", "🌸", "\x01"])
+def test_valid_multibyte_and_escaped_ids_round_trip_in_cursors(tmp_path, symbol):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    identity = symbol * MAX_ID_CHARS
+    message = _entry(TimelineKind.HUMAN, {"text": "消息"}, character_id=identity)
+    first = store.append(message)
+    store.append(replace(message, entry_id=identity))
+    latest = store.latest_cursor(identity)
+    assert store.read_since(identity, latest, 1) == ([], latest, False)
+    _, before, _, _ = store.read_history_page(identity, 1)
+    assert store.read_history_page(identity, 1, before_cursor=before)[0] == [first]
 
 
 def test_context_candidate_read_excludes_expired_observation_turns(
@@ -467,6 +603,63 @@ def test_history_pages_walk_backwards_without_exposing_sequence_numbers(tmp_path
     assert (total, earlier_total, final_total) == (7, 7, 7)
     forward, _before, _after, _total = store.read_history_page("sakura", 3, after_cursor=oldest_after)
     assert [entry.payload["text"] for entry in forward] == ["1", "2", "3"]
+
+
+@pytest.mark.parametrize("forward", [False, True])
+def test_one_way_history_traversal_preserves_only_the_continuation_cursor(tmp_path, forward):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    entry = _entry(TimelineKind.HUMAN, {"text": "消息"})
+    store.append_many([replace(entry, entry_id=str(index)) for index in range(5)])
+    params = {"from_entry_id": "0"} if forward else {}
+    seen = []
+    while True:
+        entries, before, after, total = store.read_history_page("sakura", 2, **params)
+        assert total == 5
+        assert store.read_history_page("sakura", 2, one_way=True, **params) == (
+            entries, None if forward else before, after if forward else None, None,
+        )
+        seen.extend(entries if forward else reversed(entries))
+        cursor = after if forward else before
+        if not cursor:
+            break
+        params = {"after_cursor" if forward else "before_cursor": cursor}
+    assert [entry.entry_id for entry in seen] == list("01234" if forward else "43210")
+
+
+def test_unreadable_legacy_times_remain_reachable_across_pages_and_turns(tmp_path):
+    store = TimelineStore(tmp_path / "timeline.sqlite3")
+    store.initialize()
+    question = _entry(TimelineKind.HUMAN, {"text": "问题"})
+    store.append_many([
+        replace(question, entry_id="oldest"),
+        replace(question, entry_id="other", turn_id="turn-2"),
+        _entry(TimelineKind.ASSISTANT, {"segments": [_segment("回答")]}),
+        replace(question, entry_id="newest", turn_id="turn-3"),
+    ])
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE timeline_entries SET created_at = 'bad' WHERE entry_id IN ('oldest', 'other')")
+
+    latest, previous, _, _ = store.read_history_page("sakura", 2)
+    assert [item.entry_id for item in latest] == ["entry-assistant", "newest"]
+    older, previous, _, _ = store.read_history_page("sakura", 1, before_cursor=previous)
+    assert [item.entry_id for item in older] == ["other"]
+    first, previous, following, _ = store.read_history_page("sakura", 1, before_cursor=previous)
+    assert previous is None and following is not None
+    assert [item.entry_id for item in first] == ["oldest"]
+    forward, _, _, _ = store.read_history_page("sakura", 2, after_cursor=following)
+    assert [item.entry_id for item in forward] == ["other", "entry-assistant"]
+    located, _, _, _ = store.read_history_page("sakura", 1, from_entry_id="oldest")
+    assert located == first
+
+    now = datetime.fromisoformat(NOW)
+    options = dict(category="conversation", observation_since=now, proactive_since=now, limit=1)
+    before = snapshot = None
+    for expected in (["newest"], ["other"], ["oldest", "entry-assistant"]):
+        page = store.read_turn_page("sakura", **options, before_cursor=before, snapshot_cursor=snapshot)
+        assert [[item.entry_id for item in turn] for turn in page.turns] == [expected]
+        before, snapshot = page.next_cursor, page.snapshot_cursor
+    assert before is None
 
 
 @pytest.mark.parametrize("direction", ["before_cursor", "after_cursor"])

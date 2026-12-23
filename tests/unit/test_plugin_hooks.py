@@ -9,7 +9,7 @@ import pytest
 from app.core_host.plugin_hooks import HookHostService
 from app.plugin_sdk.sakura_cancellation import CancellationToken, OperationCancelled
 from app.plugin_sdk.sakura_hooks import HookError
-from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE
+from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE, HostServiceError
 
 
 @pytest.fixture
@@ -46,6 +46,27 @@ def test_hooks_pass_edits_in_order_and_keep_callers_data_detached(hooks):
     assert service.run("example.transform", original, metadata) == {"values": [0, 1, 2]}
     assert original == {"values": [0]}
     assert metadata == {"operationId": "original"}
+
+
+def test_hook_registration_requires_an_instance_and_only_its_owner_can_remove_it(hooks):
+    service, register = hooks
+    registration = register(lambda _: {"patch": {"name": "active"}})
+    caller = HOST_CALLER.set("fixture")
+    scope = HOST_CALLER_SCOPE.set(None)
+    try:
+        with pytest.raises(HostServiceError, match="PLUGIN_CALLER_INVALID"):
+            service.call("register", [{"hook": "example.transform"}, "missing-scope"])
+        HOST_CALLER_SCOPE.set("previous-instance")
+        with pytest.raises(HookError) as caught:
+            service.call("unregister", [registration])
+        assert caught.value.code == "HOOK_OWNER_INVALID"
+        assert service.run("example.transform", {}) == {"name": "active"}
+        HOST_CALLER_SCOPE.set("scope-fixture")
+        assert service.call("unregister", [registration]) == {"removed": True}
+        assert service.run("example.transform", {}) == {}
+    finally:
+        HOST_CALLER_SCOPE.reset(scope)
+        HOST_CALLER.reset(caller)
 
 
 @pytest.mark.parametrize("policy", ["skip", "abort"])

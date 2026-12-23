@@ -12,7 +12,7 @@ from app.core.diagnostics import exception_diagnostics
 from app.core.runtime_log import log_event
 from app.plugin_sdk.sakura_cancellation import check_cancelled
 from app.plugin_sdk.sakura_hooks import HOOK_POINTS, HookError
-from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE, HOST_CALLER_LOG_METADATA
+from app.plugins.host_services import HOST_CALLER, HOST_CALLER_LOG_METADATA, caller_identity
 
 
 @dataclass
@@ -50,7 +50,7 @@ class HookHostService:
             if (not isinstance(name, str) or not name.strip()
                     or not isinstance(order, (int, float)) or policy not in {"skip", "abort"}):
                 raise HookError("HOOK_DESCRIPTOR_INVALID", "钩子名称、顺序或失败策略无效。")
-            owner = (HOST_CALLER.get(), HOST_CALLER_SCOPE.get())
+            owner = caller_identity()
             registration = secrets.token_hex(16)
 
             def register():
@@ -62,12 +62,12 @@ class HookHostService:
         if method == "unregister" and len(args) == 1:
             with self._lock:
                 item = self._registrations.get(args[0])
-                if item is not None and HOST_CALLER.get() not in {None, "sakura.core", item.owner[0]}:
+                if item is not None and HOST_CALLER.get() not in {None, "sakura.core"} and caller_identity() != item.owner:
                     raise HookError("HOOK_OWNER_INVALID", "不能撤销其他插件的钩子。")
                 return {"removed": self._registrations.pop(args[0], None) is not None}
         if method == "run" and len(args) == 3:
             name, envelope, metadata = args
-            owner = (HOST_CALLER.get(), HOST_CALLER_SCOPE.get())
+            owner = caller_identity()
             data = self._unpack(envelope, owner[0], release=False)
 
             def check():

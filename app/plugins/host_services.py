@@ -29,7 +29,25 @@ HOST_TOOLS_SERVICE = "sakura.host.tools"
 HOST_COMPOSER_TOOLS_V0_SERVICE = "sakura.host.ui.composer-tools-v0"
 HOST_TIMELINE_SERVICE = "sakura.host.timeline"
 
+
+class HostServiceError(RuntimeError):
+    def __init__(self, code: str, message: str | None = None, *, field: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+        self.field = field
+
+
+def caller_identity() -> tuple[str, str]:
+    """读取运行时绑定的插件与实例，缺少任一身份时拒绝操作。"""
+    owner, scope = HOST_CALLER.get(), HOST_CALLER_SCOPE.get()
+    if not owner or not scope:
+        raise HostServiceError("PLUGIN_CALLER_INVALID")
+    return owner, scope
+
+
 __all__ = [
+    "HostServiceError",
+    "caller_identity",
     "HOST_ARTIFACTS_SERVICE",
     "HOST_CHARACTER_SERVICE",
     "HOST_COMPOSER_TOOLS_V0_SERVICE",

@@ -114,7 +114,7 @@ class Plugin:
                                    PluginInventory(roots).scan().runtime_specs)
     if tts:
         manager.install_host_service("sakura.host.speech",
-            SimpleNamespace(cache_status=lambda _headroom: {"idleFill": False}), exports=("cache_status",))
+            SimpleNamespace(idle_cache_page=lambda *_: None), exports=("idle_cache_page",))
     manager.install_host_service("sakura.host.logging", SimpleNamespace(emit=lambda *_: {"accepted": True}),
                                  exports=("emit",))
     return manager

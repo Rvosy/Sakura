@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+from app.core.diagnostics import exception_diagnostics
 from app.core.runtime_log import log_event
 from app.storage.paths import StoragePaths
 from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore
@@ -38,7 +39,9 @@ class LifecycleHistory:
 
     def _append(self, character_id: str, event_type: str, text: str) -> None:
         try:
-            self._store.initialize()
+            # 退出时只追加到现有历史，不能在数据库被移走后重新建库。
+            if event_type == "app.started":
+                self._store.initialize()
             self._store.append(NewTimelineEntry(
                 entry_id=uuid4().hex, turn_id=uuid4().hex, character_id=character_id,
                 kind=TimelineKind.SYSTEM, origin="host", created_at=datetime.now().astimezone().isoformat(),
@@ -47,6 +50,6 @@ class LifecycleHistory:
         except Exception as error:
             # A history write must not prevent startup or orderly resource cleanup.
             log_event("Timeline", "桌宠会话记录写入失败", {
-                "event_type": event_type, "error_type": type(error).__name__,
-                "diagnostic": str(error), "reason_code": "LIFECYCLE_HISTORY_WRITE_FAILED",
+                "event_type": event_type,
+                **exception_diagnostics(error, reason_code="LIFECYCLE_HISTORY_WRITE_FAILED", stage="lifecycle"),
             }, severity="error")

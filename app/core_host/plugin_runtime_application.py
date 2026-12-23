@@ -40,6 +40,7 @@ from app.plugins.host_services import (
     HOST_STORAGE_SERVICE,
     HOST_TIMELINE_SERVICE,
     HOST_TOOLS_SERVICE,
+    caller_identity,
 )
 from app.config.settings_service import AppSettingsService
 from app.config.app_version import read_app_version
@@ -208,7 +209,7 @@ class PluginRuntimeApplication:
             commit_scope=commit_scope,
         )
         self._manager.install_host_service(HOST_SPEECH_SERVICE, self.speech,
-            exports=("begin", "poll", "wait", "cancel", "cache_status", "cache_page"))
+            exports=("begin", "poll", "wait", "cancel", "cache_status", "cache_page", "idle_cache_page"))
         self.conversation = ConversationHostService(
             chat_boundary_provider=lambda: self._chat_boundary,
             artifact_resolver=self._host_services.resolve_committed_artifact,
@@ -276,7 +277,6 @@ class PluginRuntimeApplication:
 
     def commit_visual_selection(self, target, commit, *, expected_activity=None):
         """Commit a local preference while the caller and display target are current."""
-        from app.core_host.screen_host import caller_identity
         owner = caller_identity()
         value = self._current_visual_binding()
         if value is None or value[1] is None or {

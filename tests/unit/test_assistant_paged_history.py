@@ -11,7 +11,7 @@ import pytest
 from app.core_host.plugin_artifacts import PluginArtifactStore
 from app.core_host.plugin_host_services import HostServiceError, PluginHostServices, _TimelineHostService
 from app.plugins.host_services import HOST_CALLER, HOST_CALLER_SCOPE
-from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore
+from app.storage.timeline import NewTimelineEntry, TimelineKind, TimelineStore, timeline_record
 from sakura_context import ContextRequest
 from sakura_cancellation import OperationCancelled
 from sakura_assistant.history import PagedHistory
@@ -68,6 +68,31 @@ def select(history, budget):
     )
 
 
+def test_imported_turns_and_late_questions_keep_event_order_in_model_input(tmp_path):
+    earlier = NOW - timedelta(minutes=30)
+    store, _, proxy, frozen = history_for(tmp_path, [
+        entry("today", "today", text="今天"),
+        entry("answer", "pair", kind=TimelineKind.ASSISTANT, text="早上好", created_at=earlier),
+        entry("seen", "screen", kind=TimelineKind.OBSERVATION, origin="host", semantic=True,
+              text="正在看书", created_at=earlier + timedelta(minutes=1)),
+    ])
+    # 回填问题时，原始时间比已在库中的回答早，写入序号却更大。
+    store.import_records("sakura", [
+        timeline_record(entry("question", "pair", text="早安",
+                              created_at=(earlier - timedelta(seconds=1)).astimezone(timezone(timedelta(hours=8))))),
+        timeline_record(entry("yesterday", "yesterday", text="昨天", created_at=NOW - timedelta(days=1))),
+        timeline_record(entry("tie", "tie", text="同一时刻", created_at=NOW)),
+    ], preview=False)
+    assert [item.turn_id for item in select(frozen, 10_000).selected_turns] == ["screen", "today"]
+    history = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    snapshot = select(history, 10_000)
+    assert [item.turn_id for item in snapshot.selected_turns] == ["yesterday", "pair", "screen", "today", "tie"]
+    assert not snapshot.dropped_turns
+    assert [item["content"] for item in history.messages(snapshot) if item["role"] != "system"] == [
+        "昨天", "早安", "早上好", "今天", "同一时刻",
+    ]
+
+
 def test_only_bound_assistant_can_read_frozen_turns_after_character_switch(tmp_path):
     store, _, _, _ = history_for(tmp_path, [entry("private", "turn")])
     binding = {"providerId": "assistant", "scopeId": "current"}
@@ -107,6 +132,157 @@ def test_real_paged_history_replays_cache_and_reads_more_only_for_a_larger_budge
     assert len(messages) == 20
     assert all(message["role"] == "system" and NOW.isoformat() in message["content"] for message in messages[::2])
     assert all(message["role"] == "user" and message["content"] == text for message in messages[1::2])
+
+
+def test_tiny_remainder_stops_paging_but_a_short_older_turn_can_still_fit(tmp_path):
+    _, _, proxy, history = history_for(tmp_path, [
+        entry("short", "short", text="好"),
+        *[entry(str(index), str(index), text="长" * 100) for index in range(48)],
+    ])
+    cost = next(iter(history.source().conversations)).estimated_tokens
+    snapshot = select(history, cost * 8 + 10)
+    assert len(snapshot.selected_turns) == 8 and not snapshot.dropped_turns
+    assert len(proxy.requests) == 1
+    # 预算足以容纳旧短消息时，遇到较长的近期对话仍要继续向前找。
+    assert [turn.turn_id for turn in select(history, 50).selected_turns] == ["short"]
+
+
+def test_budget_lower_bound_uses_only_current_character_and_frozen_history(tmp_path):
+    store, _, proxy, history = history_for(tmp_path, [
+        replace(entry("other", "other", text="a"), character_id="navi"),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(64)],
+    ])
+    store.append(entry("late", "late", text="a"))
+    snapshot = select(history, 60)
+    assert not snapshot.selected_turns
+    assert len(proxy.requests) == 1
+    assert len(select(history, 20_000).selected_turns) == 64
+
+
+@pytest.mark.parametrize("budget", [50, 96, 106, 126])
+def test_short_questions_with_long_replies_do_not_force_full_history_replay(tmp_path, budget):
+    entries = []
+    for index in range(80):
+        turn = str(index)
+        entries.extend([
+            entry("q" + turn, turn, text="好"),
+            entry("a" + turn, turn, kind=TimelineKind.ASSISTANT, text="长" * 100),
+        ])
+    _, _, proxy, history = history_for(tmp_path, entries)
+    assert not select(history, budget).selected_turns
+    assert len(proxy.requests) <= 2
+    # 本轮的工具步骤可能获得更大的预算，之前的判断不能消耗游标。
+    assert len(select(history, 20_000).selected_turns) == 80
+
+
+@pytest.mark.parametrize("text", ["好", "🌸", "abcd", "a🌸", "abc\0def", "你好吗hello"])
+def test_paired_chat_floor_keeps_exact_fit_and_can_resume_with_more_budget(tmp_path, text):
+    entries = []
+    for index in range(80):
+        turn = str(index)
+        entries.extend([
+            entry("q" + turn, turn, text=text),
+            entry("a" + turn, turn, kind=TimelineKind.ASSISTANT, text=text),
+        ])
+    store, _, proxy, full = history_for(tmp_path, entries)
+    cost = next(iter(full.source().conversations)).estimated_tokens
+    proxy.requests.clear()
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert [t.turn_id for t in select(fresh, cost).selected_turns] == ["79"]
+    assert len(proxy.requests) == 1 and "chatByteBudget" not in proxy.requests[0]
+    assert not select(fresh, cost - 1).selected_turns
+    if text in ("好", "🌸", "abcd"):
+        assert len(proxy.requests) <= 2
+    assert [t.turn_id for t in select(fresh, cost).selected_turns] == ["79"]
+    assert len(select(fresh, cost * 80).selected_turns) == 80
+
+
+@pytest.mark.parametrize("kind,origin", [
+    (TimelineKind.SYSTEM, "host"), (TimelineKind.OBSERVATION, "host"),
+    (TimelineKind.OBSERVATION, "scheduled_screen"),
+])
+def test_small_fact_can_still_fit_after_oversized_chats(tmp_path, kind, origin):
+    store, _, proxy, full = history_for(tmp_path, [
+        entry("fact", "fact", kind=kind, origin=origin, text="a", semantic=kind == TimelineKind.OBSERVATION),
+        *[entry(str(i), str(i), text="长" * 300) for i in range(40)],
+    ])
+    fact = select(full, 20_000).selected_turns[0]
+    assert fact.turn_id == "fact"
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert select(fresh, fact.estimated_tokens).selected_turns == (fact,)
+
+
+@pytest.mark.parametrize("payload", [
+    "{bad", '{"text":"旧回复"}', '{"segments":[{"text":"a"},{"text":"b"}]}',
+])
+def test_unusual_reply_keeps_an_older_short_turn_eligible(tmp_path, payload):
+    store, _, proxy, full = history_for(tmp_path, [
+        entry("question", "old", text="a"),
+        entry("answer", "old", kind=TimelineKind.ASSISTANT, text="旧回复"),
+        *[entry(str(i), str(i), text="长" * 200) for i in range(48)],
+    ])
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE timeline_entries SET payload_json=? WHERE entry_id='answer'", (payload,))
+    old = select(full, 20_000).selected_turns[0]
+    assert old.turn_id == "old"
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert select(fresh, old.estimated_tokens).selected_turns == (old,)
+
+
+def test_short_question_without_reply_stays_eligible_after_later_reply(tmp_path):
+    store, _, proxy, history = history_for(tmp_path, [
+        entry("short", "short", text="好"),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(40)],
+    ])
+    store.append(entry("reply", "short", kind=TimelineKind.ASSISTANT, text="长" * 100))
+    assert [item.turn_id for item in select(history, 50).selected_turns] == ["short"]
+    updated = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert not select(updated, 50).selected_turns
+
+
+@pytest.mark.parametrize("text", ["a", "🌸", "ABC中文", "a" * 13])
+def test_short_older_input_still_fits_at_exact_token_cost(tmp_path, text):
+    from sakura_assistant.llm.token_estimation import estimate_message_tokens
+
+    store, _, proxy, history = history_for(tmp_path, [
+        entry("short", "short", text=text),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(20)],
+    ])
+    messages = history.messages(select(history, 20_000))
+    exact = sum(estimate_message_tokens(message) for message in messages[:2])
+    fresh = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert [item.turn_id for item in select(fresh, exact).selected_turns] == ["short"]
+
+
+def test_unusable_legacy_timestamp_does_not_inflate_the_budget_lower_bound(tmp_path):
+    store, _, _, history = history_for(tmp_path, [
+        entry("old", "old", text="a"),
+        *[entry(str(i), str(i), text="长" * 100) for i in range(20)],
+    ])
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE timeline_entries SET created_at='2026-02-30T00:00:00Z' WHERE entry_id='old'")
+    assert [item.turn_id for item in select(history, 25).selected_turns] == ["old"]
+
+
+def test_tool_steps_reuse_estimates_only_for_the_same_model_and_snapshot(tmp_path, monkeypatch):
+    from sakura_assistant.llm import token_estimation
+
+    store, _, proxy, history = history_for(tmp_path, [entry("q", "q", text="继续查一下")])
+    calls = []
+    estimate = token_estimation.estimate_message_tokens
+
+    def measure(message, *, model):
+        if message["content"] == "继续查一下":
+            calls.append(model)
+        return estimate(message, model=model)
+
+    monkeypatch.setattr(token_estimation, "estimate_message_tokens", measure)
+    for model in ("first", "first", "second", "first"):
+        assert next(iter(history.source(model).conversations)).turn_id == "q"
+    assert calls == ["first", "second"]
+    another = PagedHistory(proxy, "sakura", store.latest_cursor("sakura"), NOW)
+    assert next(iter(another.source("first").conversations)).turn_id == "q"
+    assert calls == ["first", "second", "first"]
 
 
 def test_large_complete_turn_returns_every_entry_inline(tmp_path):

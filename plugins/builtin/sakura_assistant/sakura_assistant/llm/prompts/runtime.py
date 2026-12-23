@@ -329,7 +329,7 @@ class ContextPolicy:
 
         if history_source is None:
             turns = list(history_turns)
-            turn_order = {turn.turn_id: index for index, turn in enumerate(turns)}
+            turn_order = {turn.turn_id: (0.0, index) for index, turn in enumerate(turns)}
             conversations = iter(
                 turn for turn in reversed(turns) if turn.category == "conversation"
             )
@@ -340,7 +340,7 @@ class ContextPolicy:
         else:
             if history_source.minimum_turn_tokens < 1:
                 raise ValueError("minimum_turn_tokens must be positive")
-            turn_order: dict[str, int] = {}
+            turn_order = {}
             conversations = iter(history_source.conversations)
             observations = iter(history_source.observations)
             minimum_turn_tokens = history_source.minimum_turn_tokens
@@ -348,7 +348,7 @@ class ContextPolicy:
         def select_turn(turn: ContextTurn) -> None:
             nonlocal remaining_total
             if history_source is not None:
-                turn_order[turn.turn_id] = turn.sequence
+                turn_order[turn.turn_id] = (turn.timestamp, turn.sequence)
             if turn.estimated_tokens <= remaining_total:
                 selected_turns.append(
                     ContextTurnDecision(
@@ -376,6 +376,8 @@ class ContextPolicy:
             # Do not pull the next page merely to discover that no turn can fit.
             # A turn that is too large never ends the search by itself.
             while remaining_total >= minimum_turn_tokens and (count is None or checked < count):
+                if history_source and history_source.can_fit_turn and not history_source.can_fit_turn(remaining_total):
+                    break
                 turn = next(iterator, None)
                 if turn is None:
                     break
@@ -401,8 +403,8 @@ class ContextPolicy:
 
         # Projection diagnostics may be produced lazily while pages are read.
         dropped_turns.extend(projected_drops)
-        selected_turns.sort(key=lambda decision: turn_order.get(decision.turn_id, -1))
-        dropped_turns.sort(key=lambda decision: turn_order.get(decision.turn_id, -1))
+        selected_turns.sort(key=lambda decision: turn_order[decision.turn_id])
+        dropped_turns.sort(key=lambda decision: turn_order.get(decision.turn_id, (float("-inf"), -1)))
 
         return ContextSnapshot(
             request=request,

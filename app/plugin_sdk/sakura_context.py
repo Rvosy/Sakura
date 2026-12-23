@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 
 @dataclass(frozen=True)
@@ -92,23 +92,27 @@ class ContextFragmentDecision:
 
 @dataclass(frozen=True)
 class ContextTurn:
+    """按轮首的时间戳合并各类历史，同一时刻按写入序号排序。"""
+
     turn_id: str
     estimated_tokens: int
     category: Literal["conversation", "observation"] = "conversation"
     sequence: int = 0
+    timestamp: float = 0.0
 
 
 @dataclass(frozen=True)
 class ContextHistorySource:
-    """Independent newest-first streams, read only as the budget permits.
+    """各类历史分别从新向旧按需读取。
 
-    ``minimum_turn_tokens`` must be a lower bound for every valid projected
-    turn. The default also supports callers without message-envelope estimates.
+    minimum_turn_tokens 是所有有效轮次的 Token 下限。可选的 can_fit_turn
+    在取下一轮之前接收剩余预算，只有确定没有轮次能放下时才返回 False。
     """
 
     conversations: Iterable[ContextTurn] = ()
     observations: Iterable[ContextTurn] = ()
     minimum_turn_tokens: int = 1
+    can_fit_turn: Callable[[int], bool] | None = None
 
 
 @dataclass(frozen=True)

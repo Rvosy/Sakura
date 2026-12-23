@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.runtime_log import diagnostic_attributes, log_event
-from app.core_host.screen_host import caller_identity
+from app.plugins.host_services import caller_identity
 
 
 class ConversationHostError(RuntimeError):

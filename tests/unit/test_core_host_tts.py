@@ -1000,8 +1000,9 @@ def test_replacement_tts_service_failure_is_exposed_by_synthesis_start(
     boundary.close()
 
 
-def test_authorized_plugin_artifact_is_committed_by_core_before_playback(
-    tmp_path: Path,
+@pytest.mark.parametrize("valid", [True, False])
+def test_authorized_plugin_artifact_is_released_after_recording_or_rejection(
+    tmp_path: Path, valid: bool,
 ) -> None:
     from app.core_host.plugin_artifacts import PluginArtifactStore
 
@@ -1016,8 +1017,17 @@ def test_authorized_plugin_artifact_is_committed_by_core_before_playback(
         allocated["artifactId"],
     )
     committed["durationMs"] = 100
+    if not valid:
+        committed["mediaType"] = "application/octet-stream"
 
     class Worker:
+        def call_service(self, key, method, request):
+            if method == "begin":
+                return {"state": "running", "requestId": request["requestId"], "providerId": "com.example.tts-provider"}
+            assert method == "wait"
+            return {"state": "succeeded", "requestId": request, "providerId": "com.example.tts-provider",
+                    "artifact": committed}
+
         def resolve_committed_artifact(self, artifact_id: str):
             return store.resolve_committed_by_id(artifact_id)
 
@@ -1041,27 +1051,25 @@ def test_authorized_plugin_artifact_is_committed_by_core_before_playback(
         character_id="sakura",
         history_entry_id="entry-plugin",
     )
-    authorization = boundary._segments[("operation-plugin", 0)]
+    result = boundary.handle(_request(
+        "tts.synthesis.start", {"operationId": "operation-plugin", "segmentIndex": 0},
+    ))
+    assert store.count == 0
+    assert not Path(allocated["path"]).exists()
+    if not valid:
+        assert result["error"]["code"] == "AUDIO_RECORDING_INVALID"
+        assert boundary._recordings.scan_and_prune() == ()
+        boundary.close()
+        return
 
-    descriptor, recording = boundary._consume_plugin_audio_artifact(
-        committed,
-        authorization,
-        provider="com.example.tts-provider",
-    )
-
-    assert set(descriptor) == {
-        "opaqueId",
-        "recordingId",
-        "mediaType",
-        "byteLength",
-    }
-    assert descriptor["recordingId"] == recording.recording_id
+    descriptor = result["payload"]
+    assert set(descriptor) == {"opaqueId", "recordingId", "mediaType", "byteLength", "segmentIndex"}
+    recording = boundary._recordings.get(descriptor["recordingId"])
+    assert recording is not None
     metadata_path = recording.directory / "record.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     assert metadata["historyEntryId"] == "entry-plugin"
     assert metadata["provider"] == "com.example.tts-provider"
-    assert store.count == 0
-    assert not Path(allocated["path"]).exists()
     boundary.close()
 
 
@@ -2032,14 +2040,14 @@ def test_cancel_is_rejected_after_synthesis_enters_recording_commit(tmp_path: Pa
     )
     commit_started = threading.Event()
     release_commit = threading.Event()
-    real_consume = boundary._consume_plugin_audio_artifact
+    real_commit = boundary._recordings.commit
 
-    def paused_consume(*args, **kwargs):
+    def paused_commit(*args, **kwargs):
         commit_started.set()
         assert release_commit.wait(1)
-        return real_consume(*args, **kwargs)
+        return real_commit(*args, **kwargs)
 
-    boundary._consume_plugin_audio_artifact = paused_consume  # type: ignore[method-assign]
+    boundary._recordings.commit = paused_commit  # type: ignore[method-assign]
     result: dict[str, object] = {}
     thread = threading.Thread(
         target=lambda: result.update(

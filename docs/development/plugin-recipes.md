@@ -101,7 +101,9 @@ Responses 适配可复用 [`sakura_openai_responses`](../../app/plugin_sdk/sakur
 }
 ```
 
-`sakura.host.timeline.read_turn_page(request)` 只向当前绑定的 Assistant 实例提供完整轮次。request 包含 `category/observationSince/proactiveSince`。省略 `characterId` 时使用当前角色，`limit` 默认为 16。后续页沿用首次返回的 `snapshotCursor`，并传入 `beforeCursor`。`observationSince` 与 `proactiveSince` 使用 ISO 日期时间字符串；category 为 `conversation/observation/proactive`。返回 `turns/nextCursor/snapshotCursor`，完整轮次直接包含在 turns 中。一次聊天固定历史快照，分页不混入后来的消息。
+`sakura.host.timeline.read_turn_page(request)` 只向当前绑定的 Assistant 实例提供完整轮次。request 包含 `category/observationSince/proactiveSince`。省略 `characterId` 时使用当前角色，`limit` 默认为 16。后续页沿用首次返回的 `snapshotCursor`，并传入 `beforeCursor`。`observationSince` 与 `proactiveSince` 使用 ISO 日期时间字符串，category 为 `conversation/observation/proactive`。返回 `turns/nextCursor/snapshotCursor`，完整轮次直接包含在 turns 中。一次聊天固定历史快照，分页不混入后来的消息。
+
+`conversation` 页可返回 `minChatBytes`，表示快照内包含用户发言的轮次中，正文与时间合计的 UTF-8 字节数下限。零或缺省表示无法确定。继续翻页时可传入非负整数 `chatByteBudget`，让宿主对可能放得下的短问题连同回复一起检查。若范围内的候选都有可用时间和单段回复，`minPairSizes` 提供问题与回复各自的时间字节数下限、正文的 ASCII 和非 ASCII 字符数下限。该结果只适用于不超过本次字节预算的查询。两项估算均不改变页面内容和游标。Assistant 自行估算消息格式、系统事实、观察与模型 Token。
 
 可选上下文失败是否跳过由其已声明策略决定；取消不能变成空回复成功，也不暗中换回另一套 Assistant。参考[默认 Assistant](../../plugins/builtin/sakura_assistant/plugin.py)。
 
@@ -168,6 +170,8 @@ ASR poll 返回 running、succeeded（text/language）、failed（errorCode/diag
 需要回复录音时使用 `sakura.host.speech.begin(character_id, history_entry_id, segment_index, options=None)` 取得 jobId，调用 wait(jobId) 等待完成，也可调用 cancel(jobId) 取消或 poll(jobId) 查询。poll 返回 `status: running` 或 `status: completed` 与 result。result 含 `recordingId/characterId/historyEntryId/segmentIndex`，仅在 `exportAudio` 为 true 时附带 artifact，默认导出。它读取已经保存的历史段落，不接受任意待合成文本，也不触发桌面播放。Artifact 是导出副本，接收者读完 release_received，不删除历史原录音。
 
 后台补全可以传 `{background: true, exportAudio: false}`。`cache_status(headroom=0)` 返回当前角色、idleFill/busy/hasRoom/latestCursor；`cache_page(character_id, before_cursor, limit)` 返回 entries/nextCursor/hasMore，各段标明 hasText/suppressed/recorded。消费者按需要补全，不重新合成已有录音。
+
+后台轮询用 `idle_cache_page(latest_cursor, before_cursor, limit, headroom=0)`。首次查询传两个 `None`，后续传上次的 latestCursor 和要读取的分页游标。关闭补齐、前台繁忙、缓存不足或没有可读历史时返回 `None`。可补齐时返回当前 characterId、latestCursor 和同格式的分页结果。切换角色、替换数据库或新增记录后，宿主从最新一页重新读取。
 
 ## 主动互动、截图和表现
 

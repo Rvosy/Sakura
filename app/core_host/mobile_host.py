@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core_host.conversation_host import ConversationHostService
-from app.core_host.screen_host import caller_identity
+from app.plugins.host_services import caller_identity
 from app.storage.paths import StoragePaths
 from app.storage.timeline import TimelineKind, TimelineStore
 

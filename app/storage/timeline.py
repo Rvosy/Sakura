@@ -7,12 +7,14 @@ import math
 import re
 import secrets
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
+
+from app.plugin_sdk.sakura_data_transfer import plan_merge, sqlite_file_uri
 
 
 MAX_ID_CHARS = 128
@@ -21,7 +23,6 @@ MAX_TEXT_CHARS = 64 * 1024
 MAX_PAYLOAD_BYTES = 256 * 1024
 MAX_TIMELINE_READ = 500
 _CURSOR_VERSION = 2
-_MAX_CURSOR_CHARS = 512
 
 ALLOWED_ORIGINS = {
     "chat",
@@ -81,6 +82,8 @@ class TimelineTurnPage:
     turns: tuple[tuple[TimelineEntry, ...], ...]
     next_cursor: str | None
     snapshot_cursor: str
+    min_chat_bytes: int | None = None
+    min_pair_sizes: dict[str, int] | None = None
 
 
 class TimelineStore:
@@ -92,30 +95,24 @@ class TimelineStore:
     def initialize(self) -> None:
         """Create a fresh Runtime v2 Timeline or validate the existing one."""
 
-        if self.path.exists():
-            self.assert_activated()
-            with self._connect_existing() as connection:
-                connection.execute("CREATE INDEX IF NOT EXISTS timeline_character_time "
-                                   "ON timeline_entries(character_id, julianday(created_at), seq)")
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with self._connect() as connection:
-                _create_schema(connection)
-                if int(connection.execute("PRAGMA application_id").fetchone()[0]) == 0:
-                    connection.execute(
-                        f"PRAGMA application_id = {secrets.randbelow(0x7FFFFFFE) + 1}"
-                    )
-                connection.execute("PRAGMA user_version = 1")
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction("initialize") as (connection, _):
+            # 轮次归属检查只有 turn_id，按角色读整轮时两个字段都已知。
+            connection.execute("DROP INDEX IF EXISTS timeline_character_turn_seq")
+            connection.execute("CREATE INDEX IF NOT EXISTS timeline_turn_character_seq "
+                               "ON timeline_entries(turn_id, character_id, seq)")
+            connection.execute("DROP INDEX IF EXISTS timeline_character_time")
+            connection.execute("CREATE INDEX IF NOT EXISTS timeline_character_order "
+                               f"ON timeline_entries(character_id, {_time_key()}, seq)")
+            connection.execute(f"""CREATE INDEX IF NOT EXISTS timeline_human_size
+                ON timeline_entries(character_id, {_HUMAN_SIZE}, seq)
+                WHERE kind = 'human'""")
 
     def usage_summary(self, start: str | None, end: str, *, hourly: bool = False) -> dict:
         """按用户发起的轮次计数，回复分段和工具调用不增加对话轮数。"""
         if not self.path.exists():
             return {"turns": 0, "messages": 0, "characters": 0, "daily": [], **({"hourly": []} if hourly else {})}
         bucket = "strftime('%Y-%m-%dT%H:00:00', first_at, 'localtime')" if hourly else "date(first_at, 'localtime')"
-        with self._connect_existing() as connection:
+        with self._transaction() as (connection, _):
             rows = connection.execute(f"""
                 SELECT {bucket}, character_id, COUNT(*), SUM(messages)
                 FROM (
@@ -141,25 +138,26 @@ class TimelineStore:
         return self.append_many([entry])[0]
 
     def import_records(self, character_id: str, records: list[dict], *, preview: bool) -> dict:
-        from app.plugin_sdk.sakura_data_transfer import plan_merge
-
-        entries = [NewTimelineEntry(character_id=character_id, **{
-            **record, "kind": TimelineKind(record["kind"]),
-        }) for record in records]
-        for entry in entries:
+        entries = {}
+        for record in records:
+            entry = NewTimelineEntry(character_id=character_id, **{
+                **record, "kind": TimelineKind(record["kind"]),
+            })
             _validated_row(entry)
-        with self._connect_existing() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            entries.setdefault(entry.entry_id, entry)
+        with self._transaction("read" if preview else "write") as (connection, _):
+            # entry_id 全库唯一。只比对文件中出现的记录，不读取其他角色的正文。
             existing = []
             for row in connection.execute(
-                "SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json "
-                "FROM timeline_entries WHERE character_id = ?", (character_id,),
+                """SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at,
+                          CASE WHEN character_id = ? THEN payload_json END
+                   FROM timeline_entries WHERE entry_id IN (SELECT value FROM json_each(?))""",
+                (character_id, json.dumps(list(entries), ensure_ascii=False)),
             ):
-                entry = _entry_from_row(row, archive=True)
+                entry = _entry_from_row(row, archive=True) if row[3] == character_id else None
                 existing.append(timeline_record(entry) if entry is not None else {"entry_id": row[1]})
             additions, counts = plan_merge(records, existing, key="entry_id")
-            added_ids = {item["entry_id"] for item in additions}
-            pending = [entry for entry in entries if entry.entry_id in added_ids]
+            pending = [entries[item["entry_id"]] for item in additions]
             _assert_turn_ownership(connection, pending)
             if not preview:
                 for item in additions:
@@ -175,122 +173,99 @@ class TimelineStore:
         if not entries:
             return []
         encoded = [_validated_row(entry) for entry in entries]
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
-                _assert_turn_ownership(connection, entries)
-                rows: list[TimelineEntry] = []
-                for entry, payload_json in encoded:
-                    cursor = connection.execute(
-                        """
-                        INSERT INTO timeline_entries (
-                            entry_id, turn_id, character_id, kind, origin,
-                            created_at, payload_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            entry.entry_id,
-                            entry.turn_id,
-                            entry.character_id,
-                            entry.kind.value,
-                            entry.origin,
-                            entry.created_at,
-                            payload_json,
-                        ),
+        with self._transaction("write") as (connection, _):
+            _assert_turn_ownership(connection, entries)
+            rows: list[TimelineEntry] = []
+            for entry, payload_json in encoded:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO timeline_entries (
+                        entry_id, turn_id, character_id, kind, origin,
+                        created_at, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entry.entry_id,
+                        entry.turn_id,
+                        entry.character_id,
+                        entry.kind.value,
+                        entry.origin,
+                        entry.created_at,
+                        payload_json,
+                    ),
+                )
+                rows.append(
+                    TimelineEntry(
+                        seq=int(cursor.lastrowid),
+                        entry_id=entry.entry_id,
+                        turn_id=entry.turn_id,
+                        character_id=entry.character_id,
+                        kind=entry.kind,
+                        origin=entry.origin,
+                        created_at=entry.created_at,
+                        payload=dict(entry.payload),
                     )
-                    rows.append(
-                        TimelineEntry(
-                            seq=int(cursor.lastrowid),
-                            entry_id=entry.entry_id,
-                            turn_id=entry.turn_id,
-                            character_id=entry.character_id,
-                            kind=entry.kind,
-                            origin=entry.origin,
-                            created_at=entry.created_at,
-                            payload=dict(entry.payload),
-                        )
-                    )
-                return rows
-        except sqlite3.IntegrityError as exc:
-            raise TimelineDataError("TIMELINE_ENTRY_CONFLICT") from exc
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+                )
+            return rows
 
     def get_entry(self, character_id: str, entry_id: str) -> TimelineEntry | None:
         """Read one committed entry within its character boundary."""
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
         _bounded_text("entry_id", entry_id, MAX_ID_CHARS)
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
-                row = connection.execute(
-                    """SELECT seq, entry_id, turn_id, character_id, kind, origin,
-                              created_at, payload_json
-                       FROM timeline_entries WHERE character_id = ? AND entry_id = ?""",
-                    (character_id, entry_id),
-                ).fetchone()
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction() as (connection, _):
+            row = connection.execute(
+                """SELECT seq, entry_id, turn_id, character_id, kind, origin,
+                          created_at, payload_json
+                   FROM timeline_entries WHERE character_id = ? AND entry_id = ?""",
+                (character_id, entry_id),
+            ).fetchone()
         return _entry_from_row(row) if row is not None else None
 
     def date_range(self, character_id: str) -> tuple[str | None, str | None]:
         """按导出使用的记录日期，读取当前角色的起止范围。"""
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
-                row = connection.execute(
-                    """SELECT MIN(substr(created_at, 1, 10)), MAX(substr(created_at, 1, 10))
-                       FROM timeline_entries WHERE character_id = ?""",
-                    (character_id,),
-                ).fetchone()
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction() as (connection, _):
+            row = connection.execute(
+                """SELECT MIN(substr(created_at, 1, 10)), MAX(substr(created_at, 1, 10))
+                   FROM timeline_entries WHERE character_id = ?""",
+                (character_id,),
+            ).fetchone()
         return row[0], row[1]
 
     def record_dates(self, character_id: str, start_date: str, end_date: str) -> list[str]:
         """读取日历范围内有记录的本地日期，不加载记录正文。"""
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
-                rows = connection.execute(
-                    """SELECT DISTINCT date(created_at, 'localtime') AS day
-                       FROM timeline_entries
-                       WHERE character_id = ? AND day BETWEEN ? AND ?
-                       ORDER BY day""",
-                    (character_id, start_date, end_date),
-                ).fetchall()
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction() as (connection, _):
+            # 时间索引是 UTC，两端各覆盖相邻一天，再按本机日期精确筛选，兼容夏令时切换。
+            rows = connection.execute(
+                f"""SELECT DISTINCT date(created_at, 'localtime') AS day
+                   FROM timeline_entries
+                   WHERE character_id = :character
+                     AND {_time_key()} >= julianday(:start) - 1
+                     AND {_time_key()} < julianday(:end) + 2
+                     AND day BETWEEN :start AND :end
+                   ORDER BY day""",
+                {"character": character_id, "start": start_date, "end": end_date},
+            ).fetchall()
         return [row[0] for row in rows]
 
-    def read_all(self, character_id: str) -> list[TimelineEntry]:
+    def read_all(
+        self, character_id: str, *, start_date: str | None = None, end_date: str | None = None,
+    ) -> list[TimelineEntry]:
+        """按写入顺序读取记录。导出范围沿用记录原始时区的日期。"""
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
-                rows = connection.execute(
-                    """
-                    SELECT seq, entry_id, turn_id, character_id, kind, origin,
-                           created_at, payload_json
-                    FROM timeline_entries
-                    WHERE character_id = ?
-                    ORDER BY seq
-                    """,
-                    (character_id,),
-                ).fetchall()
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction() as (connection, _):
+            rows = connection.execute(
+                """
+                SELECT seq, entry_id, turn_id, character_id, kind, origin,
+                       created_at, payload_json
+                FROM timeline_entries
+                WHERE character_id = :character
+                  AND (:start IS NULL OR substr(created_at, 1, 10) >= :start)
+                  AND (:end IS NULL OR substr(created_at, 1, 10) <= :end)
+                ORDER BY seq
+                """,
+                {"character": character_id, "start": start_date or None, "end": end_date or None},
+            ).fetchall()
         return [entry for row in rows if (entry := _entry_from_row(row)) is not None]
 
     def read_turn_page(
@@ -304,6 +279,7 @@ class TimelineStore:
         before_cursor: str | None = None,
         snapshot_cursor: str | None = None,
         max_bytes: int | None = None,
+        chat_byte_budget: int | None = None,
     ) -> TimelineTurnPage:
         """Read complete context candidate turns without decoding older payloads.
 
@@ -316,137 +292,63 @@ class TimelineStore:
         _validated_limit(limit)
         if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
             raise TimelineDataError("TIMELINE_LIMIT_INVALID")
+        if chat_byte_budget is not None and (type(chat_byte_budget) is not int or chat_byte_budget < 0):
+            raise TimelineDataError("TIMELINE_LIMIT_INVALID")
         if category not in {"conversation", "observation", "proactive"}:
             raise TimelineDataError("TIMELINE_CATEGORY_INVALID")
         observation_text = _aware_iso_datetime("observation_since", observation_since)
         proactive_text = _aware_iso_datetime("proactive_since", proactive_since)
         if before_cursor is not None and snapshot_cursor is None:
             raise TimelineDataError("TIMELINE_CURSOR_INVALID")
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                # Keep cursor validation, candidate selection and payload reading
-                # in one SQLite read snapshot, including concurrent appends.
-                connection.execute("BEGIN")
-                lineage = _assert_activated_connection(connection)
-
-                def cursor_seq(cursor: str) -> int:
-                    seq, entry_id = _decode_cursor(cursor, character_id, lineage)
-                    if seq:
-                        row = connection.execute(
-                            "SELECT entry_id, character_id FROM timeline_entries WHERE seq = ?",
-                            (seq,),
-                        ).fetchone()
-                        if row is None or row != (entry_id, character_id):
-                            raise TimelineDataError("TIMELINE_CURSOR_INVALID")
-                    return seq
-
-                if snapshot_cursor is None:
-                    latest = connection.execute(
-                        "SELECT seq, entry_id FROM timeline_entries "
-                        "WHERE character_id = ? ORDER BY seq DESC LIMIT 1",
-                        (character_id,),
-                    ).fetchone()
-                    high_water = int(latest[0]) if latest else 0
-                    snapshot_cursor = _encode_cursor(
-                        character_id, lineage, high_water, str(latest[1]) if latest else "",
-                    )
-                else:
-                    high_water = cursor_seq(snapshot_cursor)
-                before_seq = cursor_seq(before_cursor) if before_cursor is not None else None
-                if before_seq is not None and not 0 < before_seq <= high_water:
+        with self._transaction() as (connection, lineage):
+            if snapshot_cursor is None:
+                high_water, snapshot_cursor = _latest_snapshot(connection, character_id, lineage)
+            else:
+                high_water, _ = _cursor_position(connection, snapshot_cursor, character_id, lineage)
+            before = None
+            if before_cursor is not None:
+                before = _cursor_position(connection, before_cursor, character_id, lineage)
+                if not 0 < before[0] <= high_water:
                     raise TimelineDataError("TIMELINE_CURSOR_INVALID")
-
-                human_exists = """EXISTS (
-                    SELECT 1 FROM timeline_entries AS human
-                    WHERE human.character_id = :character
-                      AND human.turn_id = head.turn_id
-                      AND human.seq <= :snapshot AND human.kind = 'human'
-                )"""
-                # Lifecycle facts are standalone system turns, not human input.
-                eligibility = f"({human_exists} OR head.kind = 'system')"
-                if category != "conversation":
-                    kind, origin, cutoff = (
-                        ("observation", "scheduled_screen", observation_text)
-                        if category == "observation"
-                        else ("assistant", "proactive", proactive_text)
-                    )
-                    origin_filter = "candidate.origin = :origin"
-                    if category == "observation":
-                        origin_filter = """(candidate.origin = :origin OR (
-                            candidate.origin = 'host' AND json_valid(candidate.payload_json)
-                            AND json_type(candidate.payload_json, '$.sourcePluginId') = 'text'
-                            AND length(json_extract(candidate.payload_json, '$.sourcePluginId')) > 0
-                            AND json_type(candidate.payload_json, '$.visual.imageCount') = 'integer'
-                            AND json_extract(candidate.payload_json, '$.visual.imageCount') > 0
-                            AND json_extract(candidate.payload_json, '$.visual.analysisStatus') = 'succeeded'
-                        ))"""
-                    eligibility = f"""NOT {human_exists} AND EXISTS (
-                        SELECT 1 FROM timeline_entries AS candidate
-                        WHERE candidate.character_id = :character
-                          AND candidate.turn_id = head.turn_id
-                          AND candidate.seq <= :snapshot
-                          AND candidate.kind = :kind AND {origin_filter}
-                          AND julianday(candidate.created_at) >= julianday(:cutoff)
-                    )"""
-                else:
-                    kind, origin, cutoff = "human", "chat", ""
-                candidates = connection.execute(
-                    f"""
-                    SELECT head.turn_id, head.seq, head.entry_id
-                    FROM timeline_entries AS head
-                    WHERE head.character_id = :character
-                      AND head.seq <= :snapshot
-                      AND (:before IS NULL OR (julianday(head.created_at), head.seq) <
-                          (SELECT julianday(created_at), seq FROM timeline_entries WHERE seq = :before))
-                      AND NOT EXISTS (
-                          SELECT 1 FROM timeline_entries AS earlier
-                          WHERE earlier.character_id = :character
-                            AND earlier.turn_id = head.turn_id AND earlier.seq <= :snapshot
-                            AND (julianday(earlier.created_at), earlier.seq) < (julianday(head.created_at), head.seq)
-                      )
-                      AND {eligibility}
-                    ORDER BY julianday(head.created_at) DESC, head.seq DESC
-                    """,
-                    {"character": character_id, "snapshot": high_water,
-                     "before": before_seq,
-                     "kind": kind, "origin": origin, "cutoff": cutoff},
-                )
-                turns: list[tuple[TimelineEntry, ...]] = []
-                used_bytes = 0
-                next_cursor = None
-                last_head = None
-                for turn_id, seq, entry_id in candidates:
-                    if len(turns) == limit:
-                        next_cursor = _encode_cursor(character_id, lineage, *last_head)
-                        break
-                    turn = []
-                    turn_bytes = 0
-                    for row in connection.execute(
-                        """SELECT seq, entry_id, turn_id, character_id, kind, origin,
-                                  created_at, payload_json
-                           FROM timeline_entries
-                           WHERE character_id = ? AND turn_id = ? AND seq <= ?
-                           ORDER BY julianday(created_at), seq""",
-                        (character_id, turn_id, high_water),
-                    ):
-                        entry = _entry_from_row(row)
-                        if entry is not None:
-                            turn.append(entry)
-                            if max_bytes is not None:
-                                turn_bytes += _timeline_transfer_bytes(row[-1])
-                    if not turn:
-                        continue
-                    if turns and max_bytes is not None and used_bytes + turn_bytes > max_bytes:
-                        next_cursor = _encode_cursor(character_id, lineage, *last_head)
-                        break
-                    last_head = (seq, entry_id)
-                    turns.append(tuple(turn))
-                    used_bytes += turn_bytes
-                return TimelineTurnPage(tuple(turns), next_cursor, snapshot_cursor)
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+            candidates = _turn_heads(
+                connection, character_id, high_water, before, category,
+                observation_text if category == "observation" else proactive_text,
+            )
+            turns: list[tuple[TimelineEntry, ...]] = []
+            used_bytes = 0
+            next_cursor = None
+            last_head = None
+            for turn_id, seq, entry_id in candidates:
+                if len(turns) == limit:
+                    next_cursor = _encode_cursor(character_id, lineage, *last_head)
+                    break
+                turn = []
+                turn_bytes = 0
+                for row in connection.execute(
+                    f"""SELECT seq, entry_id, turn_id, character_id, kind, origin,
+                              created_at, payload_json
+                       FROM timeline_entries
+                       WHERE character_id = ? AND turn_id = ? AND seq <= ?
+                       ORDER BY {_time_key()}, seq""",
+                    (character_id, turn_id, high_water),
+                ):
+                    entry = _entry_from_row(row)
+                    if entry is not None:
+                        turn.append(entry)
+                        if max_bytes is not None:
+                            turn_bytes += _timeline_transfer_bytes(row[-1])
+                if not turn:
+                    continue
+                if turns and max_bytes is not None and used_bytes + turn_bytes > max_bytes:
+                    next_cursor = _encode_cursor(character_id, lineage, *last_head)
+                    break
+                last_head = (seq, entry_id)
+                turns.append(tuple(turn))
+                used_bytes += turn_bytes
+            minimum = pair_sizes = None
+            if category == "conversation" and next_cursor and (before is None or chat_byte_budget is not None):
+                minimum, pair_sizes = _chat_size_floor(connection, character_id, high_water, chat_byte_budget)
+            return TimelineTurnPage(tuple(turns), next_cursor, snapshot_cursor, minimum, pair_sizes)
 
     def read_context_candidates(
         self,
@@ -471,82 +373,51 @@ class TimelineStore:
             "proactive_since",
             proactive_since,
         )
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
-                rows = connection.execute(
-                    """
-                    WITH eligible_turns(turn_id) AS (
-                        SELECT turn_id
-                        FROM timeline_entries
-                        WHERE character_id = ? AND kind IN ('human', 'system')
-                        UNION
-                        SELECT turn_id
-                        FROM timeline_entries
-                        WHERE character_id = ?
-                          AND kind = 'observation'
-                          AND (origin = 'scheduled_screen' OR (
-                            origin = 'host' AND json_valid(payload_json)
-                            AND json_type(payload_json, '$.sourcePluginId') = 'text'
-                            AND length(json_extract(payload_json, '$.sourcePluginId')) > 0
-                            AND json_type(payload_json, '$.visual.imageCount') = 'integer'
-                            AND json_extract(payload_json, '$.visual.imageCount') > 0
-                            AND json_extract(payload_json, '$.visual.analysisStatus') = 'succeeded'
-                          ))
-                          AND julianday(created_at) >= julianday(?)
-                        UNION
-                        SELECT turn_id
-                        FROM timeline_entries
-                        WHERE character_id = ?
-                          AND kind = 'assistant'
-                          AND origin = 'proactive'
-                          AND julianday(created_at) >= julianday(?)
-                    )
-                    SELECT entry.seq, entry.entry_id, entry.turn_id,
-                           entry.character_id, entry.kind, entry.origin,
-                           entry.created_at, entry.payload_json
-                    FROM timeline_entries AS entry
-                    JOIN eligible_turns USING (turn_id)
-                    WHERE entry.character_id = ?
-                    ORDER BY julianday(entry.created_at), entry.seq
-                    """,
-                    (
-                        character_id,
-                        character_id,
-                        observation_since_text,
-                        character_id,
-                        proactive_since_text,
-                        character_id,
-                    ),
-                ).fetchall()
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction() as (connection, _):
+            rows = connection.execute(
+                f"""
+                WITH eligible_turns(turn_id) AS (
+                    SELECT turn_id
+                    FROM timeline_entries
+                    WHERE character_id = ? AND kind IN ('human', 'system')
+                    UNION
+                    SELECT turn_id
+                    FROM timeline_entries
+                    WHERE character_id = ?
+                      AND {_OBSERVATION_FILTER}
+                      AND {_time_key()} >= julianday(?)
+                    UNION
+                    SELECT turn_id
+                    FROM timeline_entries
+                    WHERE character_id = ?
+                      AND kind = 'assistant'
+                      AND origin = 'proactive'
+                      AND {_time_key()} >= julianday(?)
+                )
+                SELECT entry.seq, entry.entry_id, entry.turn_id,
+                       entry.character_id, entry.kind, entry.origin,
+                       entry.created_at, entry.payload_json
+                FROM timeline_entries AS entry
+                JOIN eligible_turns USING (turn_id)
+                WHERE entry.character_id = ?
+                ORDER BY {_time_key("entry.created_at")}, entry.seq
+                """,
+                (
+                    character_id,
+                    character_id,
+                    observation_since_text,
+                    character_id,
+                    proactive_since_text,
+                    character_id,
+                ),
+            ).fetchall()
         return [entry for row in rows if (entry := _entry_from_row(row)) is not None]
 
     def latest_cursor(self, character_id: str) -> str:
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                lineage = _assert_activated_connection(connection)
-                row = connection.execute(
-                    """
-                    SELECT seq, entry_id
-                    FROM timeline_entries
-                    WHERE character_id = ?
-                    ORDER BY seq DESC
-                    LIMIT 1
-                    """,
-                    (character_id,),
-                ).fetchone()
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
-        if row is None:
-            return _encode_cursor(character_id, lineage, 0, "")
-        return _encode_cursor(character_id, lineage, int(row[0]), str(row[1]))
+        with self._transaction() as (connection, lineage):
+            _, cursor = _latest_snapshot(connection, character_id, lineage)
+            return cursor
 
     def read_recent(
         self,
@@ -557,24 +428,18 @@ class TimelineStore:
     ) -> tuple[list[TimelineEntry], str]:
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
         _validated_limit(limit)
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                lineage = _assert_activated_connection(connection)
-                rows = connection.execute(
-                    """
-                    SELECT seq, entry_id, turn_id, character_id, kind, origin,
-                           created_at, payload_json
-                    FROM timeline_entries
-                    WHERE character_id = ?
-                    ORDER BY seq DESC
-                    """,
-                    (character_id,),
-                )
-                entries_desc, _, _ = _bounded_entries(rows, limit, max_bytes=max_bytes)
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction() as (connection, lineage):
+            rows = connection.execute(
+                """
+                SELECT seq, entry_id, turn_id, character_id, kind, origin,
+                       created_at, payload_json
+                FROM timeline_entries
+                WHERE character_id = ?
+                ORDER BY seq DESC
+                """,
+                (character_id,),
+            )
+            entries_desc, _, _ = _bounded_entries(rows, limit, max_bytes=max_bytes)
         entries = list(reversed(entries_desc))
         if not entries:
             return [], _encode_cursor(character_id, lineage, 0, "")
@@ -592,96 +457,79 @@ class TimelineStore:
         from_entry_id: str | None = None,
         query: str | None = None,
         max_bytes: int | None = None,
-    ) -> tuple[list[TimelineEntry], str | None, str | None, int]:
-        """按原始时间读取一页；前后游标只在对应方向还有记录时返回。"""
+        one_way: bool = False,
+    ) -> tuple[list[TimelineEntry], str | None, str | None, int | None]:
+        """按原始时间读取一页。单向遍历只返回前进方向的游标，省去总数和反向查询。"""
 
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
         _validated_limit(limit)
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
         forward = after_cursor is not None or from_date is not None or from_entry_id is not None
         cursor = after_cursor if forward else before_cursor
-        try:
-            with self._connect_existing() as connection:
-                connection.execute("BEGIN")
-                lineage = _assert_activated_connection(connection)
-                anchor_seq: int | None = None
-                if cursor is not None:
-                    anchor_seq, entry_id = _decode_cursor(
-                        cursor,
-                        character_id,
-                        lineage,
-                    )
-                    row = connection.execute(
-                        "SELECT entry_id, character_id FROM timeline_entries WHERE seq = ?",
-                        (anchor_seq,),
-                    ).fetchone()
-                    if row is None or row[0] != entry_id or row[1] != character_id:
-                        raise TimelineDataError("TIMELINE_CURSOR_INVALID")
-                if from_entry_id is not None:
-                    row = connection.execute(
-                        "SELECT seq FROM timeline_entries WHERE character_id = ? AND entry_id = ?",
-                        (character_id, from_entry_id),
-                    ).fetchone()
-                    if row is None:
-                        raise TimelineDataError("TIMELINE_ENTRY_NOT_FOUND")
-                    anchor_seq = row[0]
+        with self._transaction() as (connection, lineage):
+            anchor = None
+            if cursor is not None:
+                anchor = _cursor_position(connection, cursor, character_id, lineage)
+                if not anchor[0]:
+                    raise TimelineDataError("TIMELINE_CURSOR_INVALID")
+            if from_entry_id is not None:
+                anchor = connection.execute(
+                    "SELECT seq, created_at FROM timeline_entries WHERE character_id = ? AND entry_id = ?",
+                    (character_id, from_entry_id),
+                ).fetchone()
+                if anchor is None:
+                    raise TimelineDataError("TIMELINE_ENTRY_NOT_FOUND")
 
-                scope = "character_id = ?"
-                scope_params: list[Any] = [character_id]
-                if query:
-                    # 只搜索可阅读的正文与译文，标识、表情参数和插件元数据不参与匹配。
-                    scope += """ AND json_valid(payload_json) AND (kind != 'system' OR json_extract(payload_json, '$.eventType') IS NOT 'app.reconnected')
-                        AND NOT (kind = 'observation' AND origin = 'manual_screen')
-                        AND (
-                            instr(lower(json_extract(payload_json, '$.text')), lower(?)) > 0
-                            OR instr(lower(json_extract(payload_json, '$.activity.details')), lower(?)) > 0
-                            OR EXISTS(SELECT 1 FROM json_each(payload_json, '$.segments')
-                                WHERE type = 'object' AND (instr(lower(json_extract(value, '$.text')), lower(?)) > 0
-                                   OR instr(lower(json_extract(value, '$.translation')), lower(?)) > 0))
-                        )"""
-                    scope_params.extend([query] * 4)
-                total = int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM timeline_entries WHERE " + scope,
-                        scope_params,
-                    ).fetchone()[0]
-                )
-                where = scope
-                params = scope_params.copy()
-                if anchor_seq is not None:
-                    operator = ">=" if from_entry_id is not None else ">" if forward else "<"
-                    where += f" AND (julianday(created_at), seq) {operator} (SELECT julianday(created_at), seq FROM timeline_entries WHERE seq = ?)"
-                    params.append(anchor_seq)
-                if from_date is not None:
-                    # 本地零点只确定起点，后续记录可以跨天读取。
-                    where += " AND julianday(created_at) >= julianday(?, 'utc')"
-                    params.append(from_date)
-                order = "ASC" if forward else "DESC"
-                rows = connection.execute(
-                    "SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json "
-                    "FROM timeline_entries WHERE " + where +
-                    f" ORDER BY julianday(created_at) {order}, seq {order}",
+            scope = "character_id = :character"
+            params = {"character": character_id}
+            if query:
+                # 只搜索可阅读的正文与译文，标识、表情参数和插件元数据不参与匹配。
+                scope += """ AND json_valid(payload_json) AND (kind != 'system' OR json_extract(payload_json, '$.eventType') IS NOT 'app.reconnected')
+                    AND NOT (kind = 'observation' AND origin = 'manual_screen')
+                    AND (
+                        instr(lower(json_extract(payload_json, '$.text')), lower(:query)) > 0
+                        OR instr(lower(json_extract(payload_json, '$.activity.details')), lower(:query)) > 0
+                        OR EXISTS(SELECT 1 FROM json_each(payload_json, '$.segments')
+                            WHERE type = 'object' AND (instr(lower(json_extract(value, '$.text')), lower(:query)) > 0
+                               OR instr(lower(json_extract(value, '$.translation')), lower(:query)) > 0))
+                    )"""
+                params["query"] = query
+            total = None
+            if not one_way:
+                total = connection.execute(
+                    "SELECT COUNT(*) FROM timeline_entries WHERE " + scope,
                     params,
-                )
-                entries, has_more, _ = _bounded_entries(
-                    rows,
-                    limit,
-                    max_bytes=max_bytes,
-                )
-                if not forward:
-                    entries.reverse()
-                if not entries:
-                    return [], None, None, total
-                opposite = entries[0] if forward else entries[-1]
-                operator = "<" if forward else ">"
-                has_opposite = connection.execute(
-                    "SELECT EXISTS(SELECT 1 FROM timeline_entries WHERE " + scope + " "
-                    f"AND (julianday(created_at), seq) {operator} (julianday(?), ?))",
-                    (*scope_params, opposite.created_at, opposite.seq),
                 ).fetchone()[0]
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+            where = scope
+            if anchor is not None:
+                operator = ">=" if from_entry_id is not None else ">" if forward else "<"
+                where += " AND " + _time_bound(operator)
+                params["anchor_seq"], params["anchor_time"] = anchor
+            if from_date is not None:
+                # 本地零点只确定起点，后续记录可以跨天读取。
+                where += f" AND {_time_key()} >= julianday(:from_date, 'utc')"
+                params["from_date"] = from_date
+            order = "ASC" if forward else "DESC"
+            rows = connection.execute(
+                "SELECT seq, entry_id, turn_id, character_id, kind, origin, created_at, payload_json "
+                "FROM timeline_entries WHERE " + where +
+                f" ORDER BY {_time_key()} {order}, seq {order}",
+                params,
+            )
+            entries, has_more, _ = _bounded_entries(
+                rows,
+                limit,
+                max_bytes=max_bytes,
+            )
+            if not forward:
+                entries.reverse()
+            if not entries:
+                return [], None, None, total
+            opposite = entries[0] if forward else entries[-1]
+            operator = "<" if forward else ">"
+            has_opposite = not one_way and connection.execute(
+                f"SELECT EXISTS(SELECT 1 FROM timeline_entries WHERE {scope} AND {_time_bound(operator)})",
+                {**params, "anchor_time": opposite.created_at, "anchor_seq": opposite.seq},
+            ).fetchone()[0]
 
         has_before, has_after = (has_opposite, has_more) if forward else (has_more, has_opposite)
         before = (
@@ -706,74 +554,200 @@ class TimelineStore:
     ) -> tuple[list[TimelineEntry], str, bool]:
         _bounded_text("character_id", character_id, MAX_ID_CHARS)
         _validated_limit(limit)
-        if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-        try:
-            with self._connect_existing() as connection:
-                lineage = _assert_activated_connection(connection)
-                seq, entry_id = _decode_cursor(cursor, character_id, lineage)
-                if seq:
-                    row = connection.execute(
-                        "SELECT entry_id, character_id FROM timeline_entries WHERE seq = ?",
-                        (seq,),
-                    ).fetchone()
-                    if row is None or row[0] != entry_id or row[1] != character_id:
-                        raise TimelineDataError("TIMELINE_CURSOR_INVALID")
-                rows = connection.execute(
-                    """
-                    SELECT seq, entry_id, turn_id, character_id, kind, origin,
-                           created_at, payload_json
-                    FROM timeline_entries
-                    WHERE character_id = ? AND seq > ?
-                    ORDER BY seq
-                    """,
-                    (character_id, seq),
-                )
-                entries, has_more, last_read = _bounded_entries(rows, limit, max_bytes=max_bytes)
-        except sqlite3.DatabaseError as exc:
-            raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
+        with self._transaction() as (connection, lineage):
+            seq, _ = _cursor_position(connection, cursor, character_id, lineage)
+            rows = connection.execute(
+                """
+                SELECT seq, entry_id, turn_id, character_id, kind, origin,
+                       created_at, payload_json
+                FROM timeline_entries
+                WHERE character_id = ? AND seq > ?
+                ORDER BY seq
+                """,
+                (character_id, seq),
+            )
+            entries, has_more, last_read = _bounded_entries(rows, limit, max_bytes=max_bytes)
         if last_read is None:
             return [], cursor, False
         next_cursor = _encode_cursor(character_id, lineage, *last_read)
         return entries, next_cursor, has_more
 
-    def assert_activated(self) -> None:
+    @contextmanager
+    def _transaction(
+        self, mode: Literal["read", "write", "initialize"] = "read",
+    ) -> Iterator[tuple[sqlite3.Connection, int]]:
+        """游标和数据共用读快照，写入前先锁定轮次归属。只有初始化可以创建文件。"""
+        create = False
         if not self.path.is_file():
-            raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
+            if mode != "initialize":
+                raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.path.touch(exist_ok=False)
+                create = True
+            except FileExistsError:
+                # 另一实例可能刚创建了数据库，按已有库校验。
+                pass
+            except OSError as exc:
+                raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
         try:
-            with self._connect_existing() as connection:
-                _assert_activated_connection(connection)
+            uri = sqlite_file_uri(self.path.resolve(), mode="rw")
+            with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
+                connection.execute("BEGIN" if mode == "read" else "BEGIN IMMEDIATE")
+                if create:
+                    _create_schema(connection)
+                lineage = _assert_activated_connection(connection)
+                yield connection, lineage
+        except sqlite3.IntegrityError as exc:
+            raise TimelineDataError("TIMELINE_ENTRY_CONFLICT") from exc
         except sqlite3.DatabaseError as exc:
             raise TimelineDataError("TIMELINE_DATABASE_INVALID") from exc
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.path)
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
 
-    @contextmanager
-    def _connect_existing(self) -> Iterator[sqlite3.Connection]:
-        resolved = str(self.path.resolve())
-        if resolved.startswith("\\\\?\\UNC\\"):
-            resolved = "\\\\" + resolved[8:]
-        elif resolved.startswith("\\\\?\\"):
-            resolved = resolved[4:]
-        connection = sqlite3.connect(f"{Path(resolved).as_uri()}?mode=rw", uri=True)
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+def _latest_snapshot(connection: sqlite3.Connection, character_id: str, lineage: int) -> tuple[int, str]:
+    row = connection.execute(
+        "SELECT seq, entry_id FROM timeline_entries WHERE character_id = ? ORDER BY seq DESC LIMIT 1",
+        (character_id,),
+    ).fetchone()
+    seq, entry_id = row or (0, "")
+    return seq, _encode_cursor(character_id, lineage, seq, entry_id)
+
+
+# 只计入能还原的时间，旧记录缺少有效时间时仍允许选取正文。
+_TIME_SIZE = """CASE WHEN created_at >= '0001' AND julianday(created_at) IS NOT NULL
+         AND strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 19), '+0 seconds') = substr(created_at, 1, 19)
+         AND (substr(created_at, 20) = 'Z' OR substr(created_at, 20) GLOB '[+-]??:??')
+    THEN length(created_at) ELSE 0 END"""
+_HUMAN_SIZE = f"""CASE
+    WHEN NOT json_valid(payload_json) THEN 0
+    WHEN json_type(payload_json, '$.text') = 'text' AND ({_TIME_SIZE}) > 0
+    THEN length(CAST(json_extract(payload_json, '$.text') AS BLOB)) + length(created_at)
+    ELSE 0 END"""
+
+
+def _chat_size_floor(
+    connection: sqlite3.Connection, character_id: str, snapshot: int, budget: int | None,
+) -> tuple[int, dict[str, int] | None]:
+    """只统计当前快照中问答的原始尺寸，消息格式和 Token 估算由 Assistant 决定。"""
+    params = {"character": character_id, "snapshot": snapshot, "budget": budget}
+    humans = f"""SELECT turn_id AS id, {_HUMAN_SIZE} AS size,
+                        payload_json AS question, length(created_at) AS time_size
+                 FROM timeline_entries
+                 WHERE character_id = :character AND kind = 'human' AND likely(seq <= :snapshot)"""
+    shortest = connection.execute(f"SELECT size FROM ({humans}) ORDER BY size LIMIT 1", params).fetchone()
+    if not shortest or not shortest[0]:
+        return 0, None
+    if budget is None or shortest[0] > budget:
+        return shortest[0], None
+
+    # 只检查可能放得下的短问答。未回复、多段回复、旧格式或损坏时间均保留逐轮判断。
+    rows = connection.execute(f"""
+        SELECT human.time_size, ({_TIME_SIZE}) AS reply_time,
+               CAST(json_extract(human.question, '$.text') AS BLOB),
+               CAST(json_extract(payload_json, '$.segments[0].text') AS BLOB)
+        FROM ({humans}) AS human
+        LEFT JOIN timeline_entries AS reply
+            ON reply.character_id = :character AND reply.turn_id = human.id AND reply.seq <= :snapshot
+            AND reply.kind = 'assistant' AND json_valid(payload_json)
+            AND json_array_length(payload_json, '$.segments') = 1
+            AND json_type(payload_json, '$.segments[0].text') = 'text'
+        WHERE human.size <= :budget AND (reply.seq IS NULL OR
+            human.size + reply_time + length(CAST(json_extract(payload_json, '$.segments[0].text') AS BLOB)) <= :budget)
+        """, params)
+    min_question_time = min_reply_time = min_ascii = min_non_ascii = budget + 1
+    for question_time, reply_time, question, answer in rows:
+        if not reply_time:
+            return shortest[0], None
+        # 无效编码不计入下限，避免高估可用正文的长度。
+        text = (question + answer).decode("utf-8", "ignore")
+        ascii_chars = len(text.encode("ascii", "ignore"))
+        min_question_time = min(min_question_time, question_time)
+        min_reply_time = min(min_reply_time, reply_time)
+        min_ascii = min(min_ascii, ascii_chars)
+        min_non_ascii = min(min_non_ascii, len(text) - ascii_chars)
+    if min_question_time > budget:
+        return budget + 1, None
+    return shortest[0], {
+        "questionTimeBytes": min_question_time, "replyTimeBytes": min_reply_time,
+        "asciiChars": min_ascii, "nonAsciiChars": min_non_ascii,
+    }
+
+
+_OBSERVATION_FILTER = """kind = 'observation' AND (origin = 'scheduled_screen' OR (
+    origin = 'host' AND json_valid(payload_json)
+    AND json_type(payload_json, '$.sourcePluginId') = 'text'
+    AND length(json_extract(payload_json, '$.sourcePluginId')) > 0
+    AND json_type(payload_json, '$.visual.imageCount') = 'integer'
+    AND json_extract(payload_json, '$.visual.imageCount') > 0
+    AND json_extract(payload_json, '$.visual.analysisStatus') = 'succeeded'
+))"""
+
+
+def _time_key(value: str = "created_at") -> str:
+    # SQLite 的有效儒略日非负。旧库无法解析的时间仍排在最前，并且可以与游标比较。
+    return f"COALESCE(julianday({value}), -1)"
+
+
+def _time_bound(operator: str) -> str:
+    # SQLite 的行值比较不能直接定位表达式索引。先由时间定位，再用序号区分同一时刻的记录。
+    anchor = _time_key(":anchor_time")
+    return f"""{_time_key()} {operator[0]}= {anchor}
+               AND ({_time_key()} != {anchor} OR seq {operator} :anchor_seq)"""
+
+
+def _turn_heads(
+    connection: sqlite3.Connection,
+    character_id: str,
+    high_water: int,
+    before: tuple[int, str | None] | None,
+    category: str,
+    cutoff: str,
+) -> sqlite3.Cursor:
+    human_exists = """EXISTS (
+        SELECT 1 FROM timeline_entries AS human
+        WHERE human.character_id = :character AND human.turn_id = head.turn_id
+          AND human.seq <= :snapshot AND human.kind = 'human'
+    )"""
+    params = {"character": character_id, "snapshot": high_water}
+    scope = ""
+    if category == "conversation":
+        eligibility = f"(head.kind IN ('human', 'system') OR {human_exists})"
+    else:
+        # 限时的是分析或回复，首条记录可能早于截止时间。先找符合条件的轮次，再取轮首。
+        match = _OBSERVATION_FILTER if category == "observation" else "kind = 'assistant' AND origin = 'proactive'"
+        scope = f"""JOIN (
+            SELECT DISTINCT turn_id FROM timeline_entries
+            WHERE character_id = :character AND likely(seq <= :snapshot)
+              AND {_time_key()} >= julianday(:cutoff) AND {match}
+        ) AS recent ON recent.turn_id = head.turn_id"""
+        params["cutoff"] = cutoff
+        eligibility = f"NOT {human_exists}"
+    boundary = ""
+    if before is not None:
+        params["anchor_seq"], params["anchor_time"] = before
+        boundary = "AND " + _time_bound("<")
+
+    # 快照通常包含几乎全部旧记录。提示 SQLite 按时间索引逐行读取，避免每页按序号扫描再排序。
+    return connection.execute(f"""
+        SELECT head.turn_id, head.seq, head.entry_id
+        FROM timeline_entries AS head {scope}
+        WHERE head.character_id = :character AND likely(head.seq <= :snapshot)
+          {boundary}
+          AND NOT EXISTS (
+              SELECT 1 FROM timeline_entries AS earlier
+              WHERE earlier.character_id = :character AND earlier.turn_id = head.turn_id
+                AND earlier.seq <= :snapshot
+                AND ({_time_key("earlier.created_at")}, earlier.seq) < ({_time_key("head.created_at")}, head.seq)
+          )
+          AND {eligibility}
+        ORDER BY {_time_key("head.created_at")} DESC, head.seq DESC
+    """, params)
 
 
 def _create_schema(connection: sqlite3.Connection) -> None:
-    connection.executescript(
+    connection.execute(
         """
-        CREATE TABLE IF NOT EXISTS timeline_entries (
+        CREATE TABLE timeline_entries (
             seq          INTEGER PRIMARY KEY AUTOINCREMENT,
             entry_id     TEXT NOT NULL UNIQUE,
             turn_id      TEXT NOT NULL,
@@ -783,27 +757,19 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             created_at   TEXT NOT NULL,
             payload_json TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS timeline_character_seq
-            ON timeline_entries(character_id, seq);
-        CREATE INDEX IF NOT EXISTS timeline_character_turn_seq
-            ON timeline_entries(character_id, turn_id, seq);
-        CREATE INDEX IF NOT EXISTS timeline_character_time
-            ON timeline_entries(character_id, julianday(created_at), seq);
         """
     )
-
-
-def _database_lineage(connection: sqlite3.Connection) -> int:
-    lineage = int(connection.execute("PRAGMA application_id").fetchone()[0])
-    if lineage <= 0:
-        raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-    return lineage
+    connection.execute("CREATE INDEX timeline_character_seq ON timeline_entries(character_id, seq)")
+    connection.execute(f"PRAGMA application_id = {secrets.randbelow(0x7FFFFFFE) + 1}")
+    connection.execute("PRAGMA user_version = 1")
 
 
 def _assert_activated_connection(connection: sqlite3.Connection) -> int:
     if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
         raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
-    lineage = _database_lineage(connection)
+    lineage = int(connection.execute("PRAGMA application_id").fetchone()[0])
+    if lineage <= 0:
+        raise TimelineDataError("TIMELINE_NOT_ACTIVATED")
     connection.execute("SELECT 1 FROM timeline_entries LIMIT 1").fetchone()
     return lineage
 
@@ -862,6 +828,12 @@ def _encode_cursor(character_id: str, lineage: int, seq: int, entry_id: str) -> 
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
+# 两个 ID 都按字符限制。JSON 中单个控制字符可占六字节，再按实际游标格式做 Base64 编码。
+_MAX_CURSOR_CHARS = len(_encode_cursor(
+    "\x00" * MAX_ID_CHARS, 0x7FFFFFFF, 0x7FFFFFFFFFFFFFFF, "\x00" * MAX_ID_CHARS,
+))
+
+
 def _decode_cursor(cursor: str, character_id: str, lineage: int) -> tuple[int, str]:
     if not isinstance(cursor, str) or not cursor or len(cursor) > _MAX_CURSOR_CHARS:
         raise TimelineDataError("TIMELINE_CURSOR_INVALID")
@@ -889,6 +861,21 @@ def _decode_cursor(cursor: str, character_id: str, lineage: int) -> tuple[int, s
     ):
         raise TimelineDataError("TIMELINE_CURSOR_INVALID")
     return decoded[3], decoded[4]
+
+
+def _cursor_position(
+    connection: sqlite3.Connection, cursor: str, character_id: str, lineage: int,
+) -> tuple[int, str | None]:
+    seq, entry_id = _decode_cursor(cursor, character_id, lineage)
+    if not seq:
+        return 0, None
+    row = connection.execute(
+        "SELECT created_at FROM timeline_entries WHERE seq = ? AND entry_id = ? AND character_id = ?",
+        (seq, entry_id, character_id),
+    ).fetchone()
+    if row is None:
+        raise TimelineDataError("TIMELINE_CURSOR_INVALID")
+    return seq, row[0]
 
 
 def _validated_row(entry: NewTimelineEntry) -> tuple[NewTimelineEntry, str]:
@@ -1041,11 +1028,10 @@ def _assert_turn_ownership(
         if previous != entry.character_id:
             raise TimelineDataError("TIMELINE_TURN_CHARACTER_MISMATCH")
     for turn_id, character_id in owners.items():
-        existing = connection.execute(
-            "SELECT DISTINCT character_id FROM timeline_entries WHERE turn_id = ?",
-            (turn_id,),
-        ).fetchall()
-        if any(row[0] != character_id for row in existing):
+        if connection.execute(
+            "SELECT 1 FROM timeline_entries WHERE turn_id = ? AND character_id != ? LIMIT 1",
+            (turn_id, character_id),
+        ).fetchone():
             raise TimelineDataError("TIMELINE_TURN_CHARACTER_MISMATCH")
 
 

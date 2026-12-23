@@ -376,15 +376,45 @@ class TTSBoundary:
                 raise TTSBoundaryError("SPEECH_CHARACTER_NOT_CURRENT", "角色已切换")
             if not self._timeline.path.is_file():
                 return {"entries": [], "nextCursor": None, "hasMore": False}
-            entries, next_cursor, _after_cursor, _total = self._timeline.read_history_page(
-                character_id, limit, before_cursor=before_cursor)
-            recorded = self._recordings.recorded_segments(character_id)
-            return {"entries": [{"entryId": entry.entry_id, "kind": entry.kind.value,
-                "segments": [{"hasText": bool(segment.get("text", "").strip()),
-                    "suppressed": segment.get("suppressTts") is True,
-                    "recorded": (entry.entry_id, index) in recorded}
-                    for index, segment in enumerate(entry.payload.get("segments", []))]}
-                for entry in entries], "nextCursor": next_cursor, "hasMore": next_cursor is not None}
+            cache = self._recordings.cache_snapshot(character_id)
+            return self._cache_page(character_id, before_cursor, limit, cache.recorded_segments)
+
+    def idle_cache_page(
+        self, latest_cursor: str | None, before_cursor: str | None, limit: int, headroom: int,
+    ) -> dict[str, Any] | None:
+        settings = self._refresh_cache_settings()
+        with self._lock:
+            self._ensure_open_locked()
+            if not settings.idle_fill or self._user_voice_busy_locked(""):
+                return None
+            identity = self._voice_character_identity()
+        if identity is None or not self._timeline.path.is_file():
+            return None
+        # 录音校验和历史读取不占用前台合成锁。最新游标包含角色和数据库身份。
+        character_id = identity[0]
+        cache = self._recordings.cache_snapshot(character_id, headroom=headroom)
+        if not cache.has_room:
+            return None
+        latest = self._timeline.latest_cursor(character_id)
+        if latest != latest_cursor:
+            before_cursor = None
+        page = self._cache_page(character_id, before_cursor, limit, cache.recorded_segments)
+        with self._lock:
+            if self._closed or self._user_voice_busy_locked("") or self._voice_character_identity() != identity:
+                return None
+        return {"characterId": character_id, "latestCursor": latest, **page}
+
+    def _cache_page(
+        self, character_id: str, before_cursor: str | None, limit: int, recorded: frozenset[tuple[str, int]],
+    ) -> dict[str, Any]:
+        entries, next_cursor, _, _ = self._timeline.read_history_page(
+            character_id, limit, before_cursor=before_cursor, one_way=True)
+        return {"entries": [{"entryId": entry.entry_id, "kind": entry.kind.value,
+            "segments": [{"hasText": bool(segment.get("text", "").strip()),
+                "suppressed": segment.get("suppressTts") is True,
+                "recorded": (entry.entry_id, index) in recorded}
+                for index, segment in enumerate(entry.payload.get("segments", []))]}
+            for entry in entries], "nextCursor": next_cursor, "hasMore": next_cursor is not None}
 
     def _refresh_cache_settings(self) -> VoiceCacheSettings:
         settings = load_voice_cache_settings(self._user_root)
@@ -452,11 +482,13 @@ class TTSBoundary:
     def _handle_history_prepare(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self._handle_start(request, reuse_recording=True)
 
-    def speech_character(self, character_id: str | None, *, background: bool) -> str:
+    def speech_character(
+        self, character_id: str | None, *, background: bool, operation_id: str = "",
+    ) -> str:
         with self._lock:
             self._ensure_open_locked()
             identity = self._voice_character_identity()
-            if background and (not self._refresh_cache_settings().idle_fill or self._user_voice_busy_locked("")):
+            if background and (not self._refresh_cache_settings().idle_fill or self._user_voice_busy_locked(operation_id)):
                 raise TTSBoundaryError("TTS_BACKGROUND_DEFERRED", "后台语音暂不可用", retryable=True)
         if identity is None or (character_id and identity[0] != character_id):
             raise TTSBoundaryError("SPEECH_CHARACTER_NOT_CURRENT", "角色已切换")
@@ -782,66 +814,38 @@ class TTSBoundary:
         }, event="tts.synthesis.started")
         handle = _PluginSynthesisHandle(application, request_id, provider_id)
         with self._lock:
-            if self._closed:
-                closed = True
-                cancelled = False
-            elif segment.state == "cancelling":
-                closed = False
-                cancelled = True
+            closed = self._closed
+            cancelled = segment.state == "cancelling"
+            if not closed:
                 self._handles[request_id] = handle
-            else:
-                self._handles[request_id] = handle
-                closed = False
-                cancelled = False
-        if closed:
+        if closed or cancelled:
             handle.cancel()
-            raise TTSBoundaryError(
-                "TTS_SYNTHESIS_CANCELLED",
-                "TTS generation is closed",
-            )
-        if cancelled:
-            handle.cancel()
-        result = handle.result()
-        with self._lock:
-            if self._closed:
-                closed = True
-                cancelled = False
-            elif segment.state == "cancelling":
-                closed = False
-                cancelled = True
-            elif segment.state == "synthesizing":
-                segment.state = "committing"
-                closed = False
-                cancelled = False
-            else:
-                closed = False
-                cancelled = True
-        artifact = result["artifact"]
-        artifact_id = artifact.get("artifactId")
         if closed:
-            if isinstance(artifact_id, str):
-                self._release_plugin_artifact(application, artifact_id)
-            raise TTSBoundaryError(
-                "TTS_SYNTHESIS_CANCELLED",
-                "TTS generation is closed",
-            )
-        if cancelled:
-            if isinstance(artifact_id, str):
-                self._release_plugin_artifact(application, artifact_id)
-            raise TTSBoundaryError(
-                "TTS_SYNTHESIS_CANCELLED",
-                "TTS synthesis was cancelled",
-            )
-        descriptor, recording = self._consume_plugin_audio_artifact(
-            artifact,
-            segment,
-            provider=provider_id,
-            recording_only=recording_only,
-        )
-        return descriptor, recording, provider_id
+            raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "TTS generation is closed")
 
-    def _consume_plugin_audio_artifact(
+        artifact = handle.result()["artifact"]
+        artifact_id = artifact.get("artifactId")
+        try:
+            with self._lock:
+                if self._closed:
+                    raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "TTS generation is closed")
+                if segment.state != "synthesizing":
+                    raise TTSBoundaryError("TTS_SYNTHESIS_CANCELLED", "TTS synthesis was cancelled")
+                if segment.background:
+                    # 等待合成期间可能关闭补齐、切换角色或开始前台朗读。
+                    self.speech_character(segment.character_id, background=True, operation_id=segment.operation_id)
+                segment.state = "committing"
+            descriptor, recording = self._commit_plugin_audio(
+                application, artifact, segment, provider=provider_id, recording_only=recording_only,
+            )
+            return descriptor, recording, provider_id
+        finally:
+            if isinstance(artifact_id, str) and artifact_id.startswith("artifact_"):
+                self._release_plugin_artifact(application, artifact_id)
+
+    def _commit_plugin_audio(
         self,
+        application: object,
         descriptor: Mapping[str, Any],
         segment: _Segment,
         *,
@@ -862,9 +866,6 @@ class TTSBoundary:
             or byte_length <= 0
         ):
             raise TTSBoundaryError("AUDIO_RECORDING_INVALID", "invalid plugin audio artifact")
-        application = self._plugin_application()
-        if application is None:
-            raise TTSBoundaryError("TTS_SERVICE_UNAVAILABLE", "plugin application is unavailable")
         try:
             artifact = getattr(application, "resolve_committed_artifact")(artifact_id)
             if (
@@ -897,8 +898,6 @@ class TTSBoundary:
                 "AUDIO_RECORDING_INVALID",
                 "plugin audio artifact is unavailable",
             ) from error
-        finally:
-            self._release_plugin_artifact(application, artifact_id)
 
     def _recording_descriptor(self, recording: VoiceRecording) -> dict[str, Any]:
         try:
@@ -916,9 +915,10 @@ class TTSBoundary:
     def _release_plugin_artifact(application: object, artifact_id: str) -> None:
         try:
             getattr(application, "release_committed_artifact")(artifact_id)
-        except Exception:
-            # Worker/generation teardown remains the final generation-scoped cleanup.
-            pass
+        except Exception as error:
+            log_event("TTS", "临时语音释放失败", exception_diagnostics(
+                error, reason_code="TTS_ARTIFACT_RELEASE_FAILED", stage="release_audio",
+            ), event="tts.artifact.release.failed", severity="warning")
 
     def _handle_settings_get(self, request: Mapping[str, Any]) -> dict[str, Any]:
         if request.get("payload") not in ({}, None):
