@@ -38,13 +38,13 @@
 
 内置服务支持 OpenAI 兼容接口，连接需要有效 Base URL；仅在服务要求认证时填写 API Key。无需认证的局域网或本地服务可以使用空密钥。
 
-订阅服务可由插件完成账号授权和续期。[OpenAI Official 插件](https://github.com/Rvosy/sakura-openai-official)启用后，在“添加模型服务”中提供入口，选择后在同一工作台右侧管理登录。插件保存自己的凭据，通过 Responses 协议调用订阅模型。凭据不进入宿主模型目录；未完成的登录被取消时保留原账号，退出登录保留模型目录和用途。模型同步失败保留已完成的登录，允许重试。普通网络故障不触发重发，明确的 401 认证拒绝允许续期后重试一次。
+[OpenAI Official](https://github.com/Rvosy/sakura-openai-official) 等扩展在同一工作台接入账号登录，由插件管理授权、续期与请求。凭据不进入宿主模型目录。取消未完成的登录保留原账号，退出登录保留模型目录和用途。同步失败可以重试，无需重新登录。
 
-API Key 编辑使用三个明确动作：
+测试连接时，API Key 的选择只对本次请求生效。
 
-| 动作 | 保存与测试含义 |
+| 凭据动作 | 保存时的结果 |
 |---|---|
-| `keep` | 使用当前已保存的凭据，不把空输入解释为清除 |
+| `keep` | 保留当前凭据。输入为空不代表清除 |
 | `replace` | 使用并保存用户提交的新凭据 |
 | `clear` | 明确移除已有凭据 |
 
@@ -113,7 +113,7 @@ JSON 的代码块、引号等语法问题交给 `json-repair` 处理，修复后
 
 一次请求在开始时固定连接、凭据、模型和参数。保存连接不会改变已开始的请求；新配置应用后用于后续工作。
 
-任务归属调用者插件 ID 与 scope。Assistant、记忆整理及其他消费者之间的操作互不可读、不可取消。服务重载后旧绑定失效，不能把未结束请求转交给同 ID 新进程。
+任务归属调用者插件 ID 与 scope。Assistant、记忆整理及其他消费者之间的操作互不可读、不可取消。服务重载后旧绑定失效，不能把未结束请求转交给同 ID 的新实例。
 
 用户可先保存配置，再按运行状态完成应用。应用需要等待聊天结束时明确反馈；失败保留已保存配置和原始原因，不能把“已保存”显示成“已生效”。
 
@@ -139,4 +139,4 @@ HTTP 成功但响应体包含服务错误，仍按失败处理。只有提供方
 
 配置分工的理由见 [ADR：设置归属](../adr/settings-ownership.md)，请求恢复原则见 [ADR：显式生命周期](../adr/explicit-lifecycle.md)。主要实现入口为 [`provider_settings.py`](../../app/core_host/provider_settings.py)、[内置模型服务](../../plugins/builtin/sakura_model_openai_compatible/) 和 [`sakura_model_client.py`](../../app/plugin_sdk/sakura_model_client.py)。
 
-配置迁移与存储位置见[发行与存储](release-storage.md)。
+配置保留和存储位置见[发行与存储](release-storage.md)。
