@@ -532,3 +532,56 @@ def test_invalid_notification_is_rejected_before_admission(notification):
                     screen_host=None, emit_callback=lambda *_: None)
     with caller(), pytest.raises(RealChatRejection, match="INVALID_CHAT_PAYLOAD"):
         host.submit({"sessionId": "session", "message": "input", "resources": [], "notification": notification})
+
+
+def test_away_drops_frames_and_restarts_on_return(awareness_logs):
+    run = awareness_logs
+    idle = [0]
+    run.runtime._idle_seconds = lambda: idle[0]
+    run.now[0] = 60
+    run.runtime.tick()
+    assert len(run.captured) == 1
+    idle[0] = 300
+    for timestamp in (360, 600):
+        run.now[0] = timestamp
+        run.runtime.tick()
+    assert len(run.released) == 1
+    assert len(run.captured) == 1 and not run.submitted
+    idle[0] = 0
+    for timestamp in (610, 669):
+        run.now[0] = timestamp
+        run.runtime.tick()
+    assert len(run.captured) == 1
+    for timestamp in (670, 730, 790):
+        run.now[0] = timestamp
+        run.runtime.tick()
+    assert len(run.submitted) == 1
+
+
+def test_away_during_last_capture_blocks_submission(awareness_logs):
+    run = awareness_logs
+    readings = iter([0, 0, 0, 300])
+    run.runtime._idle_seconds = lambda: next(readings)
+    for timestamp in (60, 120, 180):
+        run.now[0] = timestamp
+        run.runtime.tick()
+    assert len(run.released) == 3 and not run.submitted
+
+
+def test_away_disabled_does_not_poll(awareness_logs):
+    run = awareness_logs
+    run.runtime._idle_seconds = lambda: pytest.fail("unexpected idle check")
+    run.runtime.apply_settings({"awayMinutes": 0, "checkIntervalMinutes": 1})
+    run.runtime.tick()
+    run.now[0] = 60
+    run.runtime.tick()
+    assert len(run.captured) == 1
+
+
+def test_idle_query_failure_keeps_normal_schedule(awareness_logs):
+    run = awareness_logs
+    run.runtime._idle_seconds = lambda: None
+    for timestamp in (60, 120, 180):
+        run.now[0] = timestamp
+        run.runtime.tick()
+    assert len(run.submitted) == 1

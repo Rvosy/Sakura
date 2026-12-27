@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import threading
 from time import monotonic
 
@@ -13,8 +14,27 @@ except ImportError:
     from settings import ScreenAwarenessSettings, settings_descriptor
 
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    class LastInputInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def _windows_idle_seconds():
+    info = LastInputInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        return None
+    # Both timestamps are 32-bit milliseconds since boot and wrap every 49.7 days.
+    return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
+
+
 class ScreenAwarenessRuntime:
-    def __init__(self, screen, chat, config, *, clock=monotonic, logger=None):
+    def __init__(self, screen, chat, config, *, clock=monotonic, logger=None, idle_seconds=None):
+        self._idle_seconds = idle_seconds
+        self._away = False
         self._screen, self._chat, self._config = screen, chat, config
         self._logger = logger
         self._settings = ScreenAwarenessSettings.parse(config.get())
@@ -49,7 +69,10 @@ class ScreenAwarenessRuntime:
             getattr(self._logger, severity)(message, fields=fields)
 
     def load_settings(self):
-        return ScreenAwarenessSettings.parse(self._config.get()).values()
+        values = ScreenAwarenessSettings.parse(self._config.get()).values()
+        if sys.platform != "win32":
+            values.pop("awayMinutes")
+        return values
 
     def save_settings(self, values):
         return {"applicationState": self._config.update(values)}
@@ -90,8 +113,21 @@ class ScreenAwarenessRuntime:
             self._chat.cancel(operation)
         return len(resources)
 
+    def _pause_if_away(self):
+        settings = self._settings
+        timeout = settings.away_minutes if settings.enabled else 0
+        idle = self._idle_seconds() if timeout and self._idle_seconds else None
+        away = idle is not None and idle >= timeout * 60
+        if away != self._away:
+            self._away = away
+            # Drop pending frames on departure and restart the timer on return.
+            self._clear()
+            self._log("info", "长时间没有系统输入，暂停主动搭话" if away else "已恢复主动搭话计时",
+                      fields={"event": "screen.awareness.away" if away else "screen.awareness.resumed"})
+        return away
+
     def tick(self):
-        if self._stop.is_set():
+        if self._stop.is_set() or self._pause_if_away():
             return
         facts = self._chat.current()
         with self._lock:
@@ -149,6 +185,8 @@ class ScreenAwarenessRuntime:
                 self._release([resource["resourceId"]])
                 return
         if plan["action"] == "submit":
+            if self._pause_if_away():
+                return
             with self._lock:
                 if epoch != self._epoch or self._stop.is_set():
                     return
@@ -191,7 +229,8 @@ class ScreenAwarenessPlugin:
         screen = ScreenClient(context.get("sakura.host.screen"))
         context.effect(screen.close)
         runtime = ScreenAwarenessRuntime(screen, context.get("sakura.host.chat"),
-                                         context.config, logger=context.get("sakura.host.logging"))
+                                         context.config, logger=context.get("sakura.host.logging"),
+                                         idle_seconds=_windows_idle_seconds if sys.platform == "win32" else None)
         context.effect(runtime.close)
         context.config.on_change(runtime.apply_settings)
         context.get("sakura.host.settings").register(settings_descriptor(), load=runtime.load_settings, save=runtime.save_settings)
